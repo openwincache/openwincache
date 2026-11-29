@@ -1,0 +1,515 @@
+//! Write-back journal: append-only ring on the SSD, 4 KiB-aligned records, CRC32C protected.
+//!
+//! Record = 64-byte header + data, padded to a multiple of 4096. Header:
+//! `magic "OWCJ" | flags u32 | seq u64 | hdd_offset u64 | byte_len u32 | record_bytes u32 |
+//!  data_crc u32 | header_crc u32(@36)`; the header CRC covers bytes `0..36`.
+//! When a record does not fit before the end of the ring, a 4 KiB WRAP sentinel (which consumes a
+//! sequence number) is written and the next record starts at ring offset 0.
+//!
+//! Positions (`head_l`, `tail_l`) are logical, monotonically increasing byte counts; the physical
+//! ring offset is `pos % size`.
+//!
+//! Overlays: every journal record is an overlay `(hdd_offset, len)` applied over the base data
+//! (read cache / HDD) in sequence order, so arbitrary unaligned / overlapping writes are exact.
+
+use crate::aligned::AlignedBuffer;
+use crate::traits::CacheStore;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+pub const REC_ALIGN: u64 = 4096;
+pub const HDR_LEN: usize = 64;
+const MAGIC: &[u8; 4] = b"OWCJ";
+const FLAG_WRAP: u32 = 1;
+
+fn align_rec(n: usize) -> usize {
+    n.div_ceil(REC_ALIGN as usize) * REC_ALIGN as usize
+}
+
+struct Overlay {
+    hdd_offset: u64,
+    len: u32,
+    /// Absolute store offset of the data bytes.
+    data_off: u64,
+    end_l: u64,
+    read_after_write: AtomicBool,
+}
+
+struct JState {
+    head_l: u64,
+    tail_l: u64,
+    next_seq: u64,
+    flushed_seq: u64,
+    overlays: BTreeMap<u64, Overlay>,
+    by_block: HashMap<u64, Vec<u64>>,
+    dirty_bytes: u64,
+}
+
+/// A flush batch: overlays (seq order) with their data.
+pub struct Batch {
+    pub upto_seq: u64,
+    pub end_l: u64,
+    pub items: Vec<BatchItem>,
+}
+
+pub struct BatchItem {
+    pub seq: u64,
+    pub hdd_offset: u64,
+    pub data: Vec<u8>,
+    pub read_after_write: bool,
+}
+
+pub struct Completion {
+    pub flushed_seq: u64,
+    pub head_l: u64,
+}
+
+pub struct WriteBackJournal {
+    store: Arc<dyn CacheStore>,
+    base: u64,
+    size: u64,
+    block_size: u64,
+    state: RwLock<JState>,
+    append_lock: Mutex<()>,
+}
+
+fn is_full(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::StorageFull
+}
+
+impl WriteBackJournal {
+    pub fn new(store: Arc<dyn CacheStore>, base: u64, size: u64, block_size: u64, head_l: u64, flushed_seq: u64) -> Self {
+        WriteBackJournal {
+            store,
+            base,
+            size,
+            block_size,
+            state: RwLock::new(JState {
+                head_l,
+                tail_l: head_l,
+                next_seq: flushed_seq + 1,
+                flushed_seq,
+                overlays: BTreeMap::new(),
+                by_block: HashMap::new(),
+                dirty_bytes: 0,
+            }),
+            append_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.size
+    }
+
+    /// Largest data payload a single record may carry (sector- and page-aligned so chunking never splits a sector).
+    pub fn max_data_len(&self) -> usize {
+        let quarter = (self.size / 4 / REC_ALIGN * REC_ALIGN) as usize;
+        let raw = quarter.saturating_sub(HDR_LEN).min(128 * 1024);
+        (raw / 4096 * 4096).max(512)
+    }
+
+    pub fn dirty_bytes(&self) -> u64 {
+        self.state.read().dirty_bytes
+    }
+    pub fn dirty_records(&self) -> usize {
+        self.state.read().overlays.len()
+    }
+    pub fn used_bytes(&self) -> u64 {
+        let s = self.state.read();
+        s.tail_l - s.head_l
+    }
+    pub fn fill_pct(&self) -> f64 {
+        if self.size == 0 {
+            return 0.0;
+        }
+        self.used_bytes() as f64 * 100.0 / self.size as f64
+    }
+    pub fn flushed_seq(&self) -> u64 {
+        self.state.read().flushed_seq
+    }
+    pub fn head_l(&self) -> u64 {
+        self.state.read().head_l
+    }
+    pub fn next_seq(&self) -> u64 {
+        self.state.read().next_seq
+    }
+    pub fn has_dirty(&self) -> bool {
+        !self.state.read().overlays.is_empty()
+    }
+
+    fn encode_header(flags: u32, seq: u64, hdd_offset: u64, len: u32, rec_bytes: u32, data_crc: u32) -> [u8; HDR_LEN] {
+        let mut h = [0u8; HDR_LEN];
+        h[0..4].copy_from_slice(MAGIC);
+        h[4..8].copy_from_slice(&flags.to_le_bytes());
+        h[8..16].copy_from_slice(&seq.to_le_bytes());
+        h[16..24].copy_from_slice(&hdd_offset.to_le_bytes());
+        h[24..28].copy_from_slice(&len.to_le_bytes());
+        h[28..32].copy_from_slice(&rec_bytes.to_le_bytes());
+        h[32..36].copy_from_slice(&data_crc.to_le_bytes());
+        let crc = crc32c::crc32c(&h[0..36]);
+        h[36..40].copy_from_slice(&crc.to_le_bytes());
+        h
+    }
+
+    /// (flags, seq, hdd_offset, len, rec_bytes, data_crc) if magic + header CRC are valid.
+    fn decode_header(h: &[u8]) -> Option<(u32, u64, u64, u32, u32, u32)> {
+        if h.len() < HDR_LEN || &h[0..4] != MAGIC {
+            return None;
+        }
+        let crc = u32::from_le_bytes(h[36..40].try_into().unwrap());
+        if crc32c::crc32c(&h[0..36]) != crc {
+            return None;
+        }
+        Some((
+            u32::from_le_bytes(h[4..8].try_into().unwrap()),
+            u64::from_le_bytes(h[8..16].try_into().unwrap()),
+            u64::from_le_bytes(h[16..24].try_into().unwrap()),
+            u32::from_le_bytes(h[24..28].try_into().unwrap()),
+            u32::from_le_bytes(h[28..32].try_into().unwrap()),
+            u32::from_le_bytes(h[32..36].try_into().unwrap()),
+        ))
+    }
+
+    fn insert_overlay(&self, st: &mut JState, seq: u64, hdd_offset: u64, len: u32, data_off: u64, end_l: u64) {
+        st.overlays.insert(
+            seq,
+            Overlay { hdd_offset, len, data_off, end_l, read_after_write: AtomicBool::new(false) },
+        );
+        let b0 = hdd_offset / self.block_size;
+        let b1 = (hdd_offset + len as u64 - 1) / self.block_size;
+        for b in b0..=b1 {
+            st.by_block.entry(b).or_default().push(seq);
+        }
+        st.dirty_bytes += len as u64;
+    }
+
+    /// Crash recovery: rebuilds the overlay set by scanning forward from the persisted head.
+    pub fn recover(
+        store: Arc<dyn CacheStore>,
+        base: u64,
+        size: u64,
+        block_size: u64,
+        head_l: u64,
+        flushed_seq: u64,
+    ) -> io::Result<Self> {
+        let j = Self::new(store.clone(), base, size, block_size, head_l, flushed_seq);
+        {
+            let mut st = j.state.write();
+            let mut p = head_l;
+            let mut expected = flushed_seq + 1;
+            let mut first = vec![0u8; REC_ALIGN as usize];
+            while p - head_l < size {
+                let phys = p % size;
+                store.read_at(base + phys, &mut first)?;
+                let Some((flags, seq, hdd_off, len, rec_bytes, data_crc)) = Self::decode_header(&first) else { break };
+                if seq != expected {
+                    break;
+                }
+                if flags & FLAG_WRAP != 0 {
+                    p += size - phys;
+                    expected += 1;
+                    continue;
+                }
+                let rb = rec_bytes as u64;
+                if len == 0
+                    || rb % REC_ALIGN != 0
+                    || (HDR_LEN as u64 + len as u64) > rb
+                    || rb != align_rec(HDR_LEN + len as usize) as u64
+                    || phys + rb > size
+                    || (p - head_l) + rb > size
+                {
+                    break;
+                }
+                let mut rec = vec![0u8; rb as usize];
+                rec[..REC_ALIGN as usize].copy_from_slice(&first);
+                if rb > REC_ALIGN {
+                    store.read_at(base + phys + REC_ALIGN, &mut rec[REC_ALIGN as usize..])?;
+                }
+                if crc32c::crc32c(&rec[HDR_LEN..HDR_LEN + len as usize]) != data_crc {
+                    break;
+                }
+                let end_l = p + rb;
+                j.insert_overlay(&mut st, seq, hdd_off, len, base + phys + HDR_LEN as u64, end_l);
+                p = end_l;
+                expected += 1;
+            }
+            st.tail_l = p;
+            st.next_seq = expected;
+        }
+        Ok(j)
+    }
+
+    /// Appends one record. Returns its sequence number, or `StorageFull` if the ring has no room.
+    pub fn append(&self, hdd_offset: u64, data: &[u8]) -> io::Result<u64> {
+        assert!(!data.is_empty() && data.len() <= self.max_data_len());
+        let _g = self.append_lock.lock();
+        let rec_bytes = align_rec(HDR_LEN + data.len()) as u64;
+        let (tail_l, head_l, next_seq) = {
+            let s = self.state.read();
+            (s.tail_l, s.head_l, s.next_seq)
+        };
+        let phys = tail_l % self.size;
+        let waste = if phys + rec_bytes > self.size { self.size - phys } else { 0 };
+        if waste + rec_bytes > self.size - (tail_l - head_l) {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "journal full"));
+        }
+        let mut seq = next_seq;
+        let mut tail = tail_l;
+        if waste > 0 {
+            let mut wrap = AlignedBuffer::new(REC_ALIGN as usize);
+            let h = Self::encode_header(FLAG_WRAP, seq, 0, 0, REC_ALIGN as u32, 0);
+            wrap[..HDR_LEN].copy_from_slice(&h);
+            self.store.write_at(self.base + phys, &wrap)?;
+            {
+                let mut s = self.state.write();
+                s.tail_l += waste;
+                s.next_seq += 1;
+            }
+            tail += waste;
+            seq += 1;
+        }
+        let phys = tail % self.size;
+        let mut rec = AlignedBuffer::new(rec_bytes as usize);
+        let h = Self::encode_header(0, seq, hdd_offset, data.len() as u32, rec_bytes as u32, crc32c::crc32c(data));
+        rec[..HDR_LEN].copy_from_slice(&h);
+        rec[HDR_LEN..HDR_LEN + data.len()].copy_from_slice(data);
+        self.store.write_at(self.base + phys, &rec)?;
+        let mut s = self.state.write();
+        let end_l = tail + rec_bytes;
+        self.insert_overlay(&mut s, seq, hdd_offset, data.len() as u32, self.base + phys + HDR_LEN as u64, end_l);
+        s.tail_l = end_l;
+        s.next_seq = seq + 1;
+        Ok(seq)
+    }
+
+    pub fn is_full_error(e: &io::Error) -> bool {
+        is_full(e)
+    }
+
+    /// Overlays intersecting `[start, start+len)` in sequence order, clipped, with data read from the
+    /// SSD. Marks the overlays as read-after-write (promotion filter).
+    pub fn snapshot_overlays(&self, start: u64, len: u64) -> io::Result<Vec<(u64, Vec<u8>)>> {
+        let s = self.state.read();
+        if s.overlays.is_empty() {
+            return Ok(Vec::new());
+        }
+        let end = start + len;
+        let b0 = start / self.block_size;
+        let b1 = (end - 1) / self.block_size;
+        let mut seqs: Vec<u64> = Vec::new();
+        for b in b0..=b1 {
+            if let Some(v) = s.by_block.get(&b) {
+                seqs.extend_from_slice(v);
+            }
+        }
+        seqs.sort_unstable();
+        seqs.dedup();
+        let mut out = Vec::new();
+        for seq in seqs {
+            let Some(ov) = s.overlays.get(&seq) else { continue };
+            let o_start = ov.hdd_offset;
+            let o_end = o_start + ov.len as u64;
+            let cs = o_start.max(start);
+            let ce = o_end.min(end);
+            if cs >= ce {
+                continue;
+            }
+            let mut buf = vec![0u8; (ce - cs) as usize];
+            self.store.read_at(ov.data_off + (cs - o_start), &mut buf)?;
+            ov.read_after_write.store(true, Ordering::Relaxed);
+            out.push((cs, buf));
+        }
+        Ok(out)
+    }
+
+    /// Takes up to `max_bytes` of the oldest overlays (at least one) with their data.
+    pub fn peek_batch(&self, max_bytes: usize) -> io::Result<Option<Batch>> {
+        let s = self.state.read();
+        let mut items = Vec::new();
+        let mut total = 0usize;
+        let mut upto = 0;
+        let mut end_l = 0;
+        for (&seq, ov) in s.overlays.iter() {
+            if !items.is_empty() && total + ov.len as usize > max_bytes {
+                break;
+            }
+            let mut data = vec![0u8; ov.len as usize];
+            self.store.read_at(ov.data_off, &mut data)?;
+            total += data.len();
+            upto = seq;
+            end_l = ov.end_l;
+            items.push(BatchItem {
+                seq,
+                hdd_offset: ov.hdd_offset,
+                data,
+                read_after_write: ov.read_after_write.load(Ordering::Relaxed),
+            });
+        }
+        if items.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Batch { upto_seq: upto, end_l, items }))
+    }
+
+    /// Values to persist in the superblock once a batch is durably on the HDD.
+    pub fn plan_completion(&self, batch: &Batch) -> Completion {
+        Completion { flushed_seq: batch.upto_seq, head_l: batch.end_l }
+    }
+
+    /// Drops flushed overlays and reclaims ring space. Call only after the superblock was persisted.
+    /// Returns the list of `read_after_write` `(hdd_offset, len)` ranges from the dropped overlays.
+    pub fn complete(&self, batch: &Batch, c: &Completion) -> Vec<(u64, u32)> {
+        let mut s = self.state.write();
+        let gone: Vec<u64> = s.overlays.range(..=batch.upto_seq).map(|(&k, _)| k).collect();
+        let mut raw_hits = Vec::new();
+        for seq in gone {
+            if let Some(ov) = s.overlays.remove(&seq) {
+                if ov.read_after_write.load(Ordering::Relaxed) {
+                    raw_hits.push((ov.hdd_offset, ov.len));
+                }
+                let b0 = ov.hdd_offset / self.block_size;
+                let b1 = (ov.hdd_offset + ov.len as u64 - 1) / self.block_size;
+                for b in b0..=b1 {
+                    if let Some(v) = s.by_block.get_mut(&b) {
+                        v.retain(|&x| x != seq);
+                        if v.is_empty() {
+                            s.by_block.remove(&b);
+                        }
+                    }
+                }
+                s.dirty_bytes -= ov.len as u64;
+            }
+        }
+        s.head_l = c.head_l;
+        s.flushed_seq = c.flushed_seq;
+        raw_hits
+    }
+
+    /// Forgets all overlays and positions (cache reset after the HDD is fully flushed).
+    pub fn reset_empty(&self) {
+        let mut s = self.state.write();
+        debug_assert!(s.overlays.is_empty());
+        s.head_l = s.tail_l;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::virtual_dev::{VirtualCacheConfig, VirtualCacheStore};
+
+    const BASE: u64 = 4096;
+    const SIZE: u64 = 64 * 1024;
+
+    fn store() -> Arc<VirtualCacheStore> {
+        VirtualCacheStore::new_shared(VirtualCacheConfig { capacity_bytes: 1 << 20, ..Default::default() }).unwrap()
+    }
+    fn jr(s: &Arc<VirtualCacheStore>) -> WriteBackJournal {
+        WriteBackJournal::new(s.clone(), BASE, SIZE, 65536, 0, 0)
+    }
+
+    #[test]
+    fn append_and_overlay_clipping() {
+        let s = store();
+        let j = jr(&s);
+        j.append(1000, &[1u8; 600]).unwrap();
+        j.append(1200, &[2u8; 100]).unwrap(); // newer, overlaps the first
+        let v = j.snapshot_overlays(1100, 300).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].0, 1100);
+        assert_eq!(v[0].1.len(), 300);
+        assert!(v[0].1.iter().all(|&b| b == 1));
+        assert_eq!(v[1].0, 1200);
+        assert!(v[1].1.iter().all(|&b| b == 2));
+        assert!(j.snapshot_overlays(5000, 100).unwrap().is_empty());
+        assert_eq!(j.dirty_bytes(), 700);
+    }
+
+    #[test]
+    fn full_wrap_and_reclaim() {
+        let s = store();
+        let j = jr(&s);
+        let data = vec![9u8; 8000]; // 12 KiB records
+        let mut n = 0;
+        loop {
+            match j.append(n * 8192, &data) {
+                Ok(_) => n += 1,
+                Err(e) => {
+                    assert!(WriteBackJournal::is_full_error(&e));
+                    break;
+                }
+            }
+        }
+        assert!(n >= 4);
+        let b = j.peek_batch(usize::MAX).unwrap().unwrap();
+        assert_eq!(b.items.len() as u64, n);
+        let c = j.plan_completion(&b);
+        j.complete(&b, &c);
+        assert_eq!(j.dirty_bytes(), 0);
+        assert_eq!(j.used_bytes(), 0);
+        // wrap-around after reclaim
+        for i in 0..n {
+            j.append(i * 8192, &data).unwrap();
+        }
+        assert_eq!(j.dirty_records() as u64, n);
+    }
+
+    #[test]
+    fn recovery_rebuilds_overlays_across_wrap() {
+        let s = store();
+        let j = jr(&s);
+        let data = vec![5u8; 10_000];
+        for i in 0..4 {
+            j.append(i * 10_000, &data).unwrap();
+        }
+        // flush the first two durably, keep two dirty and force a wrap
+        let b = j.peek_batch(20_000).unwrap().unwrap();
+        assert_eq!(b.items.len(), 2);
+        let c = j.plan_completion(&b);
+        j.complete(&b, &c);
+        let (fs, head) = (c.flushed_seq, c.head_l);
+        for i in 4..6 {
+            j.append(i * 10_000, &vec![i as u8; 10_000]).unwrap();
+        }
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, head, fs).unwrap();
+        assert_eq!(r.dirty_records(), 4);
+        assert_eq!(r.next_seq(), j.next_seq());
+        let v = r.snapshot_overlays(5 * 10_000, 10_000).unwrap();
+        assert!(v[0].1.iter().all(|&b| b == 5));
+        // recovered journal keeps appending contiguously
+        r.append(0, &[1u8; 512]).unwrap();
+    }
+
+    #[test]
+    fn recovery_stops_at_torn_record() {
+        let s = store();
+        let j = jr(&s);
+        j.append(0, &[1u8; 4000]).unwrap();
+        j.append(4096, &[2u8; 4000]).unwrap();
+        j.append(8192, &[3u8; 4000]).unwrap();
+        // corrupt the second record's data (record 2 starts at BASE + 4096)
+        s.write_at(BASE + 4096 + 200, &[0xEE; 16]).unwrap();
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, 0, 0).unwrap();
+        assert_eq!(r.dirty_records(), 1, "records after the first torn record are discarded");
+        assert_eq!(r.next_seq(), 2);
+    }
+
+    #[test]
+    fn stale_header_from_old_lap_is_ignored() {
+        let s = store();
+        let j = jr(&s);
+        for i in 0..3 {
+            j.append(i * 100, &[7u8; 100]).unwrap();
+        }
+        let b = j.peek_batch(usize::MAX).unwrap().unwrap();
+        let c = j.plan_completion(&b);
+        j.complete(&b, &c);
+        // Recovering from the post-flush head must see nothing even though old records remain on disk.
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, c.head_l, c.flushed_seq).unwrap();
+        assert_eq!(r.dirty_records(), 0);
+        assert_eq!(r.next_seq(), c.flushed_seq + 1);
+    }
+}

@@ -1,0 +1,275 @@
+use openwincache_engine::backend::virtual_dev::{
+    Backing, VirtualCacheConfig, VirtualCacheStore, VirtualDisk, VirtualDiskConfig,
+};
+use openwincache_engine::rules::RuleAction;
+use openwincache_engine::{BlockDevice, CacheEngine, EngineConfig};
+use openwincache_protocol::{CacheMode, EnginePolicy, WorkloadProfile};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn mk_devs(hdd_mb: u64, cache_mb: u64, seek_us: u64, smr_every: u64, smr_us: u64) -> (Arc<VirtualDisk>, Arc<VirtualCacheStore>) {
+    let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+        capacity_bytes: hdd_mb * 1024 * 1024,
+        sector_size: 512,
+        backing: Backing::Memory,
+        seek_latency_us: seek_us,
+        smr_spike_every_n_writes: smr_every,
+        smr_spike_us: smr_us,
+        ..Default::default()
+    })
+    .unwrap();
+    let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+        capacity_bytes: cache_mb * 1024 * 1024,
+        backing: Backing::Memory,
+        latency_us: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    (hdd, ssd)
+}
+
+fn wait_for_promos() {
+    std::thread::sleep(Duration::from_millis(80));
+}
+
+#[test]
+fn write_through_caches_reads_and_invalidates_on_write() {
+    let (hdd, ssd) = mk_devs(8, 2, 0, 0, 0);
+    let pat = vec![0xA5u8; 65536];
+    hdd.write_at(0, &pat).unwrap();
+
+    let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
+    let mut buf = vec![0u8; 65536];
+
+    // Cold read -> HDD miss -> async promotion
+    eng.read(0, &mut buf).unwrap();
+    assert_eq!(buf, pat);
+    wait_for_promos();
+
+    let hdd_reads_after_cold = hdd.stats().reads();
+    // Warm read -> SSD hit (no additional HDD reads!)
+    eng.read(0, &mut buf).unwrap();
+    assert_eq!(buf, pat);
+    assert_eq!(hdd.stats().reads(), hdd_reads_after_cold);
+    assert!(eng.telemetry().read_hits >= 1);
+
+    // Write-through invalidates before returning -> subsequent read MUST see new data
+    let new_pat = vec![0x5Au8; 65536];
+    eng.write(0, &new_pat, false).unwrap();
+    eng.read(0, &mut buf).unwrap();
+    assert_eq!(buf, new_pat);
+
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn clean_and_unclean_shutdown_behavior() {
+    let (hdd, ssd) = mk_devs(8, 2, 0, 0, 0);
+    hdd.write_at(0, &[1u8; 65536]).unwrap();
+
+    // First run + clean shutdown
+    {
+        let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
+        assert!(!eng.was_clean_start());
+        let mut b = vec![0u8; 65536];
+        eng.read(0, &mut b).unwrap();
+        wait_for_promos();
+        eng.shutdown().unwrap();
+    }
+
+    // Second run sees clean_shutdown = true, read index starts cold (re-reads HDD once), then simulate unclean drop
+    {
+        let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
+        assert!(eng.was_clean_start());
+        assert_eq!(eng.telemetry().cache_used_bytes, 0, "read pool always starts cold");
+        let mut b = vec![0u8; 65536];
+        eng.read(0, &mut b).unwrap();
+        assert_eq!(b, [1u8; 65536]);
+        wait_for_promos();
+        // Drop WITHOUT calling shutdown() -> simulates BSOD/crash
+        drop(eng);
+    }
+
+    // Update HDD directly (simulating out-of-band or stale scenario) -> third run must see unclean start and NOT serve stale data
+    hdd.write_at(0, &[9u8; 65536]).unwrap();
+    let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
+    assert!(!eng.was_clean_start());
+    let mut b = vec![0u8; 65536];
+    eng.read(0, &mut b).unwrap();
+    assert_eq!(b, [9u8; 65536]);
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn workload_profiles_behave_as_designed() {
+    // Gaming & Apps bypasses long sequential reads
+    let (hdd, ssd) = mk_devs(16, 2, 0, 0, 0);
+    let eng = CacheEngine::new(
+        hdd.clone(),
+        ssd.clone(),
+        EngineConfig {
+            policy: EnginePolicy::for_profile(WorkloadProfile::GamingAndApps),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut b = vec![0u8; 512 * 1024]; // 512 KiB sequential read >= 256 KiB threshold
+    eng.read(0, &mut b).unwrap();
+    eng.read(512 * 1024, &mut b).unwrap();
+    wait_for_promos();
+    assert!(eng.telemetry().sequential_bypasses > 0);
+    assert_eq!(eng.telemetry().cache_used_bytes, 0);
+    eng.shutdown().unwrap();
+
+    // Media & Video caches sequential streams AND performs read-ahead
+    let (hdd2, ssd2) = mk_devs(16, 4, 0, 0, 0);
+    let eng2 = CacheEngine::new(
+        hdd2,
+        ssd2,
+        EngineConfig {
+            policy: EnginePolicy::for_profile(WorkloadProfile::MediaAndVideo),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut b2 = vec![0u8; 64 * 1024];
+    eng2.read(0, &mut b2).unwrap();
+    eng2.read(64 * 1024, &mut b2).unwrap(); // sequential stream -> triggers read-ahead of 4 blocks
+    wait_for_promos();
+    assert!(eng2.telemetry().promotions >= 4, "media profile should cache + read-ahead");
+    eng2.shutdown().unwrap();
+}
+
+#[test]
+fn rules_precedence_and_prewarm() {
+    let (hdd, ssd) = mk_devs(8, 2, 0, 0, 0);
+    hdd.write_at(0, &[7u8; 128 * 1024]).unwrap();
+    let eng = CacheEngine::new(hdd.clone(), ssd, EngineConfig::default()).unwrap();
+    eng.set_profile(WorkloadProfile::GamingAndApps); // bypasses sequential by default
+
+    // Pin blocks 0..128K, but Exclude 64K..128K (Exclude > Pin > Profile)
+    eng.rules().register_virtual_extent(0, 128 * 1024, RuleAction::Pin);
+    eng.rules().register_virtual_extent(64 * 1024, 64 * 1024, RuleAction::Exclude);
+    eng.rules().register_virtual_folder("V:\\Games\\Hot", vec![(0, 64 * 1024)]);
+
+    let warmed = eng.prewarm_folder("V:\\Games\\Hot").unwrap();
+    assert_eq!(warmed, 1);
+
+    // Block 0 is now warm hit; block 1 (excluded) must bypass even on repeated reads
+    let hdd_before = hdd.stats().reads();
+    let mut b = vec![0u8; 65536];
+    eng.read(0, &mut b).unwrap();
+    assert_eq!(b, [7u8; 65536]);
+    assert_eq!(hdd.stats().reads(), hdd_before, "prewarmed block must hit SSD");
+
+    eng.read(64 * 1024, &mut b).unwrap();
+    wait_for_promos();
+    eng.read(64 * 1024, &mut b).unwrap();
+    assert!(eng.telemetry().sequential_bypasses > 0);
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn write_back_three_tier_flush_and_write_to_read_promotion() {
+    let (hdd, ssd) = mk_devs(8, 2, 0, 4, 2000);
+    let eng = CacheEngine::new(
+        hdd.clone(),
+        ssd.clone(),
+        EngineConfig {
+            cache_mode: CacheMode::WriteBack,
+            fg_idle_gap: Duration::from_millis(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Write block 0 (read after write -> promoted on flush) & block 2 (write-once -> NOT promoted)
+    let d0 = vec![0x11u8; 65536];
+    let d2 = vec![0x22u8; 65536];
+    eng.write(0, &d0, false).unwrap();
+    eng.write(2 * 65536, &d2, false).unwrap();
+
+    // Read block 0 while dirty -> tier 1 dirty hit + marks read_after_write
+    let mut r = vec![0u8; 65536];
+    eng.read(0, &mut r).unwrap();
+    assert_eq!(r, d0);
+    assert!(eng.telemetry().dirty_hits >= 1);
+
+    // Flush dirty blocks to HDD
+    eng.flush_all_dirty().unwrap();
+    wait_for_promos();
+
+    let mut on_hdd = vec![0u8; 65536];
+    hdd.read_at(0, &mut on_hdd).unwrap();
+    assert_eq!(on_hdd, d0);
+    hdd.read_at(2 * 65536, &mut on_hdd).unwrap();
+    assert_eq!(on_hdd, d2);
+
+    // Block 0 (read_after_write) should be warm in read cache; block 2 should NOT have been promoted
+    let hdd_reads = hdd.stats().reads();
+    eng.read(0, &mut r).unwrap();
+    assert_eq!(hdd.stats().reads(), hdd_reads, "read-after-write block stayed in read cache");
+
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn hdd_fingerprint_mismatch_refuses_dirty_replay_but_allows_clean_reformat() {
+    let (hdd_a, ssd) = mk_devs(8, 2, 0, 0, 0);
+    hdd_a.set_fingerprint(0xAAAA_1111);
+    let hdd_b = VirtualDisk::new_shared(VirtualDiskConfig {
+        capacity_bytes: 8 * 1024 * 1024,
+        sector_size: 512,
+        backing: Backing::Memory,
+        ..Default::default()
+    })
+    .unwrap();
+    hdd_b.set_fingerprint(0xBBBB_2222);
+
+    // 1. Write dirty data in Write-Back mode with flusher paused, then crash (drop without shutdown)
+    let eng_a = CacheEngine::new(
+        hdd_a.clone(),
+        ssd.clone(),
+        EngineConfig {
+            cache_mode: CacheMode::WriteBack,
+            fg_idle_gap: Duration::from_secs(60),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    eng_a.pause_flusher(true);
+    eng_a.write(0, &vec![0xABu8; 65536], true).unwrap();
+    assert!(eng_a.telemetry().dirty_bytes > 0);
+    drop(eng_a);
+
+    assert!(openwincache_engine::engine::store_has_dirty_journal(ssd.clone()).unwrap());
+
+    // 2. Opening the same SSD cache against HDD B must REFUSE to replay HDD A's dirty journal!
+    let err = CacheEngine::new(
+        hdd_b.clone(),
+        ssd.clone(),
+        EngineConfig { cache_mode: CacheMode::WriteBack, ..Default::default() },
+    )
+    .err()
+    .expect("must refuse dirty cache belonging to another disk");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 3. Reopening against HDD A recovers and cleanly shuts down (flushing dirty data to HDD A)
+    let eng_a2 = CacheEngine::new(
+        hdd_a.clone(),
+        ssd.clone(),
+        EngineConfig { cache_mode: CacheMode::WriteBack, ..Default::default() },
+    )
+    .unwrap();
+    eng_a2.shutdown().unwrap();
+    assert!(!openwincache_engine::engine::store_has_dirty_journal(ssd.clone()).unwrap());
+
+    // 4. Now that the cache is cleanly flushed, pointing it at HDD B reformats cleanly!
+    let eng_b = CacheEngine::new(
+        hdd_b.clone(),
+        ssd.clone(),
+        EngineConfig { cache_mode: CacheMode::WriteThrough, ..Default::default() },
+    )
+    .unwrap();
+    eng_b.shutdown().unwrap();
+}

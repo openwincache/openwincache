@@ -1,0 +1,244 @@
+use openwincache_engine::backend::virtual_dev::{
+    Backing, VirtualCacheConfig, VirtualCacheStore, VirtualDisk, VirtualDiskConfig,
+};
+use openwincache_engine::iscsi::{IscsiInitiatorClient, IscsiTargetServer, DEFAULT_TARGET_IQN};
+use openwincache_engine::{CacheEngine, EngineConfig};
+use openwincache_protocol::{CacheMode, EnginePolicy, ServiceMode};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+#[test]
+fn loopback_iscsi_full_protocol_and_cache_speedup() {
+    // 16 MiB virtual HDD with 5 ms seek latency, 4 MiB fast virtual SSD
+    let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+        capacity_bytes: 16 * 1024 * 1024,
+        sector_size: 512,
+        backing: Backing::Memory,
+        seek_latency_us: 5000,
+        ..Default::default()
+    })
+    .unwrap();
+    let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+        capacity_bytes: 4 * 1024 * 1024,
+        backing: Backing::Memory,
+        latency_us: 0,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let engine = CacheEngine::new(
+        hdd.clone(),
+        ssd,
+        EngineConfig {
+            service_mode: ServiceMode::Sandbox,
+            cache_mode: CacheMode::WriteThrough,
+            policy: EnginePolicy::default(),
+            iscsi_endpoint: "127.0.0.1:0".into(),
+            fg_idle_gap: Duration::from_millis(10),
+        },
+    )
+    .unwrap();
+
+    let srv = IscsiTargetServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        DEFAULT_TARGET_IQN,
+        engine.clone(),
+    )
+    .unwrap();
+    let addr = srv.local_addr();
+
+    // 1. Discovery
+    let found = IscsiInitiatorClient::discover(addr).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, DEFAULT_TARGET_IQN);
+
+    // 2. Normal login + SCSI discovery commands
+    let mut client = IscsiInitiatorClient::connect(addr, DEFAULT_TARGET_IQN).unwrap();
+    client.nop_ping().unwrap();
+    client.test_unit_ready().unwrap();
+
+    let inq = client.inquiry().unwrap();
+    assert_eq!(&inq[8..16], b"OWCACHE ");
+    assert!(!client.inquiry_vpd(0x00).unwrap().is_empty());
+    assert!(!client.inquiry_vpd(0x80).unwrap().is_empty());
+    assert!(!client.inquiry_vpd(0x83).unwrap().is_empty());
+    assert!(!client.inquiry_vpd(0xB0).unwrap().is_empty());
+    assert!(!client.report_luns().unwrap().is_empty());
+    assert!(!client.mode_sense_10(0x08).unwrap().is_empty());
+
+    let (cap10, sec10) = client.read_capacity_10().unwrap();
+    let (cap16, sec16) = client.read_capacity().unwrap();
+    assert_eq!(sec10, 512);
+    assert_eq!(sec16, 512);
+    assert_eq!(cap10 as u64, cap16);
+    assert_eq!(cap16, (16 * 1024 * 1024) / 512);
+
+    // 3. Large R2T write (128 KiB > 64 KiB immediate data) + FUA + Sync
+    let big: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    client.write_blocks(0, &big, 512, true).unwrap();
+    client.synchronize_cache().unwrap();
+
+    // Write 6 blocks spaced > 1.2 MiB apart so every cold read incurs a full 5 ms seek.
+    let lbas = [2560u64, 5120, 7680, 10240, 12800, 15360];
+    let pat = vec![0x5Eu8; 65536];
+    for &lba in &lbas {
+        client.write_blocks(lba, &pat, 512, false).unwrap();
+    }
+
+    // Cold reads -> HDD misses (6 seeks * 5ms >= 25ms)
+    let t0 = Instant::now();
+    for &lba in &lbas {
+        let got = client.read_blocks(lba, 128, 512).unwrap();
+        assert_eq!(got, pat);
+    }
+    let cold_elapsed = t0.elapsed();
+    assert!(cold_elapsed >= Duration::from_millis(25), "cold_elapsed={cold_elapsed:?}");
+
+    std::thread::sleep(Duration::from_millis(100)); // allow async SSD promotions
+    let hdd_reads_after_cold = hdd.stats().reads();
+
+    // Warm reads -> SSD cache hits (0 additional HDD reads, much faster than cold)
+    let t1 = Instant::now();
+    for &lba in &lbas {
+        let got = client.read_blocks(lba, 128, 512).unwrap();
+        assert_eq!(got, pat);
+    }
+    let warm_elapsed = t1.elapsed();
+    assert_eq!(hdd.stats().reads(), hdd_reads_after_cold, "warm reads must not hit HDD");
+    assert!(engine.telemetry().read_hits >= lbas.len() as u64);
+    assert!(warm_elapsed < cold_elapsed, "warm={warm_elapsed:?} should beat cold={cold_elapsed:?}");
+
+    client.logout().unwrap();
+    srv.shutdown();
+    engine.shutdown().unwrap();
+}
+
+#[test]
+fn iscsi_target_handles_tmf_pipelined_cmds_during_r2t_and_underflow() {
+    use openwincache_engine::iscsi::pdu::*;
+    use std::net::TcpStream;
+
+    let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+        capacity_bytes: 8 * 1024 * 1024,
+        sector_size: 512,
+        backing: Backing::Memory,
+        ..Default::default()
+    })
+    .unwrap();
+    let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+        capacity_bytes: 2 * 1024 * 1024,
+        backing: Backing::Memory,
+        ..Default::default()
+    })
+    .unwrap();
+    let engine = CacheEngine::new(hdd, ssd, EngineConfig::default()).unwrap();
+    let srv = IscsiTargetServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        DEFAULT_TARGET_IQN,
+        engine.clone(),
+    )
+    .unwrap();
+
+    let mut stream = TcpStream::connect(srv.local_addr()).unwrap();
+    stream.set_nodelay(true).unwrap();
+
+    // 1. Login to FullFeature
+    let mut login = Pdu::new(OP_LOGIN_REQ);
+    login.set_flags(0x80 | (1 << 2) | 3);
+    login.set_isid(&[0x40, 0, 1, 2, 3, 4]);
+    login.set_itt(1);
+    login.set_u32_at(24, 1);
+    login.data = encode_kv(&[
+        ("InitiatorName", "iqn.2026-04.org.openwincache:pipeline-test"),
+        ("SessionType", "Normal"),
+        ("TargetName", DEFAULT_TARGET_IQN),
+    ]);
+    login.write_to(&mut stream).unwrap();
+    let lresp = Pdu::read_from(&mut stream).unwrap();
+    assert_eq!(lresp.opcode(), OP_LOGIN_RESP);
+
+    // 2. INQUIRY requesting 96 bytes (standard INQUIRY returns 36 -> must set Underflow bit + residual 60)
+    let mut inq = Pdu::new(OP_SCSI_CMD);
+    inq.set_flags(0xC0); // F + R
+    inq.set_itt(2);
+    inq.set_u32_at(20, 96);
+    inq.set_u32_at(24, 2);
+    inq.bhs[32] = 0x12;
+    inq.bhs[36] = 96;
+    inq.write_to(&mut stream).unwrap();
+    let inq_resp = Pdu::read_from(&mut stream).unwrap();
+    assert_eq!(inq_resp.opcode(), OP_DATA_IN);
+    assert_eq!(inq_resp.data.len(), 36);
+    assert_ne!(inq_resp.flags() & 0x04, 0, "must set underflow bit");
+    assert_eq!(inq_resp.u32_at(44), 60, "residual count must equal 96 - 36");
+
+    // 3. Task Management Function (LUN RESET) must reply OP_TMF_RESP without closing connection
+    let mut tmf = Pdu::new(OP_TMF_REQ);
+    tmf.set_immediate(true);
+    tmf.set_flags(0x80 | 5); // F=1, LUN RESET
+    tmf.set_itt(3);
+    tmf.set_u32_at(24, 3);
+    tmf.write_to(&mut stream).unwrap();
+    let tmf_resp = Pdu::read_from(&mut stream).unwrap();
+    assert_eq!(tmf_resp.opcode(), OP_TMF_RESP);
+    assert_eq!(tmf_resp.bhs[2], 0x00);
+
+    // 4. Start 128 KiB write (64 KiB immediate -> triggers R2T), then interleave NOP-Out + pipelined TUR before Data-Out!
+    let payload: Vec<u8> = (0..131072usize).map(|i| (i & 0xFF) as u8).collect();
+    let mut wcmd = Pdu::new(OP_SCSI_CMD);
+    wcmd.set_flags(0xA0); // F + W
+    wcmd.set_itt(10);
+    wcmd.set_u32_at(20, 131072);
+    wcmd.set_u32_at(24, 3);
+    wcmd.bhs[32] = 0x2A; // WRITE(10)
+    wcmd.bhs[34..38].copy_from_slice(&0u32.to_be_bytes());
+    wcmd.bhs[39..41].copy_from_slice(&256u16.to_be_bytes());
+    wcmd.data = payload[..65536].to_vec();
+    wcmd.write_to(&mut stream).unwrap();
+
+    let r2t = Pdu::read_from(&mut stream).unwrap();
+    assert_eq!(r2t.opcode(), OP_R2T);
+    let ttt = r2t.u32_at(20);
+
+    // Send NOP-Out mid-R2T
+    let mut nop = Pdu::new(OP_NOP_OUT);
+    nop.set_immediate(true);
+    nop.set_final(true);
+    nop.set_itt(11);
+    nop.set_u32_at(20, 0xFFFF_FFFF);
+    nop.set_u32_at(24, 4);
+    nop.data = b"mid-r2t".to_vec();
+    nop.write_to(&mut stream).unwrap();
+    let nop_in = Pdu::read_from(&mut stream).unwrap();
+    assert_eq!(nop_in.opcode(), OP_NOP_IN);
+    assert_eq!(nop_in.data, b"mid-r2t");
+
+    // Pipeline a TEST UNIT READY mid-R2T, THEN send the Data-Out!
+    let mut tur = Pdu::new(OP_SCSI_CMD);
+    tur.set_flags(0x80);
+    tur.set_itt(12);
+    tur.set_u32_at(24, 4);
+    tur.write_to(&mut stream).unwrap();
+
+    let mut dout = Pdu::new(OP_DATA_OUT);
+    dout.set_final(true);
+    dout.set_itt(10);
+    dout.set_u32_at(20, ttt);
+    dout.set_u32_at(40, 65536);
+    dout.data = payload[65536..].to_vec();
+    dout.write_to(&mut stream).unwrap();
+
+    let wresp = Pdu::read_from(&mut stream).unwrap();
+    assert_eq!(wresp.opcode(), OP_SCSI_RESP);
+    assert_eq!(wresp.itt(), 10);
+    assert_eq!(wresp.bhs[3], 0x00);
+
+    let tur_resp = Pdu::read_from(&mut stream).unwrap();
+    assert_eq!(tur_resp.opcode(), OP_SCSI_RESP);
+    assert_eq!(tur_resp.itt(), 12);
+    assert_eq!(tur_resp.bhs[3], 0x00);
+
+    drop(stream);
+    srv.shutdown();
+    engine.shutdown().unwrap();
+}

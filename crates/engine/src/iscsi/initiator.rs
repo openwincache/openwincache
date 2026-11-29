@@ -1,0 +1,286 @@
+//! Built-in RFC 3720 iSCSI loopback client for zero-OS-touch automated tests and CLI tools.
+
+use crate::iscsi::pdu::*;
+use crate::iscsi::scsi::STATUS_GOOD;
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+
+pub struct IscsiInitiatorClient {
+    stream: TcpStream,
+    cmd_sn: u32,
+    exp_stat_sn: u32,
+    itt_gen: u32,
+}
+
+impl IscsiInitiatorClient {
+    fn next_itt(&mut self) -> u32 {
+        self.itt_gen += 1;
+        self.itt_gen
+    }
+    fn next_cmd_sn(&mut self) -> u32 {
+        let v = self.cmd_sn;
+        self.cmd_sn += 1;
+        v
+    }
+
+    /// Discovers targets on `addr` via `SendTargets=All`, then logs out. Returns `(iqn, portal)`.
+    pub fn discover(addr: SocketAddr) -> io::Result<Vec<(String, String)>> {
+        let mut c = Self::login(addr, "Discovery", None)?;
+        let mut req = Pdu::new(OP_TEXT_REQ);
+        req.set_final(true);
+        let itt = c.next_itt();
+        let csn = c.next_cmd_sn();
+        req.set_itt(itt);
+        req.set_u32_at(20, 0xFFFF_FFFF);
+        req.set_u32_at(24, csn);
+        req.set_u32_at(28, c.exp_stat_sn);
+        req.data = encode_kv(&[("SendTargets", "All")]);
+        req.write_to(&mut c.stream)?;
+        let resp = Pdu::read_from(&mut c.stream)?;
+        if resp.opcode() != OP_TEXT_RESP {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "expected TextResp"));
+        }
+        c.exp_stat_sn = resp.u32_at(24) + 1;
+        let kvs = parse_kv(&resp.data);
+        let _ = c.logout();
+        let mut out = Vec::new();
+        let mut cur_name = None;
+        for (k, v) in kvs {
+            if k == "TargetName" {
+                cur_name = Some(v);
+            } else if k == "TargetAddress" {
+                if let Some(n) = cur_name.take() {
+                    out.push((n, v));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn connect(addr: SocketAddr, target_iqn: &str) -> io::Result<Self> {
+        Self::login(addr, "Normal", Some(target_iqn))
+    }
+
+    fn login(addr: SocketAddr, session_type: &str, target: Option<&str>) -> io::Result<Self> {
+        let stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+        let mut c = IscsiInitiatorClient { stream, cmd_sn: 1, exp_stat_sn: 0, itt_gen: 100 };
+
+        let mut req = Pdu::new(OP_LOGIN_REQ);
+        req.set_flags(0x80 | (1 << 2) | 3); // T=1, CSG=1 (Operational), NSG=3 (FullFeature)
+        req.set_isid(&[0x40, 0x00, 0x01, 0x37, 0x00, 0x01]);
+        let itt = c.next_itt();
+        let csn = c.next_cmd_sn();
+        req.set_itt(itt);
+        req.set_u32_at(24, csn);
+        req.set_u32_at(28, 0);
+        let mut pairs = vec![
+            ("InitiatorName", "iqn.2026-04.org.openwincache:test-initiator"),
+            ("SessionType", session_type),
+            ("HeaderDigest", "None"),
+            ("DataDigest", "None"),
+            ("MaxRecvDataSegmentLength", "262144"),
+            ("InitialR2T", "Yes"),
+            ("ImmediateData", "Yes"),
+            ("DataPDUInOrder", "Yes"),
+            ("DataSequenceInOrder", "Yes"),
+        ];
+        if let Some(t) = target {
+            pairs.push(("TargetName", t));
+        }
+        req.data = encode_kv(&pairs);
+        req.write_to(&mut c.stream)?;
+        let resp = Pdu::read_from(&mut c.stream)?;
+        if resp.opcode() != OP_LOGIN_RESP || resp.bhs[36] != 0 {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "iSCSI login failed"));
+        }
+        c.exp_stat_sn = resp.u32_at(24) + 1;
+        Ok(c)
+    }
+
+    pub fn nop_ping(&mut self) -> io::Result<()> {
+        let mut p = Pdu::new(OP_NOP_OUT);
+        p.set_immediate(true);
+        p.set_final(true);
+        let itt = self.next_itt();
+        p.set_itt(itt);
+        p.set_u32_at(20, 0xFFFF_FFFF);
+        p.set_u32_at(24, self.cmd_sn);
+        p.set_u32_at(28, self.exp_stat_sn);
+        p.data = b"ping".to_vec();
+        p.write_to(&mut self.stream)?;
+        let r = Pdu::read_from(&mut self.stream)?;
+        if r.opcode() != OP_NOP_IN || r.data != b"ping" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad NOP-In"));
+        }
+        self.exp_stat_sn = r.u32_at(24) + 1;
+        Ok(())
+    }
+
+    fn scsi(&mut self, cdb: [u8; 16], read_len: u32, write_data: &[u8]) -> io::Result<Vec<u8>> {
+        let is_write = !write_data.is_empty();
+        let mut cmd = Pdu::new(OP_SCSI_CMD);
+        let mut flags = 0x80u8; // F=1
+        if read_len > 0 {
+            flags |= 0x40; // R
+        }
+        if is_write {
+            flags |= 0x20; // W
+        }
+        cmd.set_flags(flags);
+        let itt = self.next_itt();
+        let csn = self.next_cmd_sn();
+        cmd.set_itt(itt);
+        let exp = if is_write { write_data.len() as u32 } else { read_len };
+        cmd.set_u32_at(20, exp);
+        cmd.set_u32_at(24, csn);
+        cmd.set_u32_at(28, self.exp_stat_sn);
+        cmd.bhs[32..48].copy_from_slice(&cdb);
+        let imm = write_data.len().min(65536);
+        if imm > 0 {
+            cmd.data = write_data[..imm].to_vec();
+        }
+        cmd.write_to(&mut self.stream)?;
+
+        let mut received = Vec::new();
+        loop {
+            let p = Pdu::read_from(&mut self.stream)?;
+            match p.opcode() {
+                OP_R2T => {
+                    let ttt = p.u32_at(20);
+                    let off = p.u32_at(40) as usize;
+                    let len = p.u32_at(44) as usize;
+                    let mut sent = 0usize;
+                    let mut dsn = 0u32;
+                    while sent < len {
+                        let chunk = (len - sent).min(65536);
+                        let mut dout = Pdu::new(OP_DATA_OUT);
+                        dout.set_final(sent + chunk == len);
+                        dout.set_itt(itt);
+                        dout.set_u32_at(20, ttt);
+                        dout.set_u32_at(28, self.exp_stat_sn);
+                        dout.set_u32_at(36, dsn);
+                        dout.set_u32_at(40, (off + sent) as u32);
+                        dout.data = write_data[off + sent..off + sent + chunk].to_vec();
+                        dout.write_to(&mut self.stream)?;
+                        sent += chunk;
+                        dsn += 1;
+                    }
+                }
+                OP_DATA_IN => {
+                    received.extend_from_slice(&p.data);
+                    if (p.flags() & 0x01) != 0 {
+                        self.exp_stat_sn = p.u32_at(24) + 1;
+                        if p.bhs[3] != STATUS_GOOD {
+                            return Err(io::Error::other(format!("SCSI status {}", p.bhs[3])));
+                        }
+                        return Ok(received);
+                    }
+                }
+                OP_SCSI_RESP => {
+                    self.exp_stat_sn = p.u32_at(24) + 1;
+                    if p.bhs[3] != STATUS_GOOD {
+                        return Err(io::Error::other(format!("SCSI check condition status={}", p.bhs[3])));
+                    }
+                    return Ok(received);
+                }
+                op => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected opcode {op:#x}"))),
+            }
+        }
+    }
+
+    pub fn test_unit_ready(&mut self) -> io::Result<()> {
+        self.scsi([0; 16], 0, &[]).map(|_| ())
+    }
+
+    pub fn inquiry(&mut self) -> io::Result<Vec<u8>> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x12;
+        cdb[4] = 36;
+        self.scsi(cdb, 36, &[])
+    }
+
+    pub fn inquiry_vpd(&mut self, page: u8) -> io::Result<Vec<u8>> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x12;
+        cdb[1] = 0x01;
+        cdb[2] = page;
+        cdb[4] = 64;
+        self.scsi(cdb, 64, &[])
+    }
+
+    pub fn report_luns(&mut self) -> io::Result<Vec<u8>> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0xA0;
+        cdb[6..10].copy_from_slice(&64u32.to_be_bytes());
+        self.scsi(cdb, 64, &[])
+    }
+
+    pub fn mode_sense_10(&mut self, page: u8) -> io::Result<Vec<u8>> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x5A;
+        cdb[2] = page;
+        cdb[7..9].copy_from_slice(&64u16.to_be_bytes());
+        self.scsi(cdb, 64, &[])
+    }
+
+    /// Returns `(total_sectors, sector_size)`.
+    pub fn read_capacity(&mut self) -> io::Result<(u64, u32)> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x9E;
+        cdb[1] = 0x10;
+        cdb[10..14].copy_from_slice(&32u32.to_be_bytes());
+        let d = self.scsi(cdb, 32, &[])?;
+        let last = u64::from_be_bytes(d[0..8].try_into().unwrap());
+        let sector = u32::from_be_bytes(d[8..12].try_into().unwrap());
+        Ok((last + 1, sector))
+    }
+
+    pub fn read_capacity_10(&mut self) -> io::Result<(u32, u32)> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x25;
+        let d = self.scsi(cdb, 8, &[])?;
+        let last = u32::from_be_bytes(d[0..4].try_into().unwrap());
+        let sector = u32::from_be_bytes(d[4..8].try_into().unwrap());
+        Ok((last + 1, sector))
+    }
+
+    pub fn read_blocks(&mut self, lba: u64, blocks: u32, sector_size: u32) -> io::Result<Vec<u8>> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x88; // READ(16)
+        cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+        cdb[10..14].copy_from_slice(&blocks.to_be_bytes());
+        self.scsi(cdb, blocks * sector_size, &[])
+    }
+
+    pub fn write_blocks(&mut self, lba: u64, data: &[u8], sector_size: u32, fua: bool) -> io::Result<()> {
+        let blocks = (data.len() / sector_size as usize) as u32;
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x8A; // WRITE(16)
+        if fua {
+            cdb[1] = 0x08;
+        }
+        cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+        cdb[10..14].copy_from_slice(&blocks.to_be_bytes());
+        self.scsi(cdb, 0, data).map(|_| ())
+    }
+
+    pub fn synchronize_cache(&mut self) -> io::Result<()> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x35;
+        self.scsi(cdb, 0, &[]).map(|_| ())
+    }
+
+    pub fn logout(mut self) -> io::Result<()> {
+        let mut p = Pdu::new(OP_LOGOUT_REQ);
+        p.set_final(true);
+        let itt = self.next_itt();
+        let csn = self.next_cmd_sn();
+        p.set_itt(itt);
+        p.set_u32_at(24, csn);
+        p.set_u32_at(28, self.exp_stat_sn);
+        p.write_to(&mut self.stream)?;
+        let _ = Pdu::read_from(&mut self.stream)?;
+        Ok(())
+    }
+}

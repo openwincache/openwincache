@@ -1,0 +1,643 @@
+//! Exclusion / pin rules, resolved to LBA byte ranges. Precedence: Exclude > Pin > Profile.
+
+use openwincache_protocol::{extract_drive_letter, normalize_drive_letter, CacheRule, CacheRuleKind};
+use parking_lot::RwLock;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::c_void;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetDiskFreeSpaceW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleAction {
+    None,
+    Pin,
+    Exclude,
+}
+
+/// Structured validation error returned when resolving a folder for pre-warming or folder rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrewarmError {
+    /// Folder path is empty, relative, UNC, or missing a drive letter.
+    InvalidPath,
+    /// Folder resides on `actual_drive`, which is not one of the cached drive(s).
+    WrongDrive { actual_drive: String, allowed_drives: Vec<String> },
+    /// The cached drive has no mounted drive letter assigned.
+    NoDriveLetter,
+    /// Sandbox mode uses virtual disks without a mounted NTFS filesystem.
+    SandboxMode,
+    /// Folder does not exist on the cached drive.
+    FolderNotFound,
+    /// Path points to a file rather than a folder.
+    NotADirectory,
+}
+
+impl fmt::Display for PrewarmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PrewarmError::InvalidPath => write!(f, "invalid folder path"),
+            PrewarmError::WrongDrive { actual_drive, allowed_drives } => write!(
+                f,
+                "folder on {actual_drive} is not on cached drive ({})",
+                allowed_drives.join(", ")
+            ),
+            PrewarmError::NoDriveLetter => write!(f, "cached drive has no drive letter assigned"),
+            PrewarmError::SandboxMode => write!(f, "folder pre-warming is not available in sandbox mode"),
+            PrewarmError::FolderNotFound => write!(f, "folder does not exist"),
+            PrewarmError::NotADirectory => write!(f, "path is not a folder"),
+        }
+    }
+}
+
+impl std::error::Error for PrewarmError {}
+
+/// Set of merged half-open byte ranges.
+#[derive(Default, Clone, Debug)]
+pub struct IntervalSet(BTreeMap<u64, u64>);
+
+impl IntervalSet {
+    pub fn insert(&mut self, mut s: u64, mut e: u64) {
+        if e <= s {
+            return;
+        }
+        // merge with a predecessor that overlaps/touches
+        if let Some((&ps, &pe)) = self.0.range(..=s).next_back() {
+            if pe >= s {
+                s = ps;
+                e = e.max(pe);
+            }
+        }
+        let overlapped: Vec<u64> = self.0.range(s..=e).map(|(&k, _)| k).collect();
+        for k in overlapped {
+            let v = self.0.remove(&k).unwrap();
+            e = e.max(v);
+        }
+        self.0.insert(s, e);
+    }
+    pub fn overlaps(&self, s: u64, e: u64) -> bool {
+        if e <= s {
+            return false;
+        }
+        if let Some((_, &pe)) = self.0.range(..=s).next_back() {
+            if pe > s {
+                return true;
+            }
+        }
+        self.0.range(s..e).next().is_some()
+    }
+    pub fn ranges(&self) -> Vec<(u64, u64)> {
+        self.0.iter().map(|(&s, &e)| (s, e)).collect()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    rules: Vec<CacheRule>,
+    next_id: u64,
+    rule_extents: HashMap<u64, Vec<(u64, u64)>>,
+    virtual_extents: Vec<(u64, u64, RuleAction)>,
+    virtual_folders: HashMap<String, Vec<(u64, u64)>>,
+    exclude: IntervalSet,
+    pin: IntervalSet,
+    /// Mounted NTFS volumes belonging to the cached drive: `(normalized_drive_letter, root_path, partition_offset)`.
+    volumes: Vec<(String, PathBuf, u64)>,
+    /// Normalized uppercase drive letters (e.g. `["D:"]`) belonging to the cached drive.
+    allowed_drives: Vec<String>,
+    sandbox_mode: bool,
+}
+
+impl Inner {
+    fn rebuild(&mut self) {
+        let mut ex = IntervalSet::default();
+        let mut pin = IntervalSet::default();
+        for r in self.rules.iter().filter(|r| r.enabled) {
+            let target = match r.kind {
+                CacheRuleKind::PinFolder(_) => &mut pin,
+                _ => &mut ex,
+            };
+            if let Some(v) = self.rule_extents.get(&r.id) {
+                for &(s, e) in v {
+                    target.insert(s, e);
+                }
+            }
+        }
+        for &(s, l, a) in &self.virtual_extents {
+            match a {
+                RuleAction::Exclude => ex.insert(s, s + l),
+                RuleAction::Pin => pin.insert(s, s + l),
+                RuleAction::None => {}
+            }
+        }
+        self.exclude = ex;
+        self.pin = pin;
+    }
+}
+
+pub struct RuleEngine {
+    inner: RwLock<Inner>,
+}
+
+impl Default for RuleEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RuleEngine {
+    pub fn new() -> Self {
+        RuleEngine { inner: RwLock::new(Inner { next_id: 1, ..Default::default() }) }
+    }
+
+    /// Marks whether this rule engine belongs to a sandbox (virtual-only) cache instance.
+    pub fn set_sandbox_mode(&self, sandbox: bool) {
+        self.inner.write().sandbox_mode = sandbox;
+    }
+
+    /// Real NTFS volume root (e.g. `D:\`) used to resolve rules to extents; `None` in the sandbox.
+    pub fn set_volume(&self, root: Option<PathBuf>, partition_offset: u64) {
+        match root {
+            Some(r) => self.set_volumes(vec![(r, partition_offset)]),
+            None => {
+                let mut g = self.inner.write();
+                g.volumes.clear();
+                g.allowed_drives.clear();
+            }
+        }
+    }
+
+    /// Registers all mounted NTFS volumes belonging to the cached drive.
+    pub fn set_volumes(&self, volumes: Vec<(PathBuf, u64)>) {
+        let mut g = self.inner.write();
+        g.volumes.clear();
+        g.allowed_drives.clear();
+        for (root, offset) in volumes {
+            if let Some(drive) = extract_drive_letter(&root.to_string_lossy()) {
+                if !g.allowed_drives.contains(&drive) {
+                    g.allowed_drives.push(drive.clone());
+                }
+                g.volumes.push((drive, root, offset));
+            }
+        }
+    }
+
+    /// Sets the normalized drive letters belonging to the cached drive (used for validation
+    /// even when no real NTFS volume is mounted, e.g. in sandbox mode).
+    pub fn set_allowed_drives(&self, drives: Vec<String>) {
+        let mut g = self.inner.write();
+        let mut norm = Vec::new();
+        for d in drives {
+            if let Some(letter) = normalize_drive_letter(&d) {
+                if !norm.contains(&letter) {
+                    norm.push(letter);
+                }
+            }
+        }
+        g.allowed_drives = norm;
+    }
+
+    /// Returns the normalized drive letters belonging to the cached drive.
+    pub fn allowed_drives(&self) -> Vec<String> {
+        self.inner.read().allowed_drives.clone()
+    }
+
+    /// Validates that `folder` is an absolute path residing on one of the cached drive letters.
+    pub fn validate_folder_drive(&self, folder: &str) -> Result<String, PrewarmError> {
+        let g = self.inner.read();
+        let drive = extract_drive_letter(folder).ok_or(PrewarmError::InvalidPath)?;
+        if !g.allowed_drives.is_empty() && !g.allowed_drives.contains(&drive) {
+            return Err(PrewarmError::WrongDrive {
+                actual_drive: drive,
+                allowed_drives: g.allowed_drives.clone(),
+            });
+        }
+        Ok(drive)
+    }
+
+    pub fn add_rule(&self, kind: CacheRuleKind) -> CacheRule {
+        let mut g = self.inner.write();
+        let id = g.next_id;
+        g.next_id += 1;
+        let rule = CacheRule { id, kind, enabled: true };
+        let extents = resolve_rule(&g, &rule.kind);
+        g.rule_extents.insert(id, extents);
+        g.rules.push(rule.clone());
+        g.rebuild();
+        rule
+    }
+
+    pub fn remove_rule(&self, id: u64) -> bool {
+        let mut g = self.inner.write();
+        let before = g.rules.len();
+        g.rules.retain(|r| r.id != id);
+        g.rule_extents.remove(&id);
+        g.rebuild();
+        g.rules.len() != before
+    }
+
+    pub fn set_enabled(&self, id: u64, enabled: bool) -> bool {
+        let mut g = self.inner.write();
+        let mut found = false;
+        for r in g.rules.iter_mut().filter(|r| r.id == id) {
+            r.enabled = enabled;
+            found = true;
+        }
+        g.rebuild();
+        found
+    }
+
+    pub fn list_rules(&self) -> Vec<CacheRule> {
+        self.inner.read().rules.clone()
+    }
+
+    /// Re-resolves all rules (e.g. after USN journal changes).
+    pub fn refresh(&self) {
+        let mut g = self.inner.write();
+        let ids: Vec<(u64, CacheRuleKind)> = g.rules.iter().map(|r| (r.id, r.kind.clone())).collect();
+        for (id, kind) in ids {
+            let e = resolve_rule(&g, &kind);
+            g.rule_extents.insert(id, e);
+        }
+        g.rebuild();
+    }
+
+    /// Sandbox / unit-test helper: pretend a file occupies `[start, start+len)`.
+    pub fn register_virtual_extent(&self, start: u64, len: u64, action: RuleAction) {
+        let mut g = self.inner.write();
+        g.virtual_extents.push((start, len, action));
+        g.rebuild();
+    }
+
+    pub fn clear_virtual_extents(&self) {
+        let mut g = self.inner.write();
+        g.virtual_extents.clear();
+        g.virtual_folders.clear();
+        g.rebuild();
+    }
+
+    pub fn register_virtual_folder(&self, folder: &str, extents: Vec<(u64, u64)>) {
+        self.inner.write().virtual_folders.insert(folder.to_string(), extents);
+    }
+
+    /// Strongest action affecting `[start, start+len)`: Exclude > Pin > None.
+    pub fn action_for(&self, start: u64, len: u64) -> RuleAction {
+        let g = self.inner.read();
+        let e = start + len;
+        if g.exclude.overlaps(start, e) {
+            RuleAction::Exclude
+        } else if g.pin.overlaps(start, e) {
+            RuleAction::Pin
+        } else {
+            RuleAction::None
+        }
+    }
+
+    pub fn pinned_ranges(&self) -> Vec<(u64, u64)> {
+        self.inner.read().pin.ranges()
+    }
+
+    /// Extents `(start, len)` of all files below `folder` (for pre-warming).
+    pub fn folder_extents(&self, folder: &str) -> io::Result<Vec<(u64, u64)>> {
+        let g = self.inner.read();
+        let trimmed = folder.trim();
+        if let Some(v) = g.virtual_folders.get(trimmed) {
+            return Ok(v.clone());
+        }
+        let drive = extract_drive_letter(trimmed)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, PrewarmError::InvalidPath))?;
+
+        if !g.allowed_drives.is_empty() && !g.allowed_drives.contains(&drive) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                PrewarmError::WrongDrive {
+                    actual_drive: drive,
+                    allowed_drives: g.allowed_drives.clone(),
+                },
+            ));
+        }
+
+        if let Some((_, _, off)) = g.volumes.iter().find(|(vol_drive, _, _)| *vol_drive == drive) {
+            let path = Path::new(trimmed);
+            if !path.exists() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, PrewarmError::FolderNotFound));
+            }
+            if !path.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    PrewarmError::NotADirectory,
+                ));
+            }
+            // Guard against junctions/symlinks that point off the cached drive.
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                if let Some(canon_drive) = extract_drive_letter(&canon.to_string_lossy()) {
+                    if !g.allowed_drives.is_empty() && !g.allowed_drives.contains(&canon_drive) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            PrewarmError::WrongDrive {
+                                actual_drive: canon_drive,
+                                allowed_drives: g.allowed_drives.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+            let cluster = cluster_size(path)?;
+            return Ok(walk_extents(path, *off, cluster, &|_| true));
+        }
+
+        if g.sandbox_mode {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, PrewarmError::SandboxMode));
+        }
+        if g.volumes.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, PrewarmError::NoDriveLetter));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            PrewarmError::WrongDrive {
+                actual_drive: drive,
+                allowed_drives: g.allowed_drives.clone(),
+            },
+        ))
+    }
+}
+
+fn resolve_rule(g: &Inner, kind: &CacheRuleKind) -> Vec<(u64, u64)> {
+    if g.volumes.is_empty() {
+        return vec![];
+    }
+    let ranges = match kind {
+        CacheRuleKind::ExcludeExtension(ext) => {
+            let want = ext.trim_start_matches('.').to_ascii_lowercase();
+            let mut all = Vec::new();
+            for (_, root, off) in &g.volumes {
+                let Ok(cluster) = cluster_size(root) else { continue };
+                all.extend(walk_extents(root, *off, cluster, &|p: &Path| {
+                    p.extension().is_some_and(|e| e.to_string_lossy().to_ascii_lowercase() == want)
+                }));
+            }
+            all
+        }
+        CacheRuleKind::ExcludeFolder(p) | CacheRuleKind::PinFolder(p) => {
+            let trimmed = p.trim();
+            let Some(drive) = extract_drive_letter(trimmed) else { return vec![] };
+            let Some((_, _, off)) = g.volumes.iter().find(|(vd, _, _)| *vd == drive) else {
+                return vec![];
+            };
+            let path = Path::new(trimmed);
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                if let Some(cd) = extract_drive_letter(&canon.to_string_lossy()) {
+                    if cd != drive {
+                        return vec![];
+                    }
+                }
+            }
+            let Ok(cluster) = cluster_size(path) else { return vec![] };
+            walk_extents(path, *off, cluster, &|_| true)
+        }
+    };
+    ranges.into_iter().map(|(s, l)| (s, s + l)).collect()
+}
+
+fn walk_extents(dir: &Path, part_off: u64, cluster: u64, filter: &dyn Fn(&Path) -> bool) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else { continue };
+            let p = ent.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() && filter(&p) {
+                if let Ok(ex) = query_file_extents(&p, cluster) {
+                    out.extend(ex.into_iter().map(|(o, l)| (o + part_off, l)));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn cluster_size(path: &Path) -> io::Result<u64> {
+    let root: String = {
+        let s = path.to_string_lossy();
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[1] == b':' { format!("{}:\\", &s[..1]) } else { s.to_string() }
+    };
+    let w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let (mut spc, mut bps, mut _free, mut _total) = (0u32, 0u32, 0u32, 0u32);
+    unsafe { GetDiskFreeSpaceW(PCWSTR(w.as_ptr()), Some(&mut spc), Some(&mut bps), Some(&mut _free), Some(&mut _total)) }
+        .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
+    Ok(spc as u64 * bps as u64)
+}
+
+const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
+const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
+const ERROR_MORE_DATA: i32 = 234;
+
+fn open_attr(path: &Path) -> io::Result<HANDLE> {
+    let w: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS.0),
+            HANDLE::default(),
+        )
+    }
+    .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))
+}
+
+/// File-to-volume extents via `FSCTL_GET_RETRIEVAL_POINTERS`: `(volume byte offset, length)`.
+pub fn query_file_extents(path: &Path, cluster: u64) -> io::Result<Vec<(u64, u64)>> {
+    let h = open_attr(path)?;
+    let mut result = Vec::new();
+    let mut start_vcn: i64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    let out = loop {
+        let input = start_vcn.to_le_bytes();
+        let mut ret = 0u32;
+        let r = unsafe {
+            DeviceIoControl(
+                h,
+                FSCTL_GET_RETRIEVAL_POINTERS,
+                Some(input.as_ptr() as *const c_void),
+                8,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                buf.len() as u32,
+                Some(&mut ret),
+                None,
+            )
+        };
+        let more = match &r {
+            Ok(()) => false,
+            Err(e) if (e.code().0 & 0xFFFF) == ERROR_MORE_DATA => true,
+            Err(e) => break Err(io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32)),
+        };
+        let count = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let mut vcn = i64::from_le_bytes(buf[8..16].try_into().unwrap());
+        for i in 0..count {
+            let o = 16 + i * 16;
+            if o + 16 > ret as usize && !more {
+                break;
+            }
+            let next = i64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+            let lcn = i64::from_le_bytes(buf[o + 8..o + 16].try_into().unwrap());
+            if lcn >= 0 {
+                result.push((lcn as u64 * cluster, (next - vcn) as u64 * cluster));
+            }
+            vcn = next;
+        }
+        if !more {
+            break Ok(());
+        }
+        start_vcn = vcn;
+    };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    out.map(|_| result)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsnState {
+    pub journal_id: u64,
+    pub next_usn: i64,
+}
+
+/// Queries the volume's NTFS USN change journal position; a changed `next_usn` means rules
+/// should be re-resolved with [`RuleEngine::refresh`].
+pub fn poll_usn_journal(volume_root: &str) -> io::Result<UsnState> {
+    let v = format!(r"\\.\{}", volume_root.trim_end_matches('\\'));
+    let h = open_attr(Path::new(&v))?;
+    let mut out = [0u8; 80];
+    let mut ret = 0u32;
+    let r = unsafe {
+        DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, None, 0, Some(out.as_mut_ptr() as *mut c_void), out.len() as u32, Some(&mut ret), None)
+    };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    r.map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
+    Ok(UsnState {
+        journal_id: u64::from_le_bytes(out[0..8].try_into().unwrap()),
+        next_usn: i64::from_le_bytes(out[16..24].try_into().unwrap()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_set_merges() {
+        let mut s = IntervalSet::default();
+        s.insert(10, 20);
+        s.insert(30, 40);
+        s.insert(20, 30);
+        assert_eq!(s.ranges(), vec![(10, 40)]);
+        s.insert(5, 12);
+        assert_eq!(s.ranges(), vec![(5, 40)]);
+        assert!(s.overlaps(39, 50));
+        assert!(!s.overlaps(40, 50));
+        assert!(!s.overlaps(0, 5));
+        assert!(s.overlaps(0, 6));
+    }
+
+    #[test]
+    fn exclude_beats_pin_beats_none() {
+        let r = RuleEngine::new();
+        r.register_virtual_extent(0, 100, RuleAction::Pin);
+        r.register_virtual_extent(50, 100, RuleAction::Exclude);
+        assert_eq!(r.action_for(0, 10), RuleAction::Pin);
+        assert_eq!(r.action_for(60, 10), RuleAction::Exclude);
+        assert_eq!(r.action_for(40, 20), RuleAction::Exclude); // spans both
+        assert_eq!(r.action_for(200, 10), RuleAction::None);
+        r.clear_virtual_extents();
+        assert_eq!(r.action_for(60, 10), RuleAction::None);
+    }
+
+    #[test]
+    fn rule_lifecycle() {
+        let r = RuleEngine::new();
+        let a = r.add_rule(CacheRuleKind::ExcludeExtension("mkv".into()));
+        let b = r.add_rule(CacheRuleKind::PinFolder("D:\\Games".into()));
+        assert_eq!(r.list_rules().len(), 2);
+        assert!(r.set_enabled(a.id, false));
+        assert!(!r.list_rules()[0].enabled);
+        assert!(r.remove_rule(b.id));
+        assert!(!r.remove_rule(b.id));
+        assert_eq!(r.list_rules().len(), 1);
+        assert!(r.folder_extents("D:\\Nope").is_err());
+        r.register_virtual_folder("D:\\Games", vec![(0, 4096)]);
+        assert_eq!(r.folder_extents("D:\\Games").unwrap(), vec![(0, 4096)]);
+    }
+
+    #[test]
+    fn prewarm_enforces_cached_drive_and_sandbox_errors() {
+        let r = RuleEngine::new();
+        r.set_sandbox_mode(true);
+        r.set_allowed_drives(vec!["d:".into()]);
+
+        // Relative or UNC path -> InvalidPath
+        let e = r.folder_extents("relative\\folder").unwrap_err();
+        assert_eq!(e.get_ref().and_then(|x| x.downcast_ref::<PrewarmError>()), Some(&PrewarmError::InvalidPath));
+        let e = r.folder_extents(r"\\server\share\dir").unwrap_err();
+        assert_eq!(e.get_ref().and_then(|x| x.downcast_ref::<PrewarmError>()), Some(&PrewarmError::InvalidPath));
+
+        // Wrong drive -> WrongDrive (even in sandbox mode!)
+        let e = r.folder_extents(r"C:\Users\Test").unwrap_err();
+        assert_eq!(
+            e.get_ref().and_then(|x| x.downcast_ref::<PrewarmError>()),
+            Some(&PrewarmError::WrongDrive {
+                actual_drive: "C:".into(),
+                allowed_drives: vec!["D:".into()],
+            })
+        );
+
+        // Right drive in sandbox mode -> SandboxMode
+        let e = r.folder_extents(r"d:\Games\Hot").unwrap_err();
+        assert_eq!(e.get_ref().and_then(|x| x.downcast_ref::<PrewarmError>()), Some(&PrewarmError::SandboxMode));
+
+        // Production mode with real volume set -> rejects wrong drive, non-existent folder, and non-directory
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_drive = extract_drive_letter(&tmp.path().to_string_lossy()).unwrap();
+        let other_drive = if tmp_drive == "Z:" { "Y:" } else { "Z:" };
+        let prod = RuleEngine::new();
+        prod.set_sandbox_mode(false);
+        prod.set_volume(Some(PathBuf::from(format!("{tmp_drive}\\"))), 1024 * 1024);
+
+        let e = prod.folder_extents(&format!("{other_drive}\\Something")).unwrap_err();
+        assert_eq!(
+            e.get_ref().and_then(|x| x.downcast_ref::<PrewarmError>()),
+            Some(&PrewarmError::WrongDrive {
+                actual_drive: other_drive.into(),
+                allowed_drives: vec![tmp_drive.clone()],
+            })
+        );
+
+        let missing = tmp.path().join("does_not_exist_12345");
+        let e = prod.folder_extents(&missing.to_string_lossy()).unwrap_err();
+        assert_eq!(e.get_ref().and_then(|x| x.downcast_ref::<PrewarmError>()), Some(&PrewarmError::FolderNotFound));
+
+        let file_path = tmp.path().join("sample.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        let e = prod.folder_extents(&file_path.to_string_lossy()).unwrap_err();
+        assert_eq!(e.get_ref().and_then(|x| x.downcast_ref::<PrewarmError>()), Some(&PrewarmError::NotADirectory));
+    }
+}

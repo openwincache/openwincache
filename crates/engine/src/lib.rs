@@ -1,0 +1,17 @@
+//! OpenWinCache cache engine: block-level SSD cache for a slower HDD.
+
+pub mod aligned;
+pub mod backend;
+pub mod engine;
+pub mod eviction;
+pub mod flusher;
+pub mod iscsi;
+pub mod journal;
+pub mod rules;
+pub mod seq_detect;
+pub mod sketch;
+pub mod superblock;
+pub mod traits;
+
+pub use engine::{CacheEngine, EngineConfig};
+pub use traits::{BlockDevice, CacheStore};
