@@ -10,6 +10,7 @@ pub enum ScsiAction {
     None,
     Read { offset: u64, len: usize },
     Write { offset: u64, len: usize, fua: bool },
+    Unmap { param_len: usize },
 }
 
 pub struct ScsiResult {
@@ -84,6 +85,11 @@ pub fn parse_transfer(cdb: &[u8; 16], sector_size: u64) -> ScsiAction {
             let fua = (cdb[1] & 0x08) != 0;
             ScsiAction::Write { offset: lba * sector_size, len: blocks * sector_size as usize, fua }
         }
+        0x42 => {
+            // UNMAP (SBC-3): parameter list length is big-endian u16 in CDB bytes 7..9
+            let param_len = u16_be(&cdb[7..9]) as usize;
+            ScsiAction::Unmap { param_len }
+        }
         _ => ScsiAction::None,
     }
 }
@@ -126,7 +132,7 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
                 d
             } else {
                 match page {
-                    0x00 => vec![0x00, 0x00, 0x00, 0x04, 0x00, 0x80, 0x83, 0xB0],
+                    0x00 => vec![0x00, 0x00, 0x00, 0x05, 0x00, 0x80, 0x83, 0xB0, 0xB2],
                     0x80 => {
                         let serial = b"OWC-VIRTUAL-0001";
                         let mut d = vec![0x00, 0x80, 0x00, serial.len() as u8];
@@ -148,7 +154,17 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
                         d[6..8].copy_from_slice(&opt_gran.to_be_bytes());
                         d[8..12].copy_from_slice(&(2048u32).to_be_bytes()); // max transfer length (1 MiB)
                         d[12..16].copy_from_slice(&(opt_gran as u32).to_be_bytes());
+                        // SBC-3 UNMAP limits so Windows NTFS sends TRIM/UNMAP on deleted/cancelled files:
+                        d[20..24].copy_from_slice(&(0x0020_0000u32).to_be_bytes()); // max UNMAP LBA count (1 GiB @ 512B)
+                        d[24..28].copy_from_slice(&(256u32).to_be_bytes()); // max UNMAP block descriptor count
+                        d[28..32].copy_from_slice(&(opt_gran as u32).to_be_bytes()); // optimal UNMAP granularity
                         d
+                    }
+                    0xB2 => {
+                        // Logical Block Provisioning VPD page:
+                        // LBPU = 1 (UNMAP supported), LBPRZ = 0 (unmapped reads need not return zeroes),
+                        // Provisioning Type = 0x02 (thin provisioned).
+                        vec![0x00, 0xB2, 0x00, 0x04, 0x00, 0x80, 0x02, 0x00]
                     }
                     _ => return ScsiResult::check(0x05, 0x24, 0x00), // INVALID FIELD IN CDB
                 }
@@ -182,6 +198,8 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
             let last_lba = total_blocks.saturating_sub(1);
             d[0..8].copy_from_slice(&last_lba.to_be_bytes());
             d[8..12].copy_from_slice(&(sector as u32).to_be_bytes());
+            // LBPME = 1 (bit 7), LBPRZ = 0 (bit 6): advertises SCSI UNMAP without promising zeroes.
+            d[14] = 0x80;
             ScsiResult::good(d)
         }
         0x1A | 0x5A => {
@@ -236,6 +254,36 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
             }
             _ => ScsiResult::check(0x05, 0x24, 0x00),
         },
+        0x42 => {
+            // UNMAP (SBC-3): discard pending dirty write-back overlays & cached read blocks.
+            if write_data.is_empty() {
+                return ScsiResult::good(Vec::new());
+            }
+            if write_data.len() < 8 {
+                return ScsiResult::check(0x05, 0x26, 0x00); // INVALID FIELD IN PARAMETER LIST
+            }
+            let desc_bytes = u16_be(&write_data[2..4]) as usize;
+            if 8 + desc_bytes > write_data.len() {
+                return ScsiResult::check(0x05, 0x26, 0x00);
+            }
+            let n_descs = desc_bytes / 16;
+            let mut ranges = Vec::with_capacity(n_descs);
+            for i in 0..n_descs {
+                let off = 8 + i * 16;
+                let lba = u64_be(&write_data[off..off + 8]);
+                let blocks = u32_be(&write_data[off + 8..off + 12]) as u64;
+                if lba.checked_add(blocks).map_or(true, |end| end > total_blocks) {
+                    return ScsiResult::check(0x05, 0x21, 0x00); // LBA OUT OF RANGE
+                }
+                if blocks > 0 {
+                    ranges.push((lba * sector, blocks * sector));
+                }
+            }
+            match engine.unmap(&ranges) {
+                Ok(_) => ScsiResult::good(Vec::new()),
+                Err(_) => ScsiResult::check(0x05, 0x21, 0x00),
+            }
+        }
         0x35 | 0x91 => {
             // SYNCHRONIZE CACHE (10) / (16)
             match engine.sync_cache() {

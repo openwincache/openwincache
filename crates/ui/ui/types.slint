@@ -415,19 +415,22 @@ export component InfoBar inherits Rectangle {
             }
         }
 
-        HorizontalLayout {
+        // Stack title and message vertically so long messages always get the full bar width
+        // and Slint computes multi-line wrapped height accurately (never clipping mid-sentence).
+        VerticalLayout {
             horizontal-stretch: 1;
-            spacing: Theme.inline-gap + 4px;
+            alignment: start;
+            spacing: Theme.text-gap;
             if root.title != "" : Text {
                 min-height: Theme.line-box;
                 text: root.title;
                 font-weight: 600;
                 color: Theme.text-primary;
                 vertical-alignment: top;
+                wrap: word-wrap;
             }
             message-text := Text {
                 min-height: Theme.line-box;
-                horizontal-stretch: 1;
                 text: root.message;
                 color: Theme.text-primary;
                 vertical-alignment: top;
@@ -436,6 +439,7 @@ export component InfoBar inherits Rectangle {
         }
 
         HorizontalLayout {
+            horizontal-stretch: 0;
             alignment: end;
             cross-axis-alignment: center;
             spacing: Theme.inline-gap;

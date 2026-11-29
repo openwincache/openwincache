@@ -242,3 +242,106 @@ fn iscsi_target_handles_tmf_pipelined_cmds_during_r2t_and_underflow() {
     srv.shutdown();
     engine.shutdown().unwrap();
 }
+
+#[test]
+fn loopback_iscsi_unmap_cancels_pending_writeback_without_hdd_writes() {
+    use openwincache_engine::BlockDevice;
+
+    let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+        capacity_bytes: 16 * 1024 * 1024,
+        sector_size: 512,
+        backing: Backing::Memory,
+        seek_latency_us: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+        capacity_bytes: 8 * 1024 * 1024,
+        backing: Backing::Memory,
+        latency_us: 0,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let engine = CacheEngine::new(
+        hdd.clone(),
+        ssd,
+        EngineConfig {
+            service_mode: ServiceMode::Sandbox,
+            cache_mode: CacheMode::WriteBack,
+            policy: EnginePolicy::default(),
+            iscsi_endpoint: "127.0.0.1:0".into(),
+            fg_idle_gap: Duration::from_millis(10),
+        },
+    )
+    .unwrap();
+    // Pause background trickle flusher so the simulated copy stays buffered in the write-back journal.
+    engine.pause_flusher(true);
+
+    let srv = IscsiTargetServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        DEFAULT_TARGET_IQN,
+        engine.clone(),
+    )
+    .unwrap();
+
+    let mut client = IscsiInitiatorClient::connect(srv.local_addr(), DEFAULT_TARGET_IQN).unwrap();
+
+    // 1. Verify Thin Provisioning / UNMAP capability advertisement (VPD 0x00, 0xB0, 0xB2)
+    let vpd00 = client.inquiry_vpd(0x00).unwrap();
+    assert!(vpd00[4..].contains(&0xB2), "VPD 0x00 must list Logical Block Provisioning (0xB2)");
+    let vpd_b0 = client.inquiry_vpd(0xB0).unwrap();
+    let max_unmap_lbas = u32::from_be_bytes(vpd_b0[20..24].try_into().unwrap());
+    let max_unmap_descs = u32::from_be_bytes(vpd_b0[24..28].try_into().unwrap());
+    assert!(max_unmap_lbas > 0, "VPD 0xB0 must advertise non-zero max UNMAP LBA count");
+    assert!(max_unmap_descs > 0, "VPD 0xB0 must advertise non-zero max UNMAP descriptor count");
+    let vpd_b2 = client.inquiry_vpd(0xB2).unwrap();
+    assert_eq!(vpd_b2[1], 0xB2);
+    assert_ne!(vpd_b2[5] & 0x80, 0, "VPD 0xB2 must set LBPU=1");
+    assert_eq!(vpd_b2[5] & 0x04, 0, "VPD 0xB2 must keep LBPRZ=0");
+
+    // 2. Simulate copying a 512 KiB file (LBA 2048..3072) + 4 KiB NTFS metadata (LBA 100..108)
+    let cancelled_file = vec![0xABu8; 512 * 1024];
+    let metadata = vec![0x42u8; 4096];
+    client.write_blocks(2048, &cancelled_file, 512, false).unwrap();
+    client.write_blocks(100, &metadata, 512, false).unwrap();
+    assert_eq!(engine.telemetry().dirty_bytes, 512 * 1024 + 4096);
+    assert_eq!(hdd.stats().writes(), 0, "nothing should have hit HDD while flusher is paused");
+
+    // 3. Simulate transfer cancel -> NTFS deletes partial file -> sends SCSI UNMAP for LBA 2048..3072
+    client.unmap(&[(2048, 1024)]).unwrap();
+    assert_eq!(
+        engine.telemetry().dirty_bytes,
+        4096,
+        "cancelled file bytes must be discarded from dirty journal immediately"
+    );
+
+    // 4. Flush remaining dirty data -> ONLY the 4 KiB metadata should be written to HDD!
+    engine.flush_all_dirty().unwrap();
+    assert_eq!(engine.telemetry().dirty_bytes, 0);
+    assert_eq!(
+        hdd.stats().bytes_written(),
+        4096,
+        "cancelled 512 KiB payload must NEVER be written to HDD"
+    );
+
+    // Verify metadata landed on HDD while the cancelled file's LBAs stayed untouched (zeroes).
+    let mut meta_got = vec![0u8; 4096];
+    hdd.read_at(100 * 512, &mut meta_got).unwrap();
+    assert_eq!(meta_got, metadata);
+    let mut cancelled_got = vec![0xFFu8; 4096];
+    hdd.read_at(2048 * 512, &mut cancelled_got).unwrap();
+    assert!(cancelled_got.iter().all(|&b| b == 0), "cancelled LBAs on HDD must remain untouched");
+
+    // 5. Reusing the previously unmapped LBAs for a new write works and flushes cleanly.
+    let reused = vec![0x77u8; 8192];
+    client.write_blocks(2048, &reused, 512, false).unwrap();
+    engine.flush_all_dirty().unwrap();
+    let mut reused_got = vec![0u8; 8192];
+    hdd.read_at(2048 * 512, &mut reused_got).unwrap();
+    assert_eq!(reused_got, reused);
+
+    client.logout().unwrap();
+    srv.shutdown();
+    engine.shutdown().unwrap();
+}

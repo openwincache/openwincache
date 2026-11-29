@@ -29,13 +29,92 @@ fn align_rec(n: usize) -> usize {
     n.div_ceil(REC_ALIGN as usize) * REC_ALIGN as usize
 }
 
-struct Overlay {
+#[derive(Clone, Copy, Debug)]
+struct LiveSegment {
     hdd_offset: u64,
     len: u32,
-    /// Absolute store offset of the data bytes.
+    /// Absolute store offset of the data bytes for this segment.
     data_off: u64,
+}
+
+struct Overlay {
+    /// Non-discarded sub-segments of this journal record (disjoint, ascending `hdd_offset`).
+    /// Empty if the entire overlay was discarded by a subsequent SCSI `UNMAP`.
+    segments: Vec<LiveSegment>,
     end_l: u64,
     read_after_write: AtomicBool,
+}
+
+impl Overlay {
+    fn live_bytes(&self) -> u64 {
+        self.segments.iter().map(|seg| seg.len as u64).sum()
+    }
+}
+
+/// Normalizes `(offset, len)` byte ranges into sorted, merged, non-empty `[start, end)` intervals.
+fn merge_byte_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut ivs: Vec<(u64, u64)> = ranges
+        .iter()
+        .filter_map(|&(s, l)| {
+            if l == 0 {
+                None
+            } else {
+                Some((s, s.saturating_add(l)))
+            }
+        })
+        .collect();
+    if ivs.is_empty() {
+        return ivs;
+    }
+    ivs.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ivs.len());
+    for (s, e) in ivs {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+/// Subtracts sorted, disjoint half-open `cuts` from `seg`, returning the surviving sub-segments.
+fn subtract_intervals(seg: LiveSegment, cuts: &[(u64, u64)]) -> Vec<LiveSegment> {
+    let seg_start = seg.hdd_offset;
+    let seg_end = seg_start + seg.len as u64;
+    let mut out = Vec::new();
+    let mut cur = seg_start;
+    for &(cs, ce) in cuts {
+        if ce <= cur {
+            continue;
+        }
+        if cs >= seg_end {
+            break;
+        }
+        if cs > cur {
+            let keep_len = (cs - cur) as u32;
+            out.push(LiveSegment {
+                hdd_offset: cur,
+                len: keep_len,
+                data_off: seg.data_off + (cur - seg_start),
+            });
+        }
+        cur = ce.min(seg_end);
+        if cur >= seg_end {
+            break;
+        }
+    }
+    if cur < seg_end {
+        let keep_len = (seg_end - cur) as u32;
+        out.push(LiveSegment {
+            hdd_offset: cur,
+            len: keep_len,
+            data_off: seg.data_off + (cur - seg_start),
+        });
+    }
+    out
 }
 
 struct JState {
@@ -115,7 +194,12 @@ impl WriteBackJournal {
         self.state.read().dirty_bytes
     }
     pub fn dirty_records(&self) -> usize {
-        self.state.read().overlays.len()
+        self.state
+            .read()
+            .overlays
+            .values()
+            .filter(|ov| !ov.segments.is_empty())
+            .count()
     }
     pub fn used_bytes(&self) -> u64 {
         let s = self.state.read();
@@ -176,7 +260,11 @@ impl WriteBackJournal {
     fn insert_overlay(&self, st: &mut JState, seq: u64, hdd_offset: u64, len: u32, data_off: u64, end_l: u64) {
         st.overlays.insert(
             seq,
-            Overlay { hdd_offset, len, data_off, end_l, read_after_write: AtomicBool::new(false) },
+            Overlay {
+                segments: vec![LiveSegment { hdd_offset, len, data_off }],
+                end_l,
+                read_after_write: AtomicBool::new(false),
+            },
         );
         let b0 = hdd_offset / self.block_size;
         let b1 = (hdd_offset + len as u64 - 1) / self.block_size;
@@ -289,6 +377,109 @@ impl WriteBackJournal {
         is_full(e)
     }
 
+    /// Discards (clips/punches holes in) any currently pending dirty overlays overlapping `ranges`
+    /// (`(hdd_offset, len)` byte spans), e.g. on SCSI `UNMAP` when a file transfer is cancelled or
+    /// a file is deleted. Returns total dirty bytes discarded.
+    ///
+    /// Serializes with `append_lock` so writes appended after this call are never discarded.
+    pub fn discard_ranges(&self, ranges: &[(u64, u64)]) -> u64 {
+        let cuts = merge_byte_ranges(ranges);
+        if cuts.is_empty() {
+            return 0;
+        }
+        let _g = self.append_lock.lock();
+        let mut s = self.state.write();
+        if s.overlays.is_empty() {
+            return 0;
+        }
+
+        // Choose the cheaper candidate scan: block-index lookup for normal ranges,
+        // or direct overlay scan when the OS trims a huge free region (e.g. defrag).
+        let bs = self.block_size;
+        let mut spanned_blocks = 0u64;
+        for &(cs, ce) in &cuts {
+            let b0 = cs / bs;
+            let b1 = (ce - 1) / bs;
+            spanned_blocks = spanned_blocks.saturating_add(b1 - b0 + 1);
+        }
+
+        let candidate_seqs: Vec<u64> = if spanned_blocks <= s.overlays.len() as u64 {
+            let mut seqs = Vec::new();
+            for &(cs, ce) in &cuts {
+                let b0 = cs / bs;
+                let b1 = (ce - 1) / bs;
+                for b in b0..=b1 {
+                    if let Some(v) = s.by_block.get(&b) {
+                        seqs.extend_from_slice(v);
+                    }
+                }
+            }
+            seqs.sort_unstable();
+            seqs.dedup();
+            seqs
+        } else {
+            s.overlays.keys().copied().collect()
+        };
+
+        let mut discarded_bytes = 0u64;
+        for seq in candidate_seqs {
+            let (old_bytes, new_bytes, old_blocks, new_blocks) = {
+                let Some(ov) = s.overlays.get_mut(&seq) else { continue };
+                if ov.segments.is_empty() {
+                    continue;
+                }
+                let old_bytes = ov.live_bytes();
+                let mut old_blocks = Vec::new();
+                for seg in &ov.segments {
+                    let b0 = seg.hdd_offset / bs;
+                    let b1 = (seg.hdd_offset + seg.len as u64 - 1) / bs;
+                    for b in b0..=b1 {
+                        if !old_blocks.contains(&b) {
+                            old_blocks.push(b);
+                        }
+                    }
+                }
+                let mut next_segs = Vec::with_capacity(ov.segments.len());
+                for &seg in &ov.segments {
+                    next_segs.extend(subtract_intervals(seg, &cuts));
+                }
+                let new_bytes: u64 = next_segs.iter().map(|seg| seg.len as u64).sum();
+                if new_bytes == old_bytes {
+                    continue;
+                }
+                let mut new_blocks = Vec::new();
+                for seg in &next_segs {
+                    let b0 = seg.hdd_offset / bs;
+                    let b1 = (seg.hdd_offset + seg.len as u64 - 1) / bs;
+                    for b in b0..=b1 {
+                        if !new_blocks.contains(&b) {
+                            new_blocks.push(b);
+                        }
+                    }
+                }
+                ov.segments = next_segs;
+                (old_bytes, new_bytes, old_blocks, new_blocks)
+            };
+
+            let dropped = old_bytes - new_bytes;
+            s.dirty_bytes = s.dirty_bytes.saturating_sub(dropped);
+            discarded_bytes += dropped;
+
+            for b in old_blocks {
+                if !new_blocks.contains(&b) {
+                    if let Some(v) = s.by_block.get_mut(&b) {
+                        v.retain(|&x| x != seq);
+                        if v.is_empty() {
+                            s.by_block.remove(&b);
+                        }
+                    }
+                }
+            }
+        }
+
+        discarded_bytes
+    }
+
     /// Overlays intersecting `[start, start+len)` in sequence order, clipped, with data read from the
     /// SSD. Marks the overlays as read-after-write (promotion filter).
     pub fn snapshot_overlays(&self, start: u64, len: u64) -> io::Result<Vec<(u64, Vec<u8>)>> {
@@ -310,45 +501,55 @@ impl WriteBackJournal {
         let mut out = Vec::new();
         for seq in seqs {
             let Some(ov) = s.overlays.get(&seq) else { continue };
-            let o_start = ov.hdd_offset;
-            let o_end = o_start + ov.len as u64;
-            let cs = o_start.max(start);
-            let ce = o_end.min(end);
-            if cs >= ce {
-                continue;
+            for seg in &ov.segments {
+                let o_start = seg.hdd_offset;
+                let o_end = o_start + seg.len as u64;
+                let cs = o_start.max(start);
+                let ce = o_end.min(end);
+                if cs >= ce {
+                    continue;
+                }
+                let mut buf = vec![0u8; (ce - cs) as usize];
+                self.store.read_at(seg.data_off + (cs - o_start), &mut buf)?;
+                ov.read_after_write.store(true, Ordering::Relaxed);
+                out.push((cs, buf));
             }
-            let mut buf = vec![0u8; (ce - cs) as usize];
-            self.store.read_at(ov.data_off + (cs - o_start), &mut buf)?;
-            ov.read_after_write.store(true, Ordering::Relaxed);
-            out.push((cs, buf));
         }
         Ok(out)
     }
 
-    /// Takes up to `max_bytes` of the oldest overlays (at least one) with their data.
+    /// Takes up to `max_bytes` of the oldest overlays (at least one) with their live data.
+    /// Fully discarded overlays are advanced past with zero SSD reads so the flusher can
+    /// reclaim their journal ring space without writing to the HDD.
     pub fn peek_batch(&self, max_bytes: usize) -> io::Result<Option<Batch>> {
         let s = self.state.read();
         let mut items = Vec::new();
         let mut total = 0usize;
         let mut upto = 0;
         let mut end_l = 0;
+        let mut seen_any = false;
         for (&seq, ov) in s.overlays.iter() {
-            if !items.is_empty() && total + ov.len as usize > max_bytes {
+            let ov_bytes: usize = ov.segments.iter().map(|seg| seg.len as usize).sum();
+            if !items.is_empty() && ov_bytes > 0 && total + ov_bytes > max_bytes {
                 break;
             }
-            let mut data = vec![0u8; ov.len as usize];
-            self.store.read_at(ov.data_off, &mut data)?;
-            total += data.len();
+            let raw = ov.read_after_write.load(Ordering::Relaxed);
+            for seg in &ov.segments {
+                let mut data = vec![0u8; seg.len as usize];
+                self.store.read_at(seg.data_off, &mut data)?;
+                total += data.len();
+                items.push(BatchItem {
+                    seq,
+                    hdd_offset: seg.hdd_offset,
+                    data,
+                    read_after_write: raw,
+                });
+            }
             upto = seq;
             end_l = ov.end_l;
-            items.push(BatchItem {
-                seq,
-                hdd_offset: ov.hdd_offset,
-                data,
-                read_after_write: ov.read_after_write.load(Ordering::Relaxed),
-            });
+            seen_any = true;
         }
-        if items.is_empty() {
+        if !seen_any {
             return Ok(None);
         }
         Ok(Some(Batch { upto_seq: upto, end_l, items }))
@@ -367,20 +568,24 @@ impl WriteBackJournal {
         let mut raw_hits = Vec::new();
         for seq in gone {
             if let Some(ov) = s.overlays.remove(&seq) {
-                if ov.read_after_write.load(Ordering::Relaxed) {
-                    raw_hits.push((ov.hdd_offset, ov.len));
-                }
-                let b0 = ov.hdd_offset / self.block_size;
-                let b1 = (ov.hdd_offset + ov.len as u64 - 1) / self.block_size;
-                for b in b0..=b1 {
-                    if let Some(v) = s.by_block.get_mut(&b) {
-                        v.retain(|&x| x != seq);
-                        if v.is_empty() {
-                            s.by_block.remove(&b);
+                let raw = ov.read_after_write.load(Ordering::Relaxed);
+                let live = ov.live_bytes();
+                for seg in &ov.segments {
+                    if raw {
+                        raw_hits.push((seg.hdd_offset, seg.len));
+                    }
+                    let b0 = seg.hdd_offset / self.block_size;
+                    let b1 = (seg.hdd_offset + seg.len as u64 - 1) / self.block_size;
+                    for b in b0..=b1 {
+                        if let Some(v) = s.by_block.get_mut(&b) {
+                            v.retain(|&x| x != seq);
+                            if v.is_empty() {
+                                s.by_block.remove(&b);
+                            }
                         }
                     }
                 }
-                s.dirty_bytes -= ov.len as u64;
+                s.dirty_bytes = s.dirty_bytes.saturating_sub(live);
             }
         }
         s.head_l = c.head_l;
@@ -511,5 +716,78 @@ mod tests {
         let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, c.head_l, c.flushed_seq).unwrap();
         assert_eq!(r.dirty_records(), 0);
         assert_eq!(r.next_seq(), c.flushed_seq + 1);
+    }
+
+    #[test]
+    fn discard_ranges_drops_whole_and_clips_partial_overlays() {
+        let s = store();
+        let j = jr(&s);
+
+        // seq 1: [0, 8192) -> will be completely discarded
+        j.append(0, &[0xAAu8; 8192]).unwrap();
+        // seq 2: [16384, 24576) -> middle [18432, 22528) punched out, leaving two 2 KiB tails
+        let mut pat = vec![0u8; 8192];
+        for (i, b) in pat.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        j.append(16384, &pat).unwrap();
+        assert_eq!(j.dirty_bytes(), 16384);
+        assert_eq!(j.dirty_records(), 2);
+
+        let dropped = j.discard_ranges(&[(0, 8192), (18432, 4096)]);
+        assert_eq!(dropped, 8192 + 4096);
+        assert_eq!(j.dirty_bytes(), 4096);
+        assert_eq!(j.dirty_records(), 1);
+
+        // Discarded region no longer appears in overlay snapshots
+        assert!(j.snapshot_overlays(0, 8192).unwrap().is_empty());
+        assert!(j.snapshot_overlays(18432, 4096).unwrap().is_empty());
+
+        // Surviving left and right segments preserve exact byte offsets & contents
+        let left = j.snapshot_overlays(16384, 2048).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, 16384);
+        assert_eq!(left[0].1, &pat[0..2048]);
+        let right = j.snapshot_overlays(22528, 2048).unwrap();
+        assert_eq!(right.len(), 1);
+        assert_eq!(right[0].0, 22528);
+        assert_eq!(right[0].1, &pat[6144..8192]);
+
+        // Writing new data to the previously unmapped [0, 4096) after UNMAP works normally
+        j.append(0, &[0x55u8; 4096]).unwrap();
+        assert_eq!(j.dirty_bytes(), 8192);
+        let new_ov = j.snapshot_overlays(0, 4096).unwrap();
+        assert_eq!(new_ov.len(), 1);
+        assert!(new_ov[0].1.iter().all(|&b| b == 0x55));
+
+        // Batch advances past seq 1 (0 bytes) and emits only surviving segments + seq 3
+        let b = j.peek_batch(usize::MAX).unwrap().unwrap();
+        assert_eq!(b.upto_seq, 3);
+        let total_batch_bytes: usize = b.items.iter().map(|it| it.data.len()).sum();
+        assert_eq!(total_batch_bytes, 8192);
+        let c = j.plan_completion(&b);
+        j.complete(&b, &c);
+        assert_eq!(j.dirty_bytes(), 0);
+        assert_eq!(j.used_bytes(), 0);
+    }
+
+    #[test]
+    fn discard_all_reclaims_ring_with_empty_batch() {
+        let s = store();
+        let j = jr(&s);
+        j.append(0, &[0xBBu8; 8192]).unwrap();
+        j.append(8192, &[0xCCu8; 8192]).unwrap();
+        assert_eq!(j.discard_ranges(&[(0, 16384)]), 16384);
+        assert_eq!(j.dirty_bytes(), 0);
+        assert_eq!(j.dirty_records(), 0);
+        assert!(j.has_dirty(), "ring still needs head_l reclaim");
+
+        let b = j.peek_batch(usize::MAX).unwrap().unwrap();
+        assert!(b.items.is_empty(), "zero data items should be emitted for fully unmapped batch");
+        assert_eq!(b.upto_seq, 2);
+        let c = j.plan_completion(&b);
+        j.complete(&b, &c);
+        assert!(!j.has_dirty());
+        assert_eq!(j.used_bytes(), 0);
     }
 }

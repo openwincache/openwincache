@@ -729,16 +729,42 @@ pub fn set_disk_offline(disk_number: u32, offline: bool) -> io::Result<()> {
     if offline && is_protected_system_disk(disk_number)? {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to offline a system/boot/pagefile disk"));
     }
-    let _locked_vols = if offline { flush_disk_volumes(disk_number) } else { Vec::new() };
-    let h = OwnedHandle(open_rw_meta(&physical_path(disk_number))?);
+    let path = physical_path(disk_number);
+    // Avoid redundant volume dismounts/IOCTLs if the disk is already in the requested state.
+    if let Ok(raw) = open_read_or_query(&path) {
+        let qh = OwnedHandle(raw);
+        if disk_is_offline(qh.0) == offline {
+            return Ok(());
+        }
+    }
+
     let mut buf = [0u8; 40];
     buf[0..4].copy_from_slice(&40u32.to_le_bytes()); // Version
     buf[4] = 1; // Persist
     let attrs: u64 = if offline { DISK_ATTRIBUTE_OFFLINE } else { 0 };
     buf[8..16].copy_from_slice(&attrs.to_le_bytes());
     buf[16..24].copy_from_slice(&DISK_ATTRIBUTE_OFFLINE.to_le_bytes());
-    ioctl(h.0, IOCTL_DISK_SET_DISK_ATTRIBUTES, Some(&buf), &mut [])?;
-    Ok(())
+
+    let mut last_err = None;
+    for attempt in 0..5 {
+        let _locked_vols = if offline { flush_disk_volumes(disk_number) } else { Vec::new() };
+        match open_rw_meta(&path).and_then(|raw| {
+            let h = OwnedHandle(raw);
+            ioctl(h.0, IOCTL_DISK_SET_DISK_ATTRIBUTES, Some(&buf), &mut [])
+        }) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let transient = matches!(e.raw_os_error(), Some(21 | 32 | 170 | 1110));
+                last_err = Some(e);
+                if transient && attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("failed to change disk offline state")))
 }
 
 fn open_rw_meta(path: &str) -> io::Result<HANDLE> {
@@ -874,11 +900,46 @@ fn enable_manage_volume_privilege() {
 }
 
 fn set_file_size(h: HANDLE, size: u64) -> io::Result<()> {
-    enable_manage_volume_privilege();
     unsafe {
         SetFilePointerEx(h, size as i64, None, FILE_BEGIN).map_err(werr)?;
         SetEndOfFile(h).map_err(werr)?;
-        let _ = SetFileValidData(h, size as i64); // best effort (uses SeManageVolumePrivilege)
+        let _ = SetFileValidData(h, size as i64); // best effort (requires SeManageVolumePrivilege enabled before CreateFileW)
+    }
+    Ok(())
+}
+
+/// Validates that `path`'s host volume has enough free space for `size_bytes` while preserving at
+/// least `min_free_bytes` free (accounting for any bytes already allocated by an existing file at
+/// `path`). Safe to call before stopping a running cache instance.
+pub fn check_cache_file_free_space(
+    path: &Path,
+    size_bytes: u64,
+    min_free_bytes: u64,
+) -> io::Result<()> {
+    let size = size_bytes / 4096 * 4096;
+    if size < 1024 * 1024 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "cache size too small"));
+    }
+    // Walk up to the nearest existing ancestor directory (typically the drive root if the
+    // subfolder hasn't been created yet) so we never create directories during a pre-flight check.
+    let mut probe = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    while !probe.exists() {
+        match probe.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => probe = parent,
+            None => break,
+        }
+    }
+    let existing = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let need = size.saturating_sub(existing);
+    let free = free_bytes(probe)?;
+    if free < need.saturating_add(min_free_bytes) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "free-space guardrail: {} bytes free, need {} + {} reserved",
+                free, need, min_free_bytes
+            ),
+        ));
     }
     Ok(())
 }
@@ -892,15 +953,10 @@ impl CacheFileStore {
         }
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
-        let existing = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let need = size.saturating_sub(existing);
-        let free = free_bytes(dir)?;
-        if free < need.saturating_add(min_free_bytes) {
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                format!("free-space guardrail: {} bytes free, need {} + {} reserved", free, need, min_free_bytes),
-            ));
-        }
+        check_cache_file_free_space(path, size, min_free_bytes)?;
+        // Enable SeManageVolumePrivilege BEFORE CreateFileW so SetFileValidData succeeds
+        // without triggering multi-GB NTFS zero-filling.
+        enable_manage_volume_privilege();
         let file = IocpFile::open(
             &path.to_string_lossy(),
             OpenOptions { share: 0, creation: 4 /* OPEN_ALWAYS */, no_buffering: true, delete_on_close, ..Default::default() },
@@ -1195,5 +1251,19 @@ mod tests {
             ..Default::default()
         };
         assert!(match_target_hdd(&disks, &swapped).is_err());
+    }
+
+    #[test]
+    fn cache_file_free_space_preflight_guardrail() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("does_not_exist_yet").join("cache.owc");
+        // Huge reserve must fail with StorageFull without creating the nested directory.
+        let err = check_cache_file_free_space(&nested, 4 * 1024 * 1024, u64::MAX / 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert!(err.to_string().contains("free-space guardrail"));
+        assert!(!dir.path().join("does_not_exist_yet").exists());
+
+        // Tiny size with 0 reserve succeeds cleanly.
+        check_cache_file_free_space(&nested, 4 * 1024 * 1024, 0).unwrap();
     }
 }

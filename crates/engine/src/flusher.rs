@@ -116,35 +116,34 @@ impl FlusherContext {
             return Ok(false);
         };
         let runs = coalesce_batch(&batch.items);
-        let t0 = Instant::now();
-        let mut total_bytes = 0u64;
-        for (off, data) in &runs {
-            if yield_on_fg && self.fg_reads_in_flight.load(Ordering::Relaxed) > 0 {
-                // Yield between runs? We haven't marked completed yet, so yielding cleanly is safe,
-                // OR finish the small batch; here we yield only before starting, and finish this batch
-                // atomically so we don't duplicate work. Actually let's check:
-                self.paused_for_fg.store(true, Ordering::Relaxed);
+        if !runs.is_empty() {
+            let t0 = Instant::now();
+            let mut total_bytes = 0u64;
+            for (off, data) in &runs {
+                if yield_on_fg && self.fg_reads_in_flight.load(Ordering::Relaxed) > 0 {
+                    self.paused_for_fg.store(true, Ordering::Relaxed);
+                }
+                let io_t = Instant::now();
+                self.hdd.write_at(*off, data)?;
+                self.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
+                total_bytes += data.len() as u64;
             }
-            let io_t = Instant::now();
-            self.hdd.write_at(*off, data)?;
-            self.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
-            total_bytes += data.len() as u64;
-        }
-        self.hdd.flush()?;
-        self.bytes_flushed.fetch_add(total_bytes, Ordering::Relaxed);
-        let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
-        self.flusher_rate_bps.store((total_bytes as f64 / elapsed) as u64, Ordering::Relaxed);
+            self.hdd.flush()?;
+            self.bytes_flushed.fetch_add(total_bytes, Ordering::Relaxed);
+            let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
+            self.flusher_rate_bps.store((total_bytes as f64 / elapsed) as u64, Ordering::Relaxed);
 
-        // Invalidate read-cache blocks covered by the flushed writes.
-        let write_to_read = self.policy.read().write_to_read_promotion;
-        for item in &batch.items {
-            let b0 = item.hdd_offset / self.block_size;
-            let b1 = (item.hdd_offset + item.data.len() as u64 - 1) / self.block_size;
-            for b in b0..=b1 {
-                (self.version_bump)(b);
-                self.read_cache.invalidate(b);
+            // Invalidate read-cache blocks covered by the flushed writes.
+            for item in &batch.items {
+                let b0 = item.hdd_offset / self.block_size;
+                let b1 = (item.hdd_offset + item.data.len() as u64 - 1) / self.block_size;
+                for b in b0..=b1 {
+                    (self.version_bump)(b);
+                    self.read_cache.invalidate(b);
+                }
             }
         }
+        let write_to_read = self.policy.read().write_to_read_promotion;
 
         // Persist flushed_seq + journal_head in the alternating superblock BEFORE reclaiming ring space.
         let comp = self.journal.plan_completion(&batch);

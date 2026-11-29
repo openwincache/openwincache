@@ -68,7 +68,10 @@ export global Fmt {
 
 // Scrollable page body with Settings-app padding and a readable max width.
 export component Page inherits ScrollView {
+    content-width: self.visible-width;
+
     VerticalLayout {
+        width: root.visible-width;
         padding-left: Theme.page-padding;
         padding-right: Theme.page-padding;
         padding-top: 4px;
@@ -894,17 +897,18 @@ export component SettingsPage inherits Page {
     if !root.is-partition-backend : SettingsCard {
         icon: @image-url("icons/layers.svg");
         title: "Cache size";
-        description: "How much SSD space the cache file may use (currently " + root.active-cache-gb + " GB).";
+        description: "How much SSD space the cache file may use (currently " + root.active-cache-gb + " GB, up to " + root.max-resize-gb + " GB available with 16 GB kept free).";
         SliderTrailing {
             minimum: 1;
             maximum: Math.max(2, root.max-resize-gb);
-            value: Math.clamp(root.resize-gb, 1, Math.max(2, root.max-resize-gb));
+            value: Math.clamp(root.resize-gb, 1, Math.max(1, root.max-resize-gb));
             value-text: root.resize-gb + " GB";
-            changed(v) => { root.resize-gb = Math.round(v); }
+            enabled: root.max-resize-gb >= 2;
+            changed(v) => { root.resize-gb = Math.clamp(Math.round(v), 1, Math.max(1, root.max-resize-gb)); }
         }
         Button {
             text: "Resize";
-            enabled: root.resize-gb != root.active-cache-gb;
+            enabled: root.resize-gb != root.active-cache-gb && root.resize-gb >= 1 && root.resize-gb <= root.max-resize-gb;
             clicked => { root.apply-resize-gb(root.resize-gb); }
         }
     }

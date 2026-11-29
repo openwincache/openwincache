@@ -271,6 +271,25 @@ impl IscsiInitiatorClient {
         self.scsi(cdb, 0, &[]).map(|_| ())
     }
 
+    /// Sends a SCSI `UNMAP (0x42)` command with `(start_lba, block_count)` descriptors.
+    pub fn unmap(&mut self, descriptors: &[(u64, u32)]) -> io::Result<()> {
+        let desc_bytes = (descriptors.len() * 16) as u16;
+        let param_len = 8u16 + desc_bytes;
+        let mut payload = Vec::with_capacity(param_len as usize);
+        payload.extend_from_slice(&(param_len - 2).to_be_bytes()); // UNMAP DATA LENGTH
+        payload.extend_from_slice(&desc_bytes.to_be_bytes()); // UNMAP BLOCK DESCRIPTOR DATA LENGTH
+        payload.extend_from_slice(&[0u8; 4]);
+        for &(lba, blocks) in descriptors {
+            payload.extend_from_slice(&lba.to_be_bytes());
+            payload.extend_from_slice(&blocks.to_be_bytes());
+            payload.extend_from_slice(&[0u8; 4]);
+        }
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x42; // UNMAP
+        cdb[7..9].copy_from_slice(&param_len.to_be_bytes());
+        self.scsi(cdb, 0, &payload).map(|_| ())
+    }
+
     pub fn logout(mut self) -> io::Result<()> {
         let mut p = Pdu::new(OP_LOGOUT_REQ);
         p.set_final(true);

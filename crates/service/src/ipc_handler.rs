@@ -55,11 +55,15 @@ pub fn build_handler(
         },
         IpcRequest::ApplySetup(cfg) => match runtime.apply_setup(cfg) {
             Ok(msg) => IpcResponse::Ok(msg),
-            Err(e) => IpcResponse::Error { code: "setup_error".into(), message: e.to_string() },
+            Err(e) => {
+                tracing::error!(error = %e, "IPC ApplySetup failed");
+                IpcResponse::Error { code: "setup_error".into(), message: e.to_string() }
+            }
         },
         IpcRequest::DeactivateSetup => match runtime.deactivate() {
             Ok(()) => IpcResponse::Ok("OpenWinCache deactivated.".into()),
             Err(e) => {
+                tracing::error!(error = %e, "IPC DeactivateSetup failed");
                 IpcResponse::Error { code: "deactivate_error".into(), message: e.to_string() }
             }
         },
@@ -71,6 +75,7 @@ pub fn build_handler(
                     "OpenWinCache deactivated.".into()
                 }),
                 Err(e) => {
+                    tracing::error!(error = %e, delete_cache_file, "IPC DeactivateWithCleanup failed");
                     IpcResponse::Error { code: "deactivate_error".into(), message: e.to_string() }
                 }
             }
@@ -79,6 +84,7 @@ pub fn build_handler(
             match runtime.resize_cache(new_size_bytes) {
                 Ok(msg) => IpcResponse::Ok(msg),
                 Err(e) => {
+                    tracing::error!(error = %e, new_size_bytes, "IPC ResizeCache failed");
                     IpcResponse::Error { code: "resize_error".into(), message: e.to_string() }
                 }
             }

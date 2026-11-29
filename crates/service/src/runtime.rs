@@ -6,9 +6,9 @@ use openwincache_engine::backend::virtual_dev::{
     Backing, VirtualCacheConfig, VirtualCacheStore, VirtualDisk, VirtualDiskConfig,
 };
 use openwincache_engine::backend::windows_disk::{
-    list_disk_volume_mounts, list_partitions, list_physical_disks, list_volumes, match_target_hdd,
-    physical_access_allowed, volume_partition_offset, CacheFileStore, DedicatedPartitionStore,
-    PhysicalDiskBackend, DEFAULT_MIN_FREE_BYTES,
+    check_cache_file_free_space, list_disk_volume_mounts, list_partitions, list_physical_disks,
+    list_volumes, match_target_hdd, physical_access_allowed, volume_partition_offset,
+    CacheFileStore, DedicatedPartitionStore, PhysicalDiskBackend, DEFAULT_MIN_FREE_BYTES,
 };
 use openwincache_engine::iscsi::{IscsiTargetServer, DEFAULT_TARGET_IQN};
 use openwincache_engine::rules::{poll_usn_journal, UsnState};
@@ -164,9 +164,20 @@ impl ServiceRuntime {
         Ok(())
     }
 
-    pub fn apply_setup(&self, mut cfg: SetupConfig) -> Result<String> {
+    pub fn apply_setup(&self, cfg: SetupConfig) -> Result<String> {
         let _op = self.op_lock.lock();
+        self.apply_setup_locked(cfg)
+    }
+
+    fn apply_setup_locked(&self, mut cfg: SetupConfig) -> Result<String> {
         self.validate_config(&cfg)?;
+
+        // Snapshot previous running config so a failed resize/reconfigure can roll back cleanly
+        // instead of leaving the user without a working cache.
+        let prev_cfg = {
+            let st = self.state.lock();
+            if st.running.is_some() { st.config.clone() } else { None }
+        };
 
         self.stop_running_locked(false)?;
 
@@ -192,6 +203,31 @@ impl ServiceRuntime {
                 Ok(format!("OpenWinCache active on iSCSI {addr}"))
             }
             Err(e) => {
+                tracing::error!(error = %e, "apply_setup failed to start cache engine");
+                if let Some(mut rollback_cfg) = prev_cfg {
+                    tracing::warn!("attempting automatic rollback to previous working cache configuration");
+                    let rb = match self.mode {
+                        ServiceMode::Sandbox => self.start_sandbox(&mut rollback_cfg),
+                        ServiceMode::Production => self.start_production(&mut rollback_cfg),
+                    };
+                    match rb {
+                        Ok(inst) => {
+                            tracing::info!(
+                                iscsi = %inst.iscsi_addr,
+                                cache_gb = rollback_cfg.cache_size_gb,
+                                "rollback to previous cache configuration succeeded"
+                            );
+                            let mut st = self.state.lock();
+                            st.running = Some(inst);
+                            st.config = Some(rollback_cfg);
+                            st.last_error = None;
+                            return Err(e);
+                        }
+                        Err(rb_err) => {
+                            tracing::error!(error = %rb_err, "rollback to previous configuration also failed");
+                        }
+                    }
+                }
                 self.state.lock().last_error = Some(e.to_string());
                 Err(e)
             }
@@ -206,6 +242,15 @@ impl ServiceRuntime {
                 }
                 if self.mode == ServiceMode::Production && cfg.cache_size_gb < 1 {
                     bail!("cache size must be at least 1 GB");
+                }
+                // Pre-flight free-space guardrail check BEFORE tearing down any running cache
+                // or flushing write-back data to the HDD.
+                if self.mode == ServiceMode::Production && physical_access_allowed() {
+                    check_cache_file_free_space(
+                        Path::new(path),
+                        (cfg.cache_size_gb as u64).max(1) * GB,
+                        DEFAULT_MIN_FREE_BYTES,
+                    )?;
                 }
             }
             CacheBackendKind::DedicatedPartition { disk_number, .. } => {
@@ -349,6 +394,12 @@ impl ServiceRuntime {
         };
         cfg.target_drive_letters = target_drives.clone();
 
+        // Clear any orphaned MSiSCSI session/target from a previous crash or interrupted teardown
+        // BEFORE taking the physical HDD offline so Windows doesn't see duplicate disk signatures.
+        if cfg.attach_msiscsi {
+            msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
+        }
+
         recovery::prepare_physical_hdd(disk_num)?;
 
         let init_res = (|| -> Result<RunningInstance> {
@@ -461,6 +512,9 @@ impl ServiceRuntime {
             if self.is_scm_service {
                 scm::register_engine_for_power(None);
             }
+            if cfg.attach_msiscsi {
+                msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
+            }
             let _ = recovery::restore_physical_hdd(disk_num);
         }
         init_res
@@ -534,18 +588,28 @@ impl ServiceRuntime {
     }
 
     pub fn resize_cache(&self, new_size_bytes: u64) -> Result<String> {
-        let mut cfg = self
-            .state
-            .lock()
-            .config
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("OpenWinCache is not configured yet"))?;
+        let _op = self.op_lock.lock();
+        let (mut cfg, is_running, cur_addr) = {
+            let st = self.state.lock();
+            let cfg = st
+                .config
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("OpenWinCache is not configured yet"))?;
+            let addr = st.running.as_ref().map(|r| r.iscsi_addr.clone());
+            (cfg, st.running.is_some(), addr)
+        };
         if matches!(cfg.cache_backend, CacheBackendKind::DedicatedPartition { .. }) {
             bail!("dedicated partition cache size is fixed to the partition size");
         }
-        let new_gb = (new_size_bytes / (1024 * 1024 * 1024)).max(1) as u32;
+        let new_gb = (new_size_bytes / GB).max(1) as u32;
+        if is_running && cfg.cache_size_gb == new_gb {
+            return Ok(format!(
+                "OpenWinCache active on iSCSI {}",
+                cur_addr.unwrap_or_else(|| "127.0.0.1:3260".into())
+            ));
+        }
         cfg.cache_size_gb = new_gb;
-        self.apply_setup(cfg)
+        self.apply_setup_locked(cfg)
     }
 
     pub fn sync_live_config(&self) {
@@ -872,6 +936,63 @@ mod tests {
         assert!(!rt.setup_state().running);
         assert!(rt.engine().is_none());
 
+        rt.shutdown();
+    }
+
+    #[test]
+    fn failed_reconfigure_rolls_back_to_previous_running_instance() {
+        // Bind a localhost port to force a deterministic startup failure on reconfigure.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+
+        let rt = ServiceRuntime::new(
+            ServiceMode::Sandbox,
+            false,
+            None,
+            SandboxDefaults {
+                hdd_mb: 16,
+                cache_mb: 8,
+                hdd_latency_ms: 1,
+                ssd_latency_us: 10,
+                temp_file: false,
+                port: 0,
+            },
+        );
+
+        let initial_cfg = SetupConfig {
+            cache_backend: CacheBackendKind::CacheFile { path: r"E:\OpenWinCache\cache.owc".into() },
+            target_hdd_disk: 2,
+            target_hdd_label: "D: Games".into(),
+            cache_size_gb: 8,
+            cache_mode: CacheMode::WriteBack,
+            profile: WorkloadProfile::Balanced,
+            iscsi_port: 0,
+            ..Default::default()
+        };
+        rt.apply_setup(initial_cfg).unwrap();
+        assert!(rt.setup_state().running);
+        assert_eq!(rt.setup_state().config.as_ref().unwrap().cache_size_gb, 8);
+
+        // Attempt reconfigure onto an occupied port -> start_sandbox fails -> must auto-rollback to 8 GB!
+        let failing_cfg = SetupConfig {
+            cache_backend: CacheBackendKind::CacheFile { path: r"E:\OpenWinCache\cache.owc".into() },
+            target_hdd_disk: 2,
+            target_hdd_label: "D: Games".into(),
+            cache_size_gb: 10,
+            cache_mode: CacheMode::WriteBack,
+            profile: WorkloadProfile::Balanced,
+            iscsi_port: busy_port,
+            ..Default::default()
+        };
+        assert!(rt.apply_setup(failing_cfg).is_err());
+
+        // Previous 8 GB instance must still be running cleanly (never left bricked!).
+        let st = rt.setup_state();
+        assert!(st.running, "rollback must keep previous working cache running");
+        assert!(st.last_error.is_none(), "healthy rolled-back instance must not leave stale wizard error");
+        assert_eq!(st.config.as_ref().unwrap().cache_size_gb, 8);
+
+        drop(occupied);
         rt.shutdown();
     }
 }

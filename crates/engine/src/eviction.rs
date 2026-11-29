@@ -467,6 +467,47 @@ impl S3FifoCache {
         }
     }
 
+    /// Invalidates all resident blocks in `[start_block, end_block_inclusive]`, calling
+    /// `on_invalidated(block)` for each removed block. Efficient even for multi-terabyte UNMAPs
+    /// by scanning resident shards when the block span is larger than a direct walk.
+    pub fn invalidate_range(
+        &self,
+        start_block: u64,
+        end_block_inclusive: u64,
+        mut on_invalidated: impl FnMut(u64),
+    ) -> usize {
+        if start_block > end_block_inclusive || self.resident.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let span = end_block_inclusive - start_block + 1;
+        let mut count = 0usize;
+        if span <= 4096 {
+            for b in start_block..=end_block_inclusive {
+                if self.invalidate(b) {
+                    on_invalidated(b);
+                    count += 1;
+                }
+            }
+        } else {
+            let mut to_remove = Vec::new();
+            for shard in &self.shards {
+                let g = shard.read();
+                for &b in g.keys() {
+                    if b >= start_block && b <= end_block_inclusive {
+                        to_remove.push(b);
+                    }
+                }
+            }
+            for b in to_remove {
+                if self.invalidate(b) {
+                    on_invalidated(b);
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     /// Drops everything (cold cache).
     pub fn clear(&self) {
         let mut st = self.state.lock();

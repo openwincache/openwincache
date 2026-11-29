@@ -343,76 +343,82 @@ fn handle_scsi(
     let sector = engine.sector_size().max(512) as u64;
 
     let mut write_buf = Vec::new();
-    if let ScsiAction::Write { len, .. } = scsi::parse_transfer(&cdb, sector) {
-        write_buf.extend_from_slice(&req.data);
-        if write_buf.len() < len {
-            let mut r2t_sn = 0u32;
-            let ttt = cs.ttt_gen.fetch_add(1, Ordering::Relaxed);
-            while write_buf.len() < len {
-                let remaining = (len - write_buf.len()).min(262_144);
-                let mut r2t = Pdu::new(OP_R2T);
-                r2t.set_final(true);
-                r2t.set_lun(lun);
-                r2t.set_itt(itt);
-                r2t.set_u32_at(20, ttt);
-                cs.set_sns(&mut r2t);
-                r2t.set_u32_at(36, r2t_sn);
-                r2t.set_u32_at(40, write_buf.len() as u32);
-                r2t.set_u32_at(44, remaining as u32);
-                r2t.write_to(stream)?;
-                r2t_sn += 1;
+    let data_out_len = match scsi::parse_transfer(&cdb, sector) {
+        ScsiAction::Write { len, .. } | ScsiAction::Unmap { param_len: len } => Some(len),
+        _ => None,
+    };
+    if let Some(len) = data_out_len {
+        if len > 0 {
+            write_buf.extend_from_slice(&req.data);
+            if write_buf.len() < len {
+                let mut r2t_sn = 0u32;
+                let ttt = cs.ttt_gen.fetch_add(1, Ordering::Relaxed);
+                while write_buf.len() < len {
+                    let remaining = (len - write_buf.len()).min(262_144);
+                    let mut r2t = Pdu::new(OP_R2T);
+                    r2t.set_final(true);
+                    r2t.set_lun(lun);
+                    r2t.set_itt(itt);
+                    r2t.set_u32_at(20, ttt);
+                    cs.set_sns(&mut r2t);
+                    r2t.set_u32_at(36, r2t_sn);
+                    r2t.set_u32_at(40, write_buf.len() as u32);
+                    r2t.set_u32_at(44, remaining as u32);
+                    r2t.write_to(stream)?;
+                    r2t_sn += 1;
 
-                let mut seq_received = 0usize;
-                while seq_received < remaining {
-                    let pdu = loop {
-                        if stop.load(Ordering::SeqCst) {
-                            return Err(io::ErrorKind::Interrupted.into());
-                        }
-                        match Pdu::read_from(stream) {
-                            Ok(p) => break p,
-                            Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => continue,
-                            Err(e) => return Err(e),
-                        }
-                    };
-                    match pdu.opcode() {
-                        OP_DATA_OUT => {
-                            if pdu.itt() != itt {
-                                continue;
+                    let mut seq_received = 0usize;
+                    while seq_received < remaining {
+                        let pdu = loop {
+                            if stop.load(Ordering::SeqCst) {
+                                return Err(io::ErrorKind::Interrupted.into());
                             }
-                            write_buf.extend_from_slice(&pdu.data);
-                            seq_received += pdu.data.len();
-                            if pdu.final_bit() {
-                                break;
+                            match Pdu::read_from(stream) {
+                                Ok(p) => break p,
+                                Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => continue,
+                                Err(e) => return Err(e),
                             }
-                        }
-                        OP_NOP_OUT => {
-                            cs.advance_cmd_sn(&pdu);
-                            send_nop_in(stream, cs, &pdu)?;
-                        }
-                        OP_TMF_REQ => {
-                            cs.advance_cmd_sn(&pdu);
-                            let func = pdu.flags() & 0x7F;
-                            let ref_itt = pdu.u32_at(20);
-                            send_tmf_resp(stream, cs, &pdu, 0x00)?;
-                            if (func == 1 && ref_itt == itt) || matches!(func, 2 | 5) {
-                                return Ok(());
+                        };
+                        match pdu.opcode() {
+                            OP_DATA_OUT => {
+                                if pdu.itt() != itt {
+                                    continue;
+                                }
+                                write_buf.extend_from_slice(&pdu.data);
+                                seq_received += pdu.data.len();
+                                if pdu.final_bit() {
+                                    break;
+                                }
                             }
-                        }
-                        OP_SCSI_CMD | OP_TEXT_REQ | OP_LOGOUT_REQ => {
-                            // Windows msiscsi.sys may pipeline commands within MaxCmdSN while R2T is active.
-                            pending.push_back(pdu);
-                        }
-                        _ => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("unexpected iSCSI opcode {:#x} during R2T", pdu.opcode()),
-                            ));
+                            OP_NOP_OUT => {
+                                cs.advance_cmd_sn(&pdu);
+                                send_nop_in(stream, cs, &pdu)?;
+                            }
+                            OP_TMF_REQ => {
+                                cs.advance_cmd_sn(&pdu);
+                                let func = pdu.flags() & 0x7F;
+                                let ref_itt = pdu.u32_at(20);
+                                send_tmf_resp(stream, cs, &pdu, 0x00)?;
+                                if (func == 1 && ref_itt == itt) || matches!(func, 2 | 5) {
+                                    return Ok(());
+                                }
+                            }
+                            OP_SCSI_CMD | OP_TEXT_REQ | OP_LOGOUT_REQ => {
+                                // Windows msiscsi.sys may pipeline commands within MaxCmdSN while R2T is active.
+                                pending.push_back(pdu);
+                            }
+                            _ => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("unexpected iSCSI opcode {:#x} during R2T", pdu.opcode()),
+                                ));
+                            }
                         }
                     }
                 }
             }
+            write_buf.truncate(len);
         }
-        write_buf.truncate(len);
     }
 
     let res = scsi::execute(engine, lun, &cdb, &write_buf);

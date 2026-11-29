@@ -310,12 +310,18 @@ fn translate_setup_error(lower: &str) -> String {
             .into();
     }
     if lower.contains("os error 32")
+        || lower.contains("os error 170")
         || lower.contains("being used by another process")
         || lower.contains("sharing violation")
         || lower.contains("session_busy")
+        || lower.contains("device_busy_on_session")
         || lower.contains("currently in use")
     {
-        return "The cache file or drive is currently in use by another program. Close any apps using it and try again."
+        return "The cache file or cached drive is currently in use by another program. Close any apps or Explorer windows using it and try again."
+            .into();
+    }
+    if lower.contains("failed to flush") || lower.contains("unflushed") {
+        return "Couldn't finish saving pending writes to the hard drive. Check that the drive is connected and try again."
             .into();
     }
     if is_access_denied(lower) {
@@ -328,10 +334,11 @@ fn translate_setup_error(lower: &str) -> String {
     }
     if lower.contains("iscsi")
         || lower.contains("msiscsi")
+        || lower.contains("isdsc_")
         || lower.contains("address already in use")
         || lower.contains("10048")
     {
-        return "Couldn't attach the accelerated drive. Make sure the Windows iSCSI service is enabled and try again."
+        return "Couldn't attach the accelerated drive. Close any programs using the drive, make sure the Windows iSCSI service is running, and try again."
             .into();
     }
     if lower.contains("load saved config") {
@@ -354,13 +361,32 @@ fn translate_resize_error(lower: &str) -> String {
         || lower.contains("not enough space")
         || lower.contains("os error 112")
     {
-        return "There isn't enough free space on the cache drive for that size. Try a smaller cache size."
+        return "There isn't enough free space on the cache drive for that size (16 GB is always kept free for safety). Try a smaller cache size."
+            .into();
+    }
+    if lower.contains("session_busy")
+        || lower.contains("device_busy_on_session")
+        || lower.contains("currently in use")
+        || lower.contains("os error 32")
+        || lower.contains("os error 170")
+        || lower.contains("sharing violation")
+        || lower.contains("being used by another process")
+    {
+        return "Couldn't resize the cache because files on the cached drive are currently in use. Close any apps or Explorer windows using it and try again."
+            .into();
+    }
+    if lower.contains("failed to flush") || lower.contains("unflushed") {
+        return "Couldn't finish saving pending writes before resizing. Make sure the hard drive is connected and try again."
+            .into();
+    }
+    if lower.contains("iscsi") || lower.contains("msiscsi") || lower.contains("isdsc_") {
+        return "Couldn't reattach the accelerated drive after resizing. Close any programs using the drive and try again."
             .into();
     }
     if is_access_denied(lower) {
         return "Administrator permissions are required to resize the cache.".into();
     }
-    "Couldn't resize the cache right now. Make sure enough free space is available and try again."
+    "Couldn't resize the cache right now. Close any programs using the cached drive, make sure enough free space is available, and try again."
         .into()
 }
 
@@ -647,6 +673,9 @@ mod tests {
             ("setup_error", "The process cannot access the file because it is being used by another process. (os error 32)"),
             ("access_denied", "administrator privileges required"),
             ("resize_error", "dedicated partition cache size is fixed to the partition size"),
+            ("resize_error", "MSiSCSI LogoutIScsiTarget failed (ISDSC_DEVICE_BUSY_ON_SESSION, 0xefff0040): the cached drive is currently in use"),
+            ("resize_error", "MSiSCSI LoginIScsiTargetW failed (ISDSC_TARGET_ALREADY_LOGGED_IN, code 0xefff003f)"),
+            ("setup_error", "MSiSCSI LoginIScsiTargetW failed (ISDSC_TARGET_ALREADY_LOGGED_IN, code 0xefff003f)"),
             ("unknown_code_xyz", "raw internal panic detail os error 99"),
         ];
 
@@ -657,8 +686,18 @@ mod tests {
             assert!(!msg.contains("os error"), "leaked os error in: {msg}");
             assert!(!msg.contains("PhysicalDrive"), "leaked device path in: {msg}");
             assert!(!msg.contains("prewarm_error"), "leaked code name in: {msg}");
+            assert!(!msg.contains("ISDSC_"), "leaked ISDSC code in: {msg}");
             assert!(!msg.contains("folder not resolvable"), "leaked raw backend message in: {msg}");
         }
+
+        // Verify busy-session resize error does not falsely blame free space
+        let busy_resize = translate_ipc_error(
+            "resize_error",
+            "MSiSCSI LogoutIScsiTarget failed (ISDSC_DEVICE_BUSY_ON_SESSION, 0xefff0040): the cached drive is currently in use",
+            &allowed,
+        );
+        assert!(busy_resize.to_ascii_lowercase().contains("in use"));
+        assert!(!busy_resize.to_ascii_lowercase().contains("free space"));
 
         // Verify specific helpful content
         let wrong = translate_ipc_error(

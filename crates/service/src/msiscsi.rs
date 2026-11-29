@@ -12,8 +12,83 @@ use windows::Win32::System::Services::{
     SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS,
 };
 
-const ISDSC_TARGET_ALREADY_EXISTS: u32 = 0xEFFF_0007;
-const ISDSC_SESSION_BUSY: u32 = 0xEFFF_000E;
+// Verified against Windows SDK `shared/iscsierr.h`.
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ISDSC_NON_SPECIFIC_ERROR: u32 = 0xEFFF_0001;
+const ISDSC_LOGIN_FAILED: u32 = 0xEFFF_0002;
+const ISDSC_CONNECTION_FAILED: u32 = 0xEFFF_0003;
+const ISDSC_TARGET_ERROR: u32 = 0xEFFF_0012;
+const ISDSC_SERVICE_UNAVAILABLE: u32 = 0xEFFF_0013;
+const ISDSC_OUT_OF_RESOURCES: u32 = 0xEFFF_0014;
+const ISDSC_CONNECTION_ALREADY_EXISTS: u32 = 0xEFFF_0015;
+const ISDSC_SESSION_ALREADY_EXISTS: u32 = 0xEFFF_0016;
+const ISDSC_TARGET_ALREADY_EXISTS: u32 = 0xEFFF_0018;
+const ISDSC_INVALID_SESSION_ID: u32 = 0xEFFF_001C;
+const ISDSC_SESSION_BUSY: u32 = 0xEFFF_001F;
+const ISDSC_SERVICE_DID_NOT_RESPOND: u32 = 0xEFFF_0039;
+const ISDSC_SERVICE_NOT_RUNNING: u32 = 0xEFFF_003E;
+const ISDSC_TARGET_ALREADY_LOGGED_IN: u32 = 0xEFFF_003F;
+const ISDSC_DEVICE_BUSY_ON_SESSION: u32 = 0xEFFF_0040;
+
+fn is_busy_status(rc: u32) -> bool {
+    matches!(rc, ISDSC_SESSION_BUSY | ISDSC_DEVICE_BUSY_ON_SESSION)
+}
+
+fn is_stale_login_status(rc: u32) -> bool {
+    matches!(
+        rc,
+        ISDSC_TARGET_ALREADY_LOGGED_IN
+            | ISDSC_SESSION_ALREADY_EXISTS
+            | ISDSC_CONNECTION_ALREADY_EXISTS
+            | ISDSC_LOGIN_FAILED
+            | ISDSC_CONNECTION_FAILED
+    )
+}
+
+fn isdsc_name(rc: u32) -> &'static str {
+    match rc {
+        ISDSC_NON_SPECIFIC_ERROR => "ISDSC_NON_SPECIFIC_ERROR",
+        ISDSC_LOGIN_FAILED => "ISDSC_LOGIN_FAILED",
+        ISDSC_CONNECTION_FAILED => "ISDSC_CONNECTION_FAILED",
+        ISDSC_TARGET_ERROR => "ISDSC_TARGET_ERROR",
+        ISDSC_SERVICE_UNAVAILABLE => "ISDSC_SERVICE_UNAVAILABLE",
+        ISDSC_OUT_OF_RESOURCES => "ISDSC_OUT_OF_RESOURCES",
+        ISDSC_CONNECTION_ALREADY_EXISTS => "ISDSC_CONNECTION_ALREADY_EXISTS",
+        ISDSC_SESSION_ALREADY_EXISTS => "ISDSC_SESSION_ALREADY_EXISTS",
+        ISDSC_TARGET_ALREADY_EXISTS => "ISDSC_TARGET_ALREADY_EXISTS",
+        ISDSC_INVALID_SESSION_ID => "ISDSC_INVALID_SESSION_ID",
+        ISDSC_SESSION_BUSY => "ISDSC_SESSION_BUSY",
+        ISDSC_SERVICE_DID_NOT_RESPOND => "ISDSC_SERVICE_DID_NOT_RESPOND",
+        ISDSC_SERVICE_NOT_RUNNING => "ISDSC_SERVICE_NOT_RUNNING",
+        ISDSC_TARGET_ALREADY_LOGGED_IN => "ISDSC_TARGET_ALREADY_LOGGED_IN",
+        ISDSC_DEVICE_BUSY_ON_SESSION => "ISDSC_DEVICE_BUSY_ON_SESSION",
+        _ => "ISDSC_ERROR",
+    }
+}
+
+fn format_isdsc_error(op: &str, rc: u32) -> io::Error {
+    if is_busy_status(rc) {
+        return io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "MSiSCSI {op} failed ({}, {rc:#010x}): the cached drive is currently in use by another program; close open files on it and try again",
+                isdsc_name(rc)
+            ),
+        );
+    }
+    io::Error::other(format!("MSiSCSI {op} failed ({}, code {rc:#010x})", isdsc_name(rc)))
+}
+
+unsafe fn read_wide_ptr(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 512 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -100,6 +175,25 @@ pub struct IscsiUniqueSessionId {
     pub adapter_specific: u64,
 }
 
+/// Matches `ISCSI_SESSION_INFOW` in Windows SDK `um/iscsidsc.h`.
+#[repr(C)]
+struct IscsiSessionInfoW {
+    session_id: IscsiUniqueSessionId,
+    initiator_name: *mut u16,
+    target_node_name: *mut u16,
+    target_name: *mut u16,
+    isid: [u8; 6],
+    tsid: [u8; 2],
+    connection_count: u32,
+    connections: *mut c_void,
+}
+
+type FnGetSessionList = unsafe extern "system" fn(
+    buffer_size: *mut u32,
+    session_count: *mut u32,
+    session_info: *mut c_void,
+) -> u32;
+
 type FnAddStaticTarget = unsafe extern "system" fn(
     target_name: PCWSTR,
     target_alias: PCWSTR,
@@ -153,6 +247,115 @@ impl MsIscsiApi {
         p
     }
 
+    /// Lists all active MSiSCSI session IDs currently attached to `target_iqn`.
+    pub fn find_sessions_for_target(&self, target_iqn: &str) -> Vec<IscsiUniqueSessionId> {
+        let get_fn: FnGetSessionList = unsafe {
+            let Some(p) = GetProcAddress(self.dll, PCSTR(b"GetIScsiSessionListW\0".as_ptr())) else {
+                return Vec::new();
+            };
+            std::mem::transmute(p)
+        };
+        let mut buf_size = 0u32;
+        let mut count = 0u32;
+        let rc = unsafe { get_fn(&mut buf_size, &mut count, std::ptr::null_mut()) };
+        if rc == 0 {
+            return Vec::new();
+        }
+        if rc != ERROR_INSUFFICIENT_BUFFER || buf_size == 0 {
+            return Vec::new();
+        }
+
+        for _ in 0..3 {
+            let words = (buf_size as usize).div_ceil(8).max(1);
+            let mut aligned_buf = vec![0u64; words];
+            let mut cur_size = (words * 8) as u32;
+            count = 0;
+            let rc = unsafe {
+                get_fn(&mut cur_size, &mut count, aligned_buf.as_mut_ptr() as *mut c_void)
+            };
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                buf_size = cur_size.max(buf_size.saturating_mul(2));
+                continue;
+            }
+            if rc != 0 {
+                return Vec::new();
+            }
+            let elem_size = std::mem::size_of::<IscsiSessionInfoW>();
+            let max_elems = (words * 8) / elem_size;
+            let n = (count as usize).min(max_elems);
+            let infos = aligned_buf.as_ptr() as *const IscsiSessionInfoW;
+            let mut matched = Vec::new();
+            for i in 0..n {
+                let info = unsafe { &*infos.add(i) };
+                let tname = unsafe { read_wide_ptr(info.target_name) };
+                let tnode = unsafe { read_wide_ptr(info.target_node_name) };
+                if tname.eq_ignore_ascii_case(target_iqn) || tnode.eq_ignore_ascii_case(target_iqn) {
+                    matched.push(info.session_id);
+                }
+            }
+            return matched;
+        }
+        Vec::new()
+    }
+
+    fn wait_sessions_gone(&self, target_iqn: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !self.find_sessions_for_target(target_iqn).is_empty() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Logs out any active/orphaned MSiSCSI sessions targeting `target_iqn`.
+    /// Returns `Ok(true)` if at least one session was found and logged out.
+    pub fn logout_sessions_for_target(&self, target_iqn: &str, force: bool) -> io::Result<bool> {
+        let sessions = self.find_sessions_for_target(target_iqn);
+        if sessions.is_empty() {
+            return Ok(false);
+        }
+        let logout_fn: FnLogoutTarget = unsafe {
+            let p = GetProcAddress(self.dll, PCSTR(b"LogoutIScsiTarget\0".as_ptr()))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LogoutIScsiTarget"))?;
+            std::mem::transmute(p)
+        };
+        tracing::info!(
+            target = target_iqn,
+            count = sessions.len(),
+            force,
+            "logging out existing MSiSCSI session(s) for target"
+        );
+        let attempts = if force { 6 } else { 4 };
+        for sid in &sessions {
+            let mut last_rc = 0u32;
+            for i in 0..attempts {
+                last_rc = unsafe { logout_fn(sid) };
+                if last_rc == 0 || last_rc == ISDSC_INVALID_SESSION_ID {
+                    last_rc = 0;
+                    break;
+                }
+                if is_busy_status(last_rc) && i + 1 < attempts {
+                    std::thread::sleep(Duration::from_millis(350));
+                    continue;
+                }
+                break;
+            }
+            if last_rc != 0 {
+                if !force {
+                    return Err(format_isdsc_error("LogoutIScsiTarget", last_rc));
+                }
+                tracing::warn!(
+                    rc = format_args!("{last_rc:#010x}"),
+                    name = isdsc_name(last_rc),
+                    "forced LogoutIScsiTarget returned non-zero for stale session"
+                );
+            }
+        }
+        self.wait_sessions_gone(target_iqn, Duration::from_secs(3));
+        Ok(true)
+    }
+
     pub fn add_and_login_loopback(
         &self,
         target_iqn: &str,
@@ -186,33 +389,59 @@ impl MsIscsiApi {
             username: std::ptr::null_mut(),
             password: std::ptr::null_mut(),
         };
-        let rc = unsafe { add_fn(PCWSTR(iqn.as_ptr()), PCWSTR::null(), 0, 0, std::ptr::null(), &opts, &portal) };
-        if rc != 0 && rc != ISDSC_TARGET_ALREADY_EXISTS {
-            tracing::warn!(rc, "AddIScsiStaticTargetW returned non-zero");
+
+        let mut last_rc = 0u32;
+        for attempt in 0..2 {
+            let rc = unsafe {
+                add_fn(PCWSTR(iqn.as_ptr()), PCWSTR::null(), 0, 0, std::ptr::null(), &opts, &portal)
+            };
+            if rc != 0 && rc != ISDSC_TARGET_ALREADY_EXISTS {
+                tracing::warn!(
+                    rc = format_args!("{rc:#010x}"),
+                    name = isdsc_name(rc),
+                    "AddIScsiStaticTargetW returned non-zero"
+                );
+            }
+            let mut sid = IscsiUniqueSessionId::default();
+            let mut cid = IscsiUniqueSessionId::default();
+            last_rc = unsafe {
+                login_fn(
+                    PCWSTR(iqn.as_ptr()),
+                    0,
+                    PCWSTR::null(),
+                    0xFFFF_FFFF,
+                    &portal,
+                    0,
+                    std::ptr::null(),
+                    &opts,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    &mut sid,
+                    &mut cid,
+                )
+            };
+            if last_rc == 0 {
+                return Ok(sid);
+            }
+            tracing::warn!(
+                attempt,
+                rc = format_args!("{last_rc:#010x}"),
+                name = isdsc_name(last_rc),
+                "LoginIScsiTargetW failed"
+            );
+            if attempt == 0 && is_stale_login_status(last_rc) {
+                let _ = self.logout_sessions_for_target(target_iqn, true);
+                self.remove_static_target(target_iqn);
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            break;
         }
-        let mut sid = IscsiUniqueSessionId::default();
-        let mut cid = IscsiUniqueSessionId::default();
-        let rc = unsafe {
-            login_fn(
-                PCWSTR(iqn.as_ptr()),
-                0,
-                PCWSTR::null(),
-                0xFFFF_FFFF,
-                &portal,
-                0,
-                std::ptr::null(),
-                &opts,
-                0,
-                std::ptr::null(),
-                0,
-                &mut sid,
-                &mut cid,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        Ok(sid)
+
+        // Clean up static target entry so failed setup never leaves stale MSiSCSI state behind.
+        self.remove_static_target(target_iqn);
+        Err(format_isdsc_error("LoginIScsiTargetW", last_rc))
     }
 
     /// Best-effort cleanup of any stale static target entry left behind after an unclean crash.
@@ -229,7 +458,8 @@ impl MsIscsiApi {
     /// Logs out the loopback iSCSI session and removes the static target.
     ///
     /// When `force` is `false` (user-initiated stop/reconfigure), returns an error if Windows reports
-    /// `ISDSC_SESSION_BUSY` (open files on the cached drive) instead of tearing down underneath NTFS.
+    /// a busy session/device (`ISDSC_SESSION_BUSY` / `ISDSC_DEVICE_BUSY_ON_SESSION`) or any other
+    /// logout failure instead of tearing down the iSCSI target underneath an active Windows session.
     /// When `force` is `true` (OS shutdown / SCM stop), retries briefly and proceeds with teardown.
     pub fn logout_and_remove(
         &self,
@@ -240,38 +470,46 @@ impl MsIscsiApi {
         unsafe {
             if let Some(f) = GetProcAddress(self.dll, PCSTR(b"LogoutIScsiTarget\0".as_ptr())) {
                 let logout_fn: FnLogoutTarget = std::mem::transmute(f);
-                let attempts = if force { 6 } else { 3 };
+                let attempts = if force { 6 } else { 4 };
                 let mut last_rc = 0u32;
                 for i in 0..attempts {
                     last_rc = logout_fn(sid);
-                    if last_rc == 0 {
+                    if last_rc == 0 || last_rc == ISDSC_INVALID_SESSION_ID {
+                        last_rc = 0;
                         break;
                     }
-                    if last_rc == ISDSC_SESSION_BUSY && i + 1 < attempts {
+                    if is_busy_status(last_rc) && i + 1 < attempts {
                         std::thread::sleep(Duration::from_millis(350));
                         continue;
                     }
                     break;
                 }
-                if last_rc == ISDSC_SESSION_BUSY && !force {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "the cached drive is currently in use by another program (ISDSC_SESSION_BUSY); close open files on it and try again",
-                    ));
-                }
                 if last_rc != 0 {
-                    tracing::warn!(rc = format_args!("{last_rc:#x}"), force, "LogoutIScsiTarget returned non-zero");
+                    if !force {
+                        return Err(format_isdsc_error("LogoutIScsiTarget", last_rc));
+                    }
+                    tracing::warn!(
+                        rc = format_args!("{last_rc:#010x}"),
+                        name = isdsc_name(last_rc),
+                        force,
+                        "LogoutIScsiTarget returned non-zero"
+                    );
                 }
             }
         }
+        // Wait until Windows MSiSCSI actually finishes tearing down the session before returning
+        // so an immediate re-login (e.g. during cache resize) never collides with a dying session.
+        self.wait_sessions_gone(target_iqn, Duration::from_secs(3));
         self.remove_static_target(target_iqn);
         Ok(())
     }
 }
 
-/// Best-effort static target cleanup (used on startup after a previous crash).
+/// Best-effort cleanup of any stale active session + static target left behind after a crash
+/// or interrupted session teardown.
 pub fn cleanup_stale_target(target_iqn: &str) {
     if let Ok(api) = MsIscsiApi::load() {
+        let _ = api.logout_sessions_for_target(target_iqn, true);
         api.remove_static_target(target_iqn);
     }
 }

@@ -250,6 +250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cached_volumes = Arc::new(Mutex::new(Vec::<VolumeInfo>::new()));
     let cached_disks = Arc::new(Mutex::new(Vec::<DiskInfo>::new()));
     let last_setup_cfg = Arc::new(Mutex::new(None::<SetupConfig>));
+    let last_seen_setup_error = Arc::new(Mutex::new(None::<String>));
     let last_policy = Arc::new(Mutex::new(None::<(WorkloadProfile, EnginePolicy)>));
     let wizard_initialized = Arc::new(Mutex::new(false));
     let picker_open = Arc::new(AtomicBool::new(false));
@@ -949,6 +950,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cached_volumes,
             cached_disks,
             last_setup_cfg,
+            last_seen_setup_error,
             last_policy,
             wizard_initialized,
             is_elevated,
@@ -1034,6 +1036,7 @@ struct UiSharedState {
     cached_volumes: Arc<Mutex<Vec<VolumeInfo>>>,
     cached_disks: Arc<Mutex<Vec<DiskInfo>>>,
     last_setup_cfg: Arc<Mutex<Option<SetupConfig>>>,
+    last_seen_setup_error: Arc<Mutex<Option<String>>>,
     last_policy: Arc<Mutex<Option<(WorkloadProfile, EnginePolicy)>>>,
     wizard_initialized: Arc<Mutex<bool>>,
     is_elevated: bool,
@@ -1752,7 +1755,7 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 .into(),
             );
 
-            let (cur_disks, cur_volumes, trigger_auto_elevate) = UI_SHARED.with(|cell| {
+            let (cur_disks, cur_volumes, trigger_auto_elevate, new_setup_err) = UI_SHARED.with(|cell| {
                 if let Some(ref shared) = *cell.borrow() {
                     *shared.last_setup_cfg.lock() = setup.config.clone();
 
@@ -1760,10 +1763,24 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     let v_snap = shared.cached_volumes.lock().clone();
 
                     let mut init = shared.wizard_initialized.lock();
-                    if !setup.configured && !*init && (!d_snap.is_empty() || !v_snap.is_empty()) {
-                        init_wizard_defaults(a, &d_snap, &v_snap, &[]);
+                    if !setup.running && !*init && (!d_snap.is_empty() || !v_snap.is_empty()) {
+                        if let Some(ref cfg) = setup.config {
+                            prefill_wizard_from_config(a, cfg, &v_snap);
+                        } else {
+                            init_wizard_defaults(a, &d_snap, &v_snap, &[]);
+                        }
                         *init = true;
                     }
+                    let mut last_err = shared.last_seen_setup_error.lock();
+                    let err_changed = if setup.running {
+                        *last_err = None;
+                        None
+                    } else if *last_err != setup.last_error {
+                        *last_err = setup.last_error.clone();
+                        setup.last_error.clone()
+                    } else {
+                        None
+                    };
                     let elev_arc = if setup.service_mode == ServiceMode::Production
                         && !shared.is_elevated
                         && !shared.auto_elevate_attempted.swap(true, Ordering::SeqCst)
@@ -1772,9 +1789,9 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     } else {
                         None
                     };
-                    (d_snap, v_snap, elev_arc)
+                    (d_snap, v_snap, elev_arc, err_changed)
                 } else {
-                    (Vec::new(), Vec::new(), None)
+                    (Vec::new(), Vec::new(), None, None)
                 }
             });
 
@@ -1791,8 +1808,8 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     .into(),
             );
 
-            if let Some(ref err) = setup.last_error {
-                if !setup.running {
+            if let Some(ref err) = new_setup_err {
+                if !setup.running && !a.get_wizard_busy() {
                     a.set_wizard_error(errors::translate_last_setup_error(err).into());
                 }
             }
@@ -1825,8 +1842,8 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 a.set_is_partition_backend(is_part);
                 a.set_active_cache_gb((cfg.cache_size_gb as i32).max(1));
 
-                // Max resize bound based on host volume if CacheFile
-                let mut max_resize = 256;
+                // Max resize bound based on host volume if CacheFile (accounts for existing file + 16 GB reserve).
+                let mut max_resize = (cfg.cache_size_gb as i32).max(1);
                 if let CacheBackendKind::CacheFile { path } = &cfg.cache_backend {
                     if path.len() >= 2 && path.as_bytes()[1] == b':' {
                         let letter =
@@ -1835,13 +1852,17 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                             max_resize = (max_cache_gb_for_free(v.free_bytes)
                                 + cfg.cache_size_gb as i32)
                                 .max(cfg.cache_size_gb as i32)
-                                .max(16);
+                                .max(1);
                         }
                     }
+                } else if setup.service_mode == ServiceMode::Sandbox {
+                    max_resize = 256;
                 }
                 a.set_max_resize_gb(max_resize);
                 if a.get_active_nav() != 3 {
-                    a.set_resize_gb((cfg.cache_size_gb as i32).max(1));
+                    a.set_resize_gb((cfg.cache_size_gb as i32).clamp(1, max_resize));
+                } else if a.get_resize_gb() > max_resize {
+                    a.set_resize_gb(max_resize);
                 }
             }
 

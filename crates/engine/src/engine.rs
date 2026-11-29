@@ -695,6 +695,61 @@ impl CacheEngine {
         }
     }
 
+    /// SCSI `UNMAP` handler: discards any pending write-back journal overlays covering `ranges`
+    /// (`(byte_offset, byte_len)`) so cancelled file copies and deleted files are not needlessly
+    /// flushed to the HDD, and invalidates matching blocks from the SSD read cache.
+    ///
+    /// Returns the number of dirty write-back bytes discarded.
+    pub fn unmap(&self, ranges: &[(u64, u64)]) -> io::Result<u64> {
+        let cap = self.hdd.capacity_bytes();
+        let mut valid: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for &(offset, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            if offset.checked_add(len).map_or(true, |e| e > cap) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "unmap beyond disk capacity"));
+            }
+            valid.push((offset, len));
+        }
+        if valid.is_empty() {
+            return Ok(0);
+        }
+
+        // Discard pending dirty journal overlays first so the flusher skips writing freed blocks.
+        let discarded = self.journal.discard_ranges(&valid);
+
+        // Fence concurrent promotions and drop cached read blocks covering the unmapped ranges.
+        let bs = self.block_size;
+        let inflight_blocks: Vec<u64> = {
+            let inf = self.promo_inflight.lock();
+            if inf.is_empty() {
+                Vec::new()
+            } else {
+                inf.iter().copied().collect()
+            }
+        };
+        for &(offset, len) in &valid {
+            let b0 = offset / bs;
+            let b1 = (offset + len - 1) / bs;
+            for &b in &inflight_blocks {
+                if b >= b0 && b <= b1 {
+                    self.bump_version(b);
+                }
+            }
+            self.read_cache.invalidate_range(b0, b1, |b| self.bump_version(b));
+        }
+
+        // Wake the flusher if we discarded dirty overlays so it can promptly reclaim journal ring
+        // space (with zero HDD writes when whole batches were discarded).
+        if discarded > 0 {
+            if let Some(f) = self.flusher.lock().as_ref() {
+                f.notify();
+            }
+        }
+        Ok(discarded)
+    }
+
     /// SCSI `SYNCHRONIZE CACHE` handler: in write-through flushes HDD; in write-back flushes SSD journal.
     pub fn sync_cache(&self) -> io::Result<()> {
         match self.cache_mode() {
