@@ -1,0 +1,84 @@
+//! Persistent configuration loader/saver for `openwincache-svc` production mode.
+
+use anyhow::{Context, Result};
+use openwincache_protocol::SetupConfig;
+use std::path::{Path, PathBuf};
+
+/// Default persistent config location (`%ProgramData%\OpenWinCache\config.json`).
+pub fn default_config_path() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("OpenWinCache").join("config.json")
+}
+
+/// Loads `SetupConfig` from `path`, returning `Ok(None)` if it does not exist yet.
+pub fn load_config(path: &Path) -> Result<Option<SetupConfig>> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let cfg: SetupConfig = serde_json::from_str(&raw)
+                .with_context(|| format!("failed to parse config {}", path.display()))?;
+            Ok(Some(cfg))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("failed to read config {}", path.display())),
+    }
+}
+
+/// Atomically writes `SetupConfig` to `path` via a sibling temp file + rename.
+pub fn save_config(path: &Path, cfg: &SetupConfig) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(cfg)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)
+        .with_context(|| format!("failed to write temp config {}", tmp.display()))?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("failed to commit config {}", path.display()))?;
+    Ok(())
+}
+
+/// Deletes the persistent config file if it exists.
+pub fn delete_config(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("failed to delete config {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openwincache_protocol::{CacheBackendKind, CacheMode, WorkloadProfile};
+
+    #[test]
+    fn config_save_load_delete_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("config.json");
+        assert!(load_config(&path).unwrap().is_none());
+
+        let cfg = SetupConfig {
+            cache_backend: CacheBackendKind::CacheFile { path: r"E:\OpenWinCache\cache.owc".into() },
+            target_hdd_disk: 2,
+            target_hdd_label: "D: Games".into(),
+            cache_size_gb: 32,
+            cache_mode: CacheMode::WriteBack,
+            profile: WorkloadProfile::GamingAndApps,
+            ..Default::default()
+        };
+        save_config(&path, &cfg).unwrap();
+        let loaded = load_config(&path).unwrap().expect("config should exist");
+        assert_eq!(loaded, cfg);
+
+        delete_config(&path).unwrap();
+        assert!(load_config(&path).unwrap().is_none());
+        // Deleting a second time is a no-op
+        delete_config(&path).unwrap();
+    }
+}

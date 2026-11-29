@@ -1,0 +1,877 @@
+//! Dynamic lifecycle & storage discovery runtime for `openwincache-svc`.
+
+use crate::{config, msiscsi, recovery, scm};
+use anyhow::{bail, Result};
+use openwincache_engine::backend::virtual_dev::{
+    Backing, VirtualCacheConfig, VirtualCacheStore, VirtualDisk, VirtualDiskConfig,
+};
+use openwincache_engine::backend::windows_disk::{
+    list_disk_volume_mounts, list_partitions, list_physical_disks, list_volumes, match_target_hdd,
+    physical_access_allowed, volume_partition_offset, CacheFileStore, DedicatedPartitionStore,
+    PhysicalDiskBackend, DEFAULT_MIN_FREE_BYTES,
+};
+use openwincache_engine::iscsi::{IscsiTargetServer, DEFAULT_TARGET_IQN};
+use openwincache_engine::rules::{poll_usn_journal, UsnState};
+use openwincache_engine::{BlockDevice, CacheEngine, CacheStore, EngineConfig};
+use openwincache_protocol::{
+    normalize_drive_letter, CacheBackendKind, DiskInfo, PartitionInfo, ServiceMode, SetupConfig,
+    SetupState, VolumeInfo, DEFAULT_ISCSI_PORT,
+};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct SandboxDefaults {
+    pub hdd_mb: u64,
+    pub cache_mb: u64,
+    pub hdd_latency_ms: u64,
+    pub ssd_latency_us: u64,
+    pub temp_file: bool,
+    pub port: u16,
+}
+
+impl Default for SandboxDefaults {
+    fn default() -> Self {
+        SandboxDefaults {
+            hdd_mb: 64,
+            cache_mb: 16,
+            hdd_latency_ms: 4,
+            ssd_latency_us: 50,
+            temp_file: false,
+            port: DEFAULT_ISCSI_PORT,
+        }
+    }
+}
+
+struct RunningInstance {
+    engine: Arc<CacheEngine>,
+    target: IscsiTargetServer,
+    iscsi_addr: String,
+    physical_disk: Option<u32>,
+    ms_session: Option<(msiscsi::MsIscsiApi, msiscsi::IscsiUniqueSessionId)>,
+    usn_stop: Option<Arc<AtomicBool>>,
+    usn_thread: Option<JoinHandle<()>>,
+}
+
+struct RuntimeState {
+    running: Option<RunningInstance>,
+    config: Option<SetupConfig>,
+    last_error: Option<String>,
+}
+
+pub struct ServiceRuntime {
+    mode: ServiceMode,
+    is_scm_service: bool,
+    config_path: Option<PathBuf>,
+    sandbox_defaults: SandboxDefaults,
+    op_lock: Mutex<()>,
+    state: Mutex<RuntimeState>,
+}
+
+impl ServiceRuntime {
+    pub fn new(
+        mode: ServiceMode,
+        is_scm_service: bool,
+        config_path: Option<PathBuf>,
+        sandbox_defaults: SandboxDefaults,
+    ) -> Arc<Self> {
+        Arc::new(ServiceRuntime {
+            mode,
+            is_scm_service,
+            config_path,
+            sandbox_defaults,
+            op_lock: Mutex::new(()),
+            state: Mutex::new(RuntimeState {
+                running: None,
+                config: None,
+                last_error: None,
+            }),
+        })
+    }
+
+    pub fn mode(&self) -> ServiceMode {
+        self.mode
+    }
+
+    pub fn engine(&self) -> Option<Arc<CacheEngine>> {
+        self.state.lock().running.as_ref().map(|r| r.engine.clone())
+    }
+
+    pub fn iscsi_addr(&self) -> String {
+        self.state
+            .lock()
+            .running
+            .as_ref()
+            .map_or_else(|| "not configured".into(), |r| r.iscsi_addr.clone())
+    }
+
+    pub fn setup_state(&self) -> SetupState {
+        let st = self.state.lock();
+        SetupState {
+            configured: st.config.is_some(),
+            running: st.running.is_some(),
+            service_mode: self.mode,
+            config: st.config.clone(),
+            last_error: st.last_error.clone(),
+        }
+    }
+
+    pub fn set_last_error(&self, err: Option<String>) {
+        self.state.lock().last_error = err;
+    }
+
+    fn stop_running_locked(&self, force: bool) -> Result<()> {
+        let Some(mut inst) = self.state.lock().running.take() else {
+            return Ok(());
+        };
+        if let Some(ref s) = inst.usn_stop {
+            s.store(true, Ordering::SeqCst);
+        }
+        if let Some(t) = inst.usn_thread.take() {
+            let _ = t.join();
+        }
+        if let Some((api, sid)) = inst.ms_session.take() {
+            if let Err(e) = api.logout_and_remove(DEFAULT_TARGET_IQN, &sid, force) {
+                // Keep the session running cleanly rather than killing iSCSI underneath open files.
+                inst.ms_session = Some((api, sid));
+                self.state.lock().running = Some(inst);
+                return Err(e.into());
+            }
+        }
+        inst.target.shutdown();
+        if self.is_scm_service {
+            scm::register_engine_for_power(None);
+        }
+        if let Err(e) = inst.engine.shutdown() {
+            tracing::error!(
+                error = %e,
+                physical_disk = ?inst.physical_disk,
+                "CacheEngine::shutdown failed; leaving physical HDD offline to protect unflushed write-back data"
+            );
+            bail!("failed to flush pending writes cleanly ({e}); target disk left offline for data safety");
+        }
+        if let Some(disk_num) = inst.physical_disk {
+            if let Err(e) = recovery::restore_physical_hdd(disk_num) {
+                tracing::warn!(error = %e, disk_num, "failed to restore physical HDD Online");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_setup(&self, mut cfg: SetupConfig) -> Result<String> {
+        let _op = self.op_lock.lock();
+        self.validate_config(&cfg)?;
+
+        self.stop_running_locked(false)?;
+
+        let res = match self.mode {
+            ServiceMode::Sandbox => self.start_sandbox(&mut cfg),
+            ServiceMode::Production => self.start_production(&mut cfg),
+        };
+
+        match res {
+            Ok(inst) => {
+                let addr = inst.iscsi_addr.clone();
+                if self.mode == ServiceMode::Production {
+                    if let Some(ref path) = self.config_path {
+                        if let Err(e) = config::save_config(path, &cfg) {
+                            tracing::warn!(error = %e, "failed to persist config.json");
+                        }
+                    }
+                }
+                let mut st = self.state.lock();
+                st.running = Some(inst);
+                st.config = Some(cfg);
+                st.last_error = None;
+                Ok(format!("OpenWinCache active on iSCSI {addr}"))
+            }
+            Err(e) => {
+                self.state.lock().last_error = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    fn validate_config(&self, cfg: &SetupConfig) -> Result<()> {
+        match &cfg.cache_backend {
+            CacheBackendKind::CacheFile { path } => {
+                if path.trim().is_empty() {
+                    bail!("cache file path cannot be empty");
+                }
+                if self.mode == ServiceMode::Production && cfg.cache_size_gb < 1 {
+                    bail!("cache size must be at least 1 GB");
+                }
+            }
+            CacheBackendKind::DedicatedPartition { disk_number, .. } => {
+                if *disk_number == cfg.target_hdd_disk {
+                    bail!("dedicated cache partition cannot reside on the target HDD disk");
+                }
+            }
+            CacheBackendKind::VirtualMemory | CacheBackendKind::VirtualTempFile => {
+                if self.mode == ServiceMode::Production {
+                    bail!("virtual cache backend is not allowed in production mode");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn start_sandbox(&self, cfg: &mut SetupConfig) -> Result<RunningInstance> {
+        let backing = match cfg.cache_backend {
+            CacheBackendKind::VirtualTempFile => Backing::TempFile,
+            _ if self.sandbox_defaults.temp_file => Backing::TempFile,
+            _ => Backing::Memory,
+        };
+        let hdd: Arc<dyn BlockDevice> = VirtualDisk::new_shared(VirtualDiskConfig {
+            capacity_bytes: self.sandbox_defaults.hdd_mb * 1024 * 1024,
+            sector_size: 512,
+            backing,
+            seek_latency_us: self.sandbox_defaults.hdd_latency_ms * 1000,
+            bandwidth_mb_s: None,
+            smr_spike_every_n_writes: 0,
+            smr_spike_us: 0,
+            volatile_write_cache: false,
+        })?;
+
+        // Keep sandbox memory footprint safe even when UI simulates 16..256 GB allocations.
+        let virt_cache_mb = if cfg.cache_size_gb == 0 {
+            self.sandbox_defaults.cache_mb
+        } else {
+            (cfg.cache_size_gb as u64).clamp(16, 64)
+        };
+        let ssd: Arc<dyn CacheStore> = VirtualCacheStore::new_shared(VirtualCacheConfig {
+            capacity_bytes: virt_cache_mb * 1024 * 1024,
+            backing,
+            latency_us: self.sandbox_defaults.ssd_latency_us,
+            volatile_write_cache: false,
+        })?;
+
+        let port = if cfg.iscsi_port != 0 { cfg.iscsi_port } else { self.sandbox_defaults.port };
+        let engine = CacheEngine::new(
+            hdd,
+            ssd,
+            EngineConfig {
+                service_mode: ServiceMode::Sandbox,
+                cache_mode: cfg.cache_mode,
+                policy: cfg.policy.clone(),
+                iscsi_endpoint: format!("127.0.0.1:{port}"),
+                fg_idle_gap: Duration::from_millis(15),
+            },
+        )?;
+        let sandbox_drives = sandbox_disks(Some(cfg.target_hdd_disk))
+            .into_iter()
+            .find(|d| d.disk_number == cfg.target_hdd_disk)
+            .map(|d| d.drive_letters)
+            .unwrap_or_default();
+        let target_drives = if !sandbox_drives.is_empty() {
+            sandbox_drives
+        } else {
+            cfg.target_drive_letters
+                .iter()
+                .filter_map(|d| normalize_drive_letter(d))
+                .collect()
+        };
+        cfg.target_drive_letters = target_drives.clone();
+        engine.rules().set_allowed_drives(target_drives);
+
+        for rule in &cfg.rules {
+            engine.add_rule(rule.clone());
+        }
+
+        let target = IscsiTargetServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            DEFAULT_TARGET_IQN,
+            engine.clone(),
+        )?;
+        let actual_addr = target.local_addr().to_string();
+        tracing::info!(
+            iscsi = %actual_addr,
+            hdd_mb = self.sandbox_defaults.hdd_mb,
+            virt_cache_mb,
+            "OpenWinCache SANDBOX engine started"
+        );
+        Ok(RunningInstance {
+            engine,
+            target,
+            iscsi_addr: actual_addr,
+            physical_disk: None,
+            ms_session: None,
+            usn_stop: None,
+            usn_thread: None,
+        })
+    }
+
+    fn start_production(&self, cfg: &mut SetupConfig) -> Result<RunningInstance> {
+        if self.is_scm_service {
+            scm::bump_start_pending();
+        }
+        // Flexibly resolve the target HDD across reboots/shifted disk numbers using GUID/serial/model/size.
+        let disks = list_physical_disks()?;
+        let matched = match_target_hdd(&disks, cfg).map_err(|e| anyhow::anyhow!(e))?;
+        let disk_num = matched.disk_number;
+        if disk_num != cfg.target_hdd_disk {
+            tracing::info!(
+                old_disk = cfg.target_hdd_disk,
+                new_disk = disk_num,
+                guid = %matched.disk_guid,
+                "target HDD number shifted across reboot; re-matched safely by disk identity"
+            );
+            cfg.target_hdd_disk = disk_num;
+        }
+        if !matched.disk_guid.is_empty() {
+            cfg.target_hdd_guid = matched.disk_guid.clone();
+        }
+        if !matched.serial_number.is_empty() {
+            cfg.target_hdd_serial = matched.serial_number.clone();
+        }
+        if !matched.model.is_empty() {
+            cfg.target_hdd_model = matched.model.clone();
+        }
+        if matched.size_bytes > 0 {
+            cfg.target_hdd_size_bytes = matched.size_bytes;
+        }
+
+        // Snapshot the HDD's mounted drive letters and partition offsets BEFORE taking it offline.
+        let pre_mounts = list_disk_volume_mounts(disk_num).unwrap_or_default();
+        let target_drives: Vec<String> = if !pre_mounts.is_empty() {
+            pre_mounts.iter().map(|(l, _)| l.clone()).collect()
+        } else {
+            cfg.target_drive_letters
+                .iter()
+                .filter_map(|d| normalize_drive_letter(d))
+                .collect()
+        };
+        cfg.target_drive_letters = target_drives.clone();
+
+        recovery::prepare_physical_hdd(disk_num)?;
+
+        let init_res = (|| -> Result<RunningInstance> {
+            let hdd: Arc<dyn BlockDevice> = Arc::new(PhysicalDiskBackend::open(disk_num)?);
+            let ssd: Arc<dyn CacheStore> = match &cfg.cache_backend {
+                CacheBackendKind::CacheFile { path } => Arc::new(CacheFileStore::open(
+                    Path::new(path),
+                    (cfg.cache_size_gb as u64).max(1) * 1024 * 1024 * 1024,
+                    DEFAULT_MIN_FREE_BYTES,
+                    false,
+                )?),
+                CacheBackendKind::DedicatedPartition { disk_number, partition_number } => {
+                    Arc::new(DedicatedPartitionStore::open(*disk_number, Some(*partition_number))?)
+                }
+                _ => bail!("invalid cache backend for production mode"),
+            };
+
+            let port = if cfg.iscsi_port != 0 { cfg.iscsi_port } else { DEFAULT_ISCSI_PORT };
+            let engine = CacheEngine::new(
+                hdd,
+                ssd,
+                EngineConfig {
+                    service_mode: ServiceMode::Production,
+                    cache_mode: cfg.cache_mode,
+                    policy: cfg.policy.clone(),
+                    iscsi_endpoint: format!("127.0.0.1:{port}"),
+                    fg_idle_gap: Duration::from_millis(25),
+                },
+            )?;
+            if !pre_mounts.is_empty() {
+                engine.rules().set_volumes(
+                    pre_mounts
+                        .iter()
+                        .map(|(letter, off)| (PathBuf::from(format!("{letter}\\")), *off))
+                        .collect(),
+                );
+            } else if !target_drives.is_empty() {
+                engine.rules().set_allowed_drives(target_drives.clone());
+            }
+            for rule in &cfg.rules {
+                engine.add_rule(rule.clone());
+            }
+            if self.is_scm_service {
+                scm::register_engine_for_power(Some(engine.clone()));
+            }
+
+            let target = IscsiTargetServer::start(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                DEFAULT_TARGET_IQN,
+                engine.clone(),
+            )?;
+            let actual_addr = target.local_addr();
+
+            let ms_session = if cfg.attach_msiscsi {
+                if self.is_scm_service {
+                    scm::bump_start_pending();
+                }
+                msiscsi::ensure_msiscsi_running()?;
+                msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
+                let api = msiscsi::MsIscsiApi::load()?;
+                let sid = api.add_and_login_loopback(
+                    DEFAULT_TARGET_IQN,
+                    "127.0.0.1",
+                    actual_addr.port(),
+                )?;
+                Some((api, sid))
+            } else {
+                None
+            };
+
+            // Wait briefly for Windows to finish mounting drive letters on the iSCSI disk, then
+            // unconditionally refresh NTFS extent rules (add_rule ran while the HDD was offline!).
+            if !target_drives.is_empty() {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let resolved: Vec<(PathBuf, u64)> = target_drives
+                        .iter()
+                        .filter_map(|letter| {
+                            volume_partition_offset(letter)
+                                .ok()
+                                .map(|off| (PathBuf::from(format!("{letter}\\")), off))
+                        })
+                        .collect();
+                    if !resolved.is_empty() {
+                        engine.rules().set_volumes(resolved);
+                        engine.rules().refresh();
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+
+            let (usn_stop, usn_thread) = spawn_usn_watcher(engine.clone(), target_drives.clone());
+
+            Ok(RunningInstance {
+                engine,
+                target,
+                iscsi_addr: actual_addr.to_string(),
+                physical_disk: Some(disk_num),
+                ms_session,
+                usn_stop: Some(usn_stop),
+                usn_thread,
+            })
+        })();
+
+        if init_res.is_err() {
+            if self.is_scm_service {
+                scm::register_engine_for_power(None);
+            }
+            let _ = recovery::restore_physical_hdd(disk_num);
+        }
+        init_res
+    }
+
+    /// Best-effort refresh of production NTFS volume mappings when drive letters finish mounting
+    /// after iSCSI loopback login.
+    pub fn ensure_production_rule_volumes(&self) {
+        if self.mode != ServiceMode::Production || !physical_access_allowed() {
+            return;
+        }
+        let (engine, drives) = {
+            let st = self.state.lock();
+            let Some(ref inst) = st.running else { return };
+            let drives = st
+                .config
+                .as_ref()
+                .map(|c| c.target_drive_letters.clone())
+                .unwrap_or_default();
+            (inst.engine.clone(), drives)
+        };
+        if drives.is_empty() {
+            return;
+        }
+        let resolved: Vec<(PathBuf, u64)> = drives
+            .iter()
+            .filter_map(|letter| {
+                volume_partition_offset(letter)
+                    .ok()
+                    .map(|off| (PathBuf::from(format!("{letter}\\")), off))
+            })
+            .collect();
+        if !resolved.is_empty() {
+            engine.rules().set_volumes(resolved);
+        }
+    }
+
+    pub fn deactivate(&self) -> Result<()> {
+        self.deactivate_with_cleanup(false)
+    }
+
+    pub fn deactivate_with_cleanup(&self, delete_cache_file: bool) -> Result<()> {
+        let _op = self.op_lock.lock();
+        let cache_file_to_delete = if delete_cache_file && self.mode == ServiceMode::Production {
+            self.state.lock().config.as_ref().and_then(|c| match &c.cache_backend {
+                CacheBackendKind::CacheFile { path } => Some(PathBuf::from(path)),
+                _ => None,
+            })
+        } else {
+            None
+        };
+
+        self.stop_running_locked(false)?;
+
+        if let Some(ref cf) = cache_file_to_delete {
+            match std::fs::remove_file(cf) {
+                Ok(()) => tracing::info!(path = %cf.display(), "deleted cache file after clean flush"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(path = %cf.display(), error = %e, "could not delete cache file"),
+            }
+        }
+        if self.mode == ServiceMode::Production {
+            if let Some(ref path) = self.config_path {
+                config::delete_config(path)?;
+            }
+        }
+        let mut st = self.state.lock();
+        st.config = None;
+        st.last_error = None;
+        Ok(())
+    }
+
+    pub fn resize_cache(&self, new_size_bytes: u64) -> Result<String> {
+        let mut cfg = self
+            .state
+            .lock()
+            .config
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("OpenWinCache is not configured yet"))?;
+        if matches!(cfg.cache_backend, CacheBackendKind::DedicatedPartition { .. }) {
+            bail!("dedicated partition cache size is fixed to the partition size");
+        }
+        let new_gb = (new_size_bytes / (1024 * 1024 * 1024)).max(1) as u32;
+        cfg.cache_size_gb = new_gb;
+        self.apply_setup(cfg)
+    }
+
+    pub fn sync_live_config(&self) {
+        let mut st = self.state.lock();
+        let Some(ref inst) = st.running else {
+            return;
+        };
+        let (profile, policy) = inst.engine.policy();
+        let tel = inst.engine.telemetry();
+        let rules = inst.engine.list_rules().into_iter().map(|r| r.kind).collect();
+        if let Some(ref mut cfg) = st.config {
+            cfg.profile = profile;
+            cfg.policy = policy;
+            cfg.cache_mode = tel.cache_mode;
+            cfg.rules = rules;
+            if self.mode == ServiceMode::Production {
+                if let Some(ref path) = self.config_path {
+                    let _ = config::save_config(path, cfg);
+                }
+            }
+        }
+    }
+
+    pub fn list_disks(&self) -> Result<Vec<DiskInfo>> {
+        if self.mode == ServiceMode::Sandbox || !physical_access_allowed() {
+            let active_hdd = self.state.lock().config.as_ref().map(|c| c.target_hdd_disk);
+            return Ok(sandbox_disks(active_hdd));
+        }
+        list_physical_disks().map_err(Into::into)
+    }
+
+    pub fn list_volumes(&self) -> Result<Vec<VolumeInfo>> {
+        if self.mode == ServiceMode::Sandbox || !physical_access_allowed() {
+            return Ok(sandbox_volumes());
+        }
+        list_volumes().map_err(Into::into)
+    }
+
+    pub fn list_partitions(&self) -> Result<Vec<PartitionInfo>> {
+        if self.mode == ServiceMode::Sandbox || !physical_access_allowed() {
+            return Ok(sandbox_partitions());
+        }
+        list_partitions().map_err(Into::into)
+    }
+
+    pub fn shutdown(&self) {
+        let _op = self.op_lock.lock();
+        let _ = self.stop_running_locked(true);
+    }
+}
+
+/// Periodically checks the cached NTFS volume(s)' USN change journal and re-resolves Pin/Exclude
+/// file extents when files are added, moved, or renamed.
+fn spawn_usn_watcher(
+    engine: Arc<CacheEngine>,
+    drives: Vec<String>,
+) -> (Arc<AtomicBool>, Option<JoinHandle<()>>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    if drives.is_empty() {
+        return (stop, None);
+    }
+    let stop_c = stop.clone();
+    let handle = std::thread::Builder::new()
+        .name("owc-usn-watch".into())
+        .spawn(move || {
+            let mut last_state: HashMap<String, UsnState> = HashMap::new();
+            let mut ticks = 0u32;
+            while !stop_c.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+                ticks += 1;
+                // Poll every ~15 seconds (60 * 250ms) and only when rules exist.
+                if ticks < 60 {
+                    continue;
+                }
+                ticks = 0;
+                if engine.list_rules().is_empty() {
+                    continue;
+                }
+                let mut changed = false;
+                for d in &drives {
+                    let root = format!("{d}\\");
+                    if let Ok(cur) = poll_usn_journal(&root) {
+                        if last_state.get(d).is_some_and(|prev| prev != &cur) {
+                            changed = true;
+                        }
+                        last_state.insert(d.clone(), cur);
+                    }
+                }
+                if changed {
+                    engine.rules().refresh();
+                }
+            }
+        })
+        .ok();
+    (stop, handle)
+}
+
+const GB: u64 = 1024 * 1024 * 1024;
+
+fn sandbox_disks(active_hdd: Option<u32>) -> Vec<DiskInfo> {
+    vec![
+        DiskInfo {
+            disk_number: 0,
+            model: "Virtual NVMe System SSD".into(),
+            size_bytes: 512 * GB,
+            is_system_or_boot: true,
+            is_offline: false,
+            is_virtual: true,
+            drive_letters: vec!["C:".into()],
+            is_ssd: true,
+            bus_type: "NVMe".into(),
+            serial_number: "VIRT-NVME-0000".into(),
+            disk_guid: "gpt:00000000-0000-0000-0000-000000000000".into(),
+        },
+        DiskInfo {
+            disk_number: 1,
+            model: "Virtual NVMe Scratch SSD".into(),
+            size_bytes: 1000 * GB,
+            is_system_or_boot: false,
+            is_offline: false,
+            is_virtual: true,
+            drive_letters: vec!["E:".into()],
+            is_ssd: true,
+            bus_type: "NVMe".into(),
+            serial_number: "VIRT-NVME-0001".into(),
+            disk_guid: "gpt:11111111-1111-1111-1111-111111111111".into(),
+        },
+        DiskInfo {
+            disk_number: 2,
+            model: "Virtual Secondary Games HDD".into(),
+            size_bytes: 2000 * GB,
+            is_system_or_boot: false,
+            is_offline: active_hdd == Some(2),
+            is_virtual: true,
+            drive_letters: vec!["D:".into()],
+            is_ssd: false,
+            bus_type: "SATA".into(),
+            serial_number: "VIRT-HDD-0002".into(),
+            disk_guid: "gpt:22222222-2222-2222-2222-222222222222".into(),
+        },
+        DiskInfo {
+            disk_number: 3,
+            model: "Virtual Archive Media HDD".into(),
+            size_bytes: 4000 * GB,
+            is_system_or_boot: false,
+            is_offline: active_hdd == Some(3),
+            is_virtual: true,
+            drive_letters: vec!["F:".into()],
+            is_ssd: false,
+            bus_type: "SATA".into(),
+            serial_number: "VIRT-HDD-0003".into(),
+            disk_guid: "gpt:33333333-3333-3333-3333-333333333333".into(),
+        },
+    ]
+}
+
+fn sandbox_volumes() -> Vec<VolumeInfo> {
+    vec![
+        VolumeInfo {
+            drive_letter: "C:".into(),
+            label: "Windows".into(),
+            filesystem: "NTFS".into(),
+            total_bytes: 512 * GB,
+            free_bytes: 180 * GB,
+            disk_number: Some(0),
+            disk_model: "Virtual NVMe System SSD".into(),
+            is_ssd: true,
+            is_system: true,
+            is_virtual: true,
+        },
+        VolumeInfo {
+            drive_letter: "E:".into(),
+            label: "FastSSD".into(),
+            filesystem: "NTFS".into(),
+            total_bytes: 1000 * GB,
+            free_bytes: 620 * GB,
+            disk_number: Some(1),
+            disk_model: "Virtual NVMe Scratch SSD".into(),
+            is_ssd: true,
+            is_system: false,
+            is_virtual: true,
+        },
+        VolumeInfo {
+            drive_letter: "D:".into(),
+            label: "Games".into(),
+            filesystem: "NTFS".into(),
+            total_bytes: 2000 * GB,
+            free_bytes: 850 * GB,
+            disk_number: Some(2),
+            disk_model: "Virtual Secondary Games HDD".into(),
+            is_ssd: false,
+            is_system: false,
+            is_virtual: true,
+        },
+        VolumeInfo {
+            drive_letter: "F:".into(),
+            label: "Media".into(),
+            filesystem: "NTFS".into(),
+            total_bytes: 4000 * GB,
+            free_bytes: 1900 * GB,
+            disk_number: Some(3),
+            disk_model: "Virtual Archive Media HDD".into(),
+            is_ssd: false,
+            is_system: false,
+            is_virtual: true,
+        },
+    ]
+}
+
+fn sandbox_partitions() -> Vec<PartitionInfo> {
+    vec![
+        PartitionInfo {
+            disk_number: 0,
+            disk_model: "Virtual NVMe System SSD".into(),
+            partition_number: 1,
+            offset_bytes: 1024 * 1024,
+            size_bytes: 511 * GB,
+            is_opencache_gpt: false,
+            is_system_disk: true,
+            is_ssd: true,
+            is_virtual: true,
+            label: "Windows OS Partition (Protected)".into(),
+        },
+        PartitionInfo {
+            disk_number: 1,
+            disk_model: "Virtual NVMe Scratch SSD".into(),
+            partition_number: 1,
+            offset_bytes: 1024 * 1024,
+            size_bytes: 128 * GB,
+            is_opencache_gpt: true,
+            is_system_disk: false,
+            is_ssd: true,
+            is_virtual: true,
+            label: "OpenWinCache Dedicated Partition".into(),
+        },
+        PartitionInfo {
+            disk_number: 1,
+            disk_model: "Virtual NVMe Scratch SSD".into(),
+            partition_number: 2,
+            offset_bytes: 129 * GB,
+            size_bytes: 870 * GB,
+            is_opencache_gpt: false,
+            is_system_disk: false,
+            is_ssd: true,
+            is_virtual: true,
+            label: "FastSSD Data Partition".into(),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openwincache_protocol::{CacheMode, WorkloadProfile};
+
+    #[test]
+    fn sandbox_runtime_lifecycle_and_reconfigure() {
+        let rt = ServiceRuntime::new(
+            ServiceMode::Sandbox,
+            false,
+            None,
+            SandboxDefaults {
+                hdd_mb: 16,
+                cache_mb: 8,
+                hdd_latency_ms: 1,
+                ssd_latency_us: 10,
+                temp_file: false,
+                port: 0,
+            },
+        );
+
+        let st0 = rt.setup_state();
+        assert!(!st0.configured);
+        assert!(!st0.running);
+        assert!(rt.engine().is_none());
+
+        assert!(!rt.list_disks().unwrap().is_empty());
+        assert!(!rt.list_volumes().unwrap().is_empty());
+        assert!(rt.list_partitions().unwrap().iter().any(|p| p.is_opencache_gpt));
+
+        // Configure CacheFile mode
+        let cfg = SetupConfig {
+            cache_backend: CacheBackendKind::CacheFile { path: r"E:\OpenWinCache\cache.owc".into() },
+            target_hdd_disk: 2,
+            target_hdd_label: "D: Games".into(),
+            cache_size_gb: 32,
+            cache_mode: CacheMode::WriteThrough,
+            profile: WorkloadProfile::GamingAndApps,
+            iscsi_port: 0,
+            ..Default::default()
+        };
+        let msg = rt.apply_setup(cfg).unwrap();
+        assert!(msg.contains("OpenWinCache active"));
+        assert!(rt.setup_state().configured);
+        assert!(rt.setup_state().running);
+        assert!(rt.engine().is_some());
+
+        // Resize works cleanly
+        rt.resize_cache(64 * GB).unwrap();
+        assert_eq!(rt.setup_state().config.unwrap().cache_size_gb, 64);
+
+        // Reconfigure to DedicatedPartition mode (same disk as HDD should fail)
+        let bad_part = SetupConfig {
+            cache_backend: CacheBackendKind::DedicatedPartition { disk_number: 2, partition_number: 1 },
+            target_hdd_disk: 2,
+            iscsi_port: 0,
+            ..Default::default()
+        };
+        assert!(rt.apply_setup(bad_part).is_err());
+
+        let good_part = SetupConfig {
+            cache_backend: CacheBackendKind::DedicatedPartition { disk_number: 1, partition_number: 1 },
+            target_hdd_disk: 2,
+            cache_size_gb: 128,
+            iscsi_port: 0,
+            ..Default::default()
+        };
+        rt.apply_setup(good_part).unwrap();
+        assert!(rt.setup_state().running);
+
+        // Deactivate clears state cleanly
+        rt.deactivate().unwrap();
+        assert!(!rt.setup_state().configured);
+        assert!(!rt.setup_state().running);
+        assert!(rt.engine().is_none());
+
+        rt.shutdown();
+    }
+}
