@@ -1,0 +1,803 @@
+import { Theme } from "theme.slint";
+
+// ════════════════════════════════════════════════════════════════════
+//  Data rows shared with Rust (keep field names stable)
+// ════════════════════════════════════════════════════════════════════
+
+export struct RuleRow {
+    id: int,
+    kind: string,
+    target: string,
+    enabled: bool,
+}
+
+export struct DiskRow {
+    number: int,
+    model: string,
+    size: string,
+    size-gb: int,
+    bus: string,
+    letters: string,
+    is-ssd: bool,
+    is-system: bool,
+    is-offline: bool,
+    is-virtual: bool,
+    status: string,
+}
+
+export struct VolumeRow {
+    letter: string,
+    label: string,
+    filesystem: string,
+    disk-number: int,
+    disk-model: string,
+    total-gb: int,
+    free-gb: int,
+    max-cache-gb: int,
+    used-ratio: float,
+    is-ssd: bool,
+    is-system: bool,
+    is-virtual: bool,
+}
+
+export struct PartitionRow {
+    disk-number: int,
+    disk-model: string,
+    partition-number: int,
+    size-gb: int,
+    is-opencache-gpt: bool,
+    is-system: bool,
+    is-ssd: bool,
+    is-virtual: bool,
+    label: string,
+    eligible: bool,
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  Primitives
+// ════════════════════════════════════════════════════════════════════
+
+export component Icon inherits Image {
+    in property <brush> tint: Theme.text-primary;
+    width: 16px;
+    height: 16px;
+    image-fit: contain;
+    colorize: tint;
+}
+
+// Plain layered card surface (Fluent "CardBackgroundFillColorDefault").
+export component Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+}
+
+// Section heading above a group of cards ("Body Strong").
+export component SectionHeader inherits VerticalLayout {
+    in property <string> text;
+    padding-top: 20px;
+    padding-bottom: 4px;
+    Text {
+        text: root.text;
+        font-size: Theme.type-body;
+        font-weight: 600;
+        color: Theme.text-primary;
+    }
+}
+
+export component Divider inherits Rectangle {
+    height: 1px;
+    background: Theme.divider;
+}
+
+// Small status tag. kind: "neutral" | "accent" | "success" | "caution" | "critical"
+export component Tag inherits Rectangle {
+    in property <string> text;
+    in property <string> kind: "neutral";
+    border-radius: 4px;
+    height: Theme.tag-height;
+    background: kind == "accent" ? Theme.accent-soft
+        : kind == "success" ? Theme.success-bg
+        : kind == "caution" ? Theme.caution-bg
+        : kind == "critical" ? Theme.critical-bg
+        : Theme.neutral-bg;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            font-size: Theme.type-caption;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.kind == "accent" ? Theme.accent-text
+                : root.kind == "success" ? Theme.success
+                : root.kind == "caution" ? Theme.caution
+                : root.kind == "critical" ? Theme.critical
+                : Theme.text-secondary;
+        }
+    }
+}
+
+// Filled status circle with a glyph (InfoBar / InfoBadge icon).
+export component StatusGlyph inherits Rectangle {
+    in property <string> severity: "info"; // info | success | caution | critical
+    width: 16px;
+    height: 16px;
+    border-radius: self.width / 2;
+    background: severity == "success" ? Theme.success
+        : severity == "caution" ? Theme.caution
+        : severity == "critical" ? Theme.critical
+        : Theme.accent;
+    Icon {
+        width: parent.width * 0.75;
+        height: parent.height * 0.75;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        tint: root.severity == "info" ? Theme.accent-fg : Theme.on-status;
+        source: root.severity == "success" ? @image-url("icons/glyph-check.svg")
+            : root.severity == "caution" ? @image-url("icons/glyph-warn.svg")
+            : root.severity == "critical" ? @image-url("icons/glyph-error.svg")
+            : @image-url("icons/glyph-info.svg");
+    }
+}
+
+// Fluent ProgressBar: 1px track with 3px rounded accent indicator.
+export component FluentProgressBar inherits Rectangle {
+    in property <float> progress: 0.0;
+    in property <brush> fill: Theme.accent;
+    height: 3px;
+
+    Rectangle {
+        y: 1px;
+        height: 1px;
+        background: Theme.control-track;
+        border-radius: 0.5px;
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        height: 3px;
+        width: Math.max(root.progress > 0.0 ? 3px : 0px, root.width * Math.clamp(root.progress, 0.0, 1.0));
+        border-radius: 1.5px;
+        background: root.fill;
+        animate width { duration: 300ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    }
+}
+
+// Capacity bar as used in File Explorer's "This PC".
+export component CapacityBar inherits Rectangle {
+    in property <float> progress: 0.0;
+    height: 4px;
+    border-radius: 2px;
+    background: Theme.control-track;
+    clip: true;
+
+    Rectangle {
+        x: 0px;
+        height: parent.height;
+        width: parent.width * Math.clamp(root.progress, 0.0, 1.0);
+        border-radius: 2px;
+        background: root.progress > 0.9 ? Theme.critical : Theme.accent;
+    }
+}
+
+// Fluent radio indicator.
+export component RadioMark inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> hovered: false;
+    in property <bool> enabled: true;
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    background: checked ? Theme.accent : Theme.control-alt;
+    border-width: checked ? 0px : 1px;
+    border-color: enabled ? Theme.control-strong-stroke : Theme.text-disabled;
+    animate background { duration: 120ms; }
+
+    Rectangle {
+        property <length> d: root.checked ? (root.hovered ? 12px : 10px) : (root.hovered && root.enabled ? 10px : 0px);
+        width: d;
+        height: d;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: d / 2;
+        background: root.checked ? Theme.accent-fg : Theme.text-secondary;
+        animate width, height { duration: 120ms; easing: ease-out; }
+    }
+}
+
+// Subtle (transparent) icon button, e.g. dismiss/delete.
+export component SubtleIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: Theme.radius-control;
+    background: !enabled ? transparent : ta.pressed ? Theme.subtle-pressed : ta.has-hover ? Theme.subtle-hover : transparent;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    Icon {
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        tint: root.enabled ? Theme.text-secondary : Theme.text-disabled;
+    }
+}
+
+// Text-only hyperlink button.
+export component HyperlinkButton inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    height: 28px;
+    border-radius: Theme.radius-control;
+    background: ta.pressed ? Theme.subtle-pressed : ta.has-hover ? Theme.subtle-hover : transparent;
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            color: Theme.accent-text;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  Settings-app building blocks
+// ════════════════════════════════════════════════════════════════════
+
+// Holds a leading glyph (radio, icon, step number, status icon).
+// Rule: everything in a card's first row is pinned to the TOP of the row,
+// so the glyph's top edge and the title's top edge are on the same line.
+export component LineSlot inherits Rectangle {
+    // Empty space the neighbouring text has above its capital letters
+    // (font ascent − cap height, read from the font via font-metrics).
+    // The glyph is pushed down by this much so its top meets the letters.
+    in property <length> text-top-inset: 0px;
+    // Never absorb spare space: the slot is exactly as wide as its glyph.
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        padding-top: root.text-top-inset;
+        alignment: center;
+        cross-axis-alignment: start;
+        @children
+    }
+}
+
+// Title line of a card: title text plus an optional tag, both pinned to
+// the top of the line (same rule as the leading glyphs).
+component TitleLine inherits HorizontalLayout {
+    in property <string> text;
+    in property <int> weight: 400;
+    in property <string> tag: "";
+    in property <string> tag-kind: "accent";
+    out property <length> text-top-inset: title-text.font-metrics.ascent - title-text.font-metrics.cap-height;
+    height: Theme.line-box;
+    spacing: Theme.inline-gap;
+    cross-axis-alignment: start;
+    title-text := Text {
+        horizontal-stretch: 0;
+        text: root.text;
+        font-size: Theme.type-body;
+        font-weight: root.weight;
+        color: Theme.text-primary;
+        vertical-alignment: top;
+        overflow: elide;
+    }
+    if root.tag != "" : Tag { text: root.tag; kind: root.tag-kind; }
+    Rectangle { horizontal-stretch: 1; }
+}
+
+// A Windows 11 Settings card: icon · title/description · trailing content.
+export component SettingsCard inherits Rectangle {
+    in property <image> icon;
+    in property <bool> has-icon: true;
+    in property <string> title;
+    in property <string> description: "";
+    in property <bool> clickable: false;
+    in property <bool> enabled: true;
+    in property <bool> mono-description: false;
+    callback clicked();
+
+    background: clickable && enabled && ta.pressed ? Theme.card-pressed : clickable && enabled && ta.has-hover ? Theme.card-hover : Theme.card;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+    animate background { duration: 100ms; }
+
+    ta := TouchArea {
+        enabled: root.clickable && root.enabled;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        min-height: Theme.card-min-height;
+        padding-left: Theme.card-pad;
+        padding-right: Theme.card-pad;
+        padding-top: Theme.card-pad - 4px;
+        padding-bottom: Theme.card-pad - 4px;
+        spacing: Theme.leading-gap;
+
+        // Settings rows centre everything vertically (as in Windows Settings).
+        if root.has-icon : VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Icon {
+                width: Theme.icon-size;
+                height: Theme.icon-size;
+                source: root.icon;
+                tint: root.enabled ? Theme.text-primary : Theme.text-disabled;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: Theme.text-gap;
+            Text {
+                min-height: Theme.line-box;
+                text: root.title;
+                font-size: Theme.type-body;
+                color: root.enabled ? Theme.text-primary : Theme.text-disabled;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            if root.description != "" : Text {
+                text: root.description;
+                font-size: Theme.type-caption;
+                font-family: root.mono-description ? Theme.mono-font : Theme.ui-font;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            cross-axis-alignment: center;
+            spacing: Theme.inline-gap;
+            @children
+        }
+
+        if root.clickable : VerticalLayout {
+            alignment: center;
+            Icon {
+                width: 12px;
+                height: 12px;
+                source: @image-url("icons/chevron-right.svg");
+                tint: Theme.text-secondary;
+            }
+        }
+    }
+}
+
+// Inline notification bar (WinUI InfoBar).
+export component InfoBar inherits Rectangle {
+    in property <string> severity: "info"; // info | success | caution | critical
+    in property <string> title: "";
+    in property <string> message;
+    in property <bool> closable: false;
+    callback closed();
+
+    background: severity == "success" ? Theme.success-bg
+        : severity == "caution" ? Theme.caution-bg
+        : severity == "critical" ? Theme.critical-bg
+        : Theme.card;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+
+    HorizontalLayout {
+        padding-left: Theme.card-pad;
+        padding-right: root.closable ? Theme.inline-gap : Theme.card-pad;
+        padding-top: 14px;
+        padding-bottom: 14px;
+        spacing: Theme.leading-gap;
+
+        // Icon shares the first line of the message, even when it wraps.
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: start;
+            LineSlot {
+                text-top-inset: message-text.font-metrics.ascent - message-text.font-metrics.cap-height;
+                StatusGlyph { severity: root.severity; }
+            }
+        }
+
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: Theme.inline-gap + 4px;
+            if root.title != "" : Text {
+                min-height: Theme.line-box;
+                text: root.title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: top;
+            }
+            message-text := Text {
+                min-height: Theme.line-box;
+                horizontal-stretch: 1;
+                text: root.message;
+                color: Theme.text-primary;
+                vertical-alignment: top;
+                wrap: word-wrap;
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            cross-axis-alignment: center;
+            spacing: Theme.inline-gap;
+            @children
+        }
+
+        // Trailing control: vertically centred, like every card's trailing controls.
+        if root.closable : VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            padding-top: -8px;
+            padding-bottom: -8px;
+            SubtleIconButton {
+                icon: @image-url("icons/dismiss.svg");
+                clicked => { root.closed(); }
+            }
+        }
+    }
+}
+
+// Left navigation pane item (NavigationViewItem).
+export component NavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: Theme.radius-control;
+    background: ta.pressed ? Theme.subtle-pressed : (selected || ta.has-hover) ? Theme.nav-selected : transparent;
+    animate background { duration: 100ms; }
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+
+    // Selection pill
+    Rectangle {
+        x: 0px;
+        width: 3px;
+        height: root.selected ? (ta.pressed ? 10px : 16px) : 0px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 1.5px;
+        background: Theme.accent;
+        animate height { duration: 180ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.card-pad;
+        padding-right: Theme.card-pad - 4px;
+        padding-top: (root.height - Theme.line-box) / 2;
+        padding-bottom: (root.height - Theme.line-box) / 2;
+        spacing: Theme.leading-gap;
+        cross-axis-alignment: start;
+        LineSlot {
+            width: Theme.line-box;
+            text-top-inset: label-text.font-metrics.ascent - label-text.font-metrics.cap-height;
+            Icon {
+                width: Theme.nav-icon-size;
+                height: Theme.nav-icon-size;
+                source: root.icon;
+                tint: Theme.text-primary;
+            }
+        }
+        label-text := Text {
+            text: root.label;
+            font-size: Theme.type-body;
+            color: Theme.text-primary;
+            vertical-alignment: top;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// Selectable option card with a radio mark (used for mutually exclusive choices).
+// Layout: [radio] 16 [title · tag / description / extra content] 16 [icon tile]
+// The radio's top meets the top of the title's letters.
+export component OptionCard inherits Rectangle {
+    in property <image> icon;
+    in property <bool> has-icon: true;
+    in property <string> title;
+    in property <string> description: "";
+    in property <string> tag: "";
+    in property <string> tag-kind: "accent";
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    // Equal share when several cards sit side by side in a row.
+    min-width: 160px;
+    preferred-width: 160px;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: selected ? Theme.accent : Theme.card-stroke;
+    background: !enabled ? Theme.card : ta.pressed ? Theme.card-pressed : ta.has-hover ? Theme.card-hover : Theme.card;
+    opacity: enabled ? 1.0 : 0.55;
+    animate background, border-color { duration: 100ms; }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding: Theme.card-pad;
+        spacing: Theme.leading-gap;
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: start;
+            LineSlot {
+                text-top-inset: title-line.text-top-inset;
+                RadioMark {
+                    checked: root.selected;
+                    hovered: ta.has-hover;
+                    enabled: root.enabled;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+            spacing: Theme.text-gap;
+            title-line := TitleLine {
+                text: root.title;
+                weight: 600;
+                tag: root.tag;
+                tag-kind: root.tag-kind;
+            }
+            if root.description != "" : Text {
+                text: root.description;
+                font-size: Theme.type-caption;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            @children
+        }
+
+        // Trailing icon tile: identifies the option without crowding the
+        // radio/title line. Centred vertically like every trailing element,
+        // and tinted with the accent when the option is selected.
+        if root.has-icon : VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle {
+                width: Theme.option-tile-size;
+                height: Theme.option-tile-size;
+                border-radius: Theme.radius-overlay;
+                background: root.selected ? Theme.accent-soft : Theme.neutral-bg;
+                animate background { duration: 100ms; }
+                Icon {
+                    width: Theme.icon-size;
+                    height: Theme.icon-size;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: root.icon;
+                    tint: root.selected ? Theme.accent-text : Theme.text-secondary;
+                }
+            }
+        }
+    }
+}
+
+// Metric tile for the Home page.
+export component StatTile inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> value;
+    in property <string> caption: "";
+    in property <bool> show-progress: false;
+    in property <float> progress: 0.0;
+
+    horizontal-stretch: 1;
+    min-width: 120px;
+    preferred-width: 120px;
+    background: Theme.card;
+    border-radius: Theme.radius-overlay;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+
+    VerticalLayout {
+        padding: Theme.card-pad;
+        spacing: Theme.inline-gap;
+
+        HorizontalLayout {
+            height: Theme.line-box;
+            spacing: Theme.inline-gap;
+            cross-axis-alignment: center;
+            Icon {
+                width: Theme.nav-icon-size;
+                height: Theme.nav-icon-size;
+                source: root.icon;
+                tint: Theme.accent-text;
+            }
+            Text {
+                text: root.label;
+                font-size: Theme.type-caption;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+
+        Text {
+            text: root.value;
+            font-size: Theme.type-subtitle;
+            font-weight: 600;
+            color: Theme.text-primary;
+            overflow: elide;
+        }
+
+        if root.show-progress : FluentProgressBar { progress: root.progress; }
+        if !root.show-progress : Rectangle { height: 3px; }
+
+        Text {
+            text: root.caption;
+            font-size: Theme.type-caption;
+            color: Theme.text-tertiary;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// App identity mark.
+export component AppLogo inherits Rectangle {
+    in property <length> size: 32px;
+    width: size;
+    height: size;
+    border-radius: size * 0.25;
+    background: Theme.accent;
+    Icon {
+        width: root.size * 0.58;
+        height: root.size * 0.58;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: @image-url("icons/logo.svg");
+        tint: Theme.accent-fg;
+    }
+}
+
+// SSD → HDD flow illustration (used on Home and in the wizard summary).
+export component StorageFlow inherits Rectangle {
+    in property <string> ssd-title: "SSD cache";
+    in property <string> ssd-detail: "";
+    in property <string> hdd-title: "Hard drive";
+    in property <string> hdd-detail: "";
+    in property <string> link-label: "";
+    in property <bool> active: false;
+
+    property <float> phase: active ? Math.mod(animation-tick() / 1ms, 2400) / 2400.0 : 0.0;
+
+    HorizontalLayout {
+        min-height: 96px;
+        spacing: 0px;
+
+        // SSD node
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: Theme.radius-overlay;
+                    background: Theme.accent-soft;
+                    Icon {
+                        width: 26px;
+                        height: 26px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/ssd.svg");
+                        tint: Theme.accent-text;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                horizontal-stretch: 1;
+                Text { text: root.ssd-title; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+                Text { text: root.ssd-detail; font-size: Theme.type-caption; color: Theme.text-secondary; overflow: elide; }
+            }
+        }
+
+        // Link
+        VerticalLayout {
+            horizontal-stretch: 0.7;
+            min-width: 120px;
+            alignment: center;
+            spacing: 6px;
+            padding-left: 12px;
+            padding-right: 12px;
+
+            Rectangle {
+                height: 8px;
+                // dashed track
+                Rectangle {
+                    y: 3.5px;
+                    height: 1px;
+                    background: Theme.control-track;
+                }
+                // moving packets
+                for i in 3 : Rectangle {
+                    property <float> p: Math.mod(root.phase + i / 3.0, 1.0);
+                    visible: root.active;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    y: 0px;
+                    x: (parent.width - self.width) * p;
+                    background: Theme.accent;
+                    opacity: p < 0.1 ? p * 10 : p > 0.9 ? (1.0 - p) * 10 : 1.0;
+                }
+                // arrow head at both ends (bidirectional cache)
+                Icon {
+                    width: 12px;
+                    height: 12px;
+                    x: parent.width - self.width + 4px;
+                    y: -2px;
+                    source: @image-url("icons/chevron-right.svg");
+                    tint: Theme.text-tertiary;
+                }
+            }
+            Text {
+                text: root.link-label;
+                font-size: Theme.type-caption;
+                color: Theme.text-secondary;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // HDD node
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: Theme.radius-overlay;
+                    background: Theme.neutral-bg;
+                    Icon {
+                        width: 26px;
+                        height: 26px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/hdd.svg");
+                        tint: Theme.text-primary;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                horizontal-stretch: 1;
+                Text { text: root.hdd-title; font-weight: 600; color: Theme.text-primary; overflow: elide; }
+                Text { text: root.hdd-detail; font-size: Theme.type-caption; color: Theme.text-secondary; overflow: elide; }
+            }
+        }
+    }
+}

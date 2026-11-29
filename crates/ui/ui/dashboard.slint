@@ -1,0 +1,859 @@
+import { Button, ComboBox, LineEdit, ScrollView, Slider, Switch } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    Card, CapacityBar, DiskRow, Divider, Icon, InfoBar, OptionCard, RuleRow,
+    SectionHeader, SettingsCard, StatTile, StatusGlyph, StorageFlow, SubtleIconButton, Tag
+} from "types.slint";
+
+export global Fmt {
+    public pure function profile-name(p: string) -> string {
+        if (p == "GamingAndApps" || p == "Gaming") { return "Gaming & apps"; }
+        if (p == "MediaAndVideo" || p == "Media") { return "Media & video"; }
+        return p;
+    }
+    public pure function pct(r: float) -> string {
+        return Math.round(Math.clamp(r, 0.0, 1.0) * 100) + "%";
+    }
+    public pure function kb-to-step(kb: int) -> int {
+        if (kb <= 96) { return 0; }
+        if (kb <= 192) { return 1; }
+        if (kb <= 384) { return 2; }
+        if (kb <= 768) { return 3; }
+        if (kb <= 1536) { return 4; }
+        if (kb <= 3072) { return 5; }
+        return 6;
+    }
+    public pure function step-to-kb(step: int) -> int {
+        if (step <= 0) { return 64; }
+        if (step == 1) { return 128; }
+        if (step == 2) { return 256; }
+        if (step == 3) { return 512; }
+        if (step == 4) { return 1024; }
+        if (step == 5) { return 2048; }
+        return 4096;
+    }
+    public pure function fmt-kb(kb: int) -> string {
+        if (kb >= 1024 && Math.mod(kb, 1024) == 0) {
+            return (kb / 1024) + " MB";
+        }
+        return kb + " KB";
+    }
+    public pure function fmt-readahead(blocks: int, bypassed: bool) -> string {
+        if (bypassed || blocks <= 0) { return "Off"; }
+        return Fmt.fmt-kb(blocks * 64);
+    }
+    public pure function decay-to-step(gb: int) -> int {
+        if (gb <= 12) { return 0; }
+        if (gb <= 24) { return 1; }
+        if (gb <= 48) { return 2; }
+        if (gb <= 96) { return 3; }
+        if (gb <= 192) { return 4; }
+        if (gb <= 384) { return 5; }
+        return 6;
+    }
+    public pure function step-to-decay(step: int) -> int {
+        if (step <= 0) { return 8; }
+        if (step == 1) { return 16; }
+        if (step == 2) { return 32; }
+        if (step == 3) { return 64; }
+        if (step == 4) { return 128; }
+        if (step == 5) { return 256; }
+        return 512;
+    }
+    public pure function fmt-decay(gb: int) -> string {
+        if (gb <= 0) { return "Never"; }
+        return gb + " GB read";
+    }
+}
+
+// Scrollable page body with Settings-app padding and a readable max width.
+export component Page inherits ScrollView {
+    VerticalLayout {
+        padding-left: Theme.page-padding;
+        padding-right: Theme.page-padding;
+        padding-top: 4px;
+        padding-bottom: 32px;
+
+        HorizontalLayout {
+            VerticalLayout {
+                horizontal-stretch: 1;
+                max-width: 1040px;
+                alignment: start;
+                spacing: Theme.card-gap;
+                @children
+            }
+            Rectangle { horizontal-stretch: 0.0001; }
+        }
+    }
+}
+
+// Trailing "On/Off + toggle" used on settings cards.
+component ToggleTrailing inherits HorizontalLayout {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled();
+    spacing: 12px;
+    Text {
+        text: root.checked ? "On" : "Off";
+        color: root.enabled ? Theme.text-primary : Theme.text-disabled;
+        vertical-alignment: center;
+    }
+    VerticalLayout {
+        alignment: center;
+        Switch {
+            text: "";
+            enabled: root.enabled;
+            checked <=> root.checked;
+            toggled => { root.toggled(); }
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  Home
+// ════════════════════════════════════════════════════════════════════
+export component OverviewPage inherits Page {
+    in property <string> ssd-summary: "SSD Cache";
+    in property <string> hdd-summary: "Target HDD";
+    in property <string> active-profile: "Balanced";
+    in property <string> cache-mode-label: "Write-Through";
+    in property <bool> is-write-back: false;
+    in property <string> iscsi-endpoint: "127.0.0.1:3260 (0 sessions)";
+    in property <string> uptime-text: "0s";
+
+    in property <float> hit-rate-pct: 0.0;
+    in property <string> hit-rate-text: "0.0%";
+    in property <string> cache-usage-text: "0 / 0 MiB";
+    in property <float> cache-usage-ratio: 0.0;
+    in property <string> latency-speedup-text: "--";
+    in property <string> latency-text: "HDD EWMA: 0 us  |  SSD EWMA: 0 us";
+    in property <string> journal-text: "0.0 / 0.0 MiB (0.0%)";
+    in property <float> journal-ratio: 0.0;
+    in property <string> io-ssd-text: "Read: 0.0 MiB  |  Written (Wear): 0.0 MiB";
+    in property <string> io-hdd-text: "Read: 0.0 MiB  |  Written: 0.0 MiB";
+    in property <string> counters-text: "";
+
+    callback flush-dirty();
+    callback reset-cache();
+    callback open-wizard();
+    callback refresh-now();
+
+    // Hero: status + SSD → HDD flow
+    Rectangle {
+        background: Theme.card;
+        border-radius: Theme.radius-overlay;
+        border-width: 1px;
+        border-color: Theme.card-stroke;
+
+        VerticalLayout {
+            padding: Theme.card-pad-lg;
+            spacing: Theme.leading-gap;
+
+            HorizontalLayout {
+                spacing: Theme.leading-gap;
+                VerticalLayout {
+                    alignment: center;
+                    StatusGlyph { severity: "success"; width: 28px; height: 28px; }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: Theme.text-gap;
+                    Text {
+                        text: "Your hard drive is being accelerated";
+                        font-size: Theme.type-subtitle;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.cache-mode-label + "  ·  " + Fmt.profile-name(root.active-profile) + " profile  ·  Running for " + root.uptime-text;
+                        font-size: Theme.type-caption;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            Divider { }
+
+            StorageFlow {
+                ssd-title: "SSD cache";
+                ssd-detail: root.ssd-summary;
+                hdd-title: "Accelerated drive";
+                hdd-detail: root.hdd-summary;
+                link-label: root.hit-rate-text + " of reads from SSD";
+                active: true;
+            }
+        }
+    }
+
+    // Metric tiles
+    HorizontalLayout {
+        spacing: Theme.inline-gap;
+        padding-top: 4px;
+
+        StatTile {
+            icon: @image-url("icons/bolt.svg");
+            label: "Cache hit rate";
+            value: root.hit-rate-text;
+            caption: "Reads served from the SSD";
+            show-progress: true;
+            progress: root.hit-rate-pct / 100.0;
+        }
+        StatTile {
+            icon: @image-url("icons/ssd.svg");
+            label: "Cache used";
+            value: Fmt.pct(root.cache-usage-ratio);
+            caption: root.cache-usage-text;
+            show-progress: true;
+            progress: root.cache-usage-ratio;
+        }
+        StatTile {
+            icon: @image-url("icons/gauge.svg");
+            label: "Speed-up";
+            value: root.latency-speedup-text;
+            caption: "Compared with reading the hard drive";
+        }
+        StatTile {
+            icon: @image-url("icons/journal.svg");
+            label: "Pending writes";
+            value: root.is-write-back ? Fmt.pct(root.journal-ratio) : "None";
+            caption: root.is-write-back ? root.journal-text : "Write-through saves every write immediately";
+            show-progress: root.is-write-back;
+            progress: root.journal-ratio;
+        }
+    }
+
+    SectionHeader { text: "Activity"; }
+
+    SettingsCard {
+        icon: @image-url("icons/ssd.svg");
+        title: "SSD cache traffic";
+        description: root.io-ssd-text;
+    }
+    SettingsCard {
+        icon: @image-url("icons/hdd.svg");
+        title: "Hard drive traffic";
+        description: root.io-hdd-text;
+    }
+    SettingsCard {
+        icon: @image-url("icons/clock.svg");
+        title: "Average response time";
+        description: root.latency-text;
+    }
+    SettingsCard {
+        icon: @image-url("icons/chart.svg");
+        title: "Cache statistics";
+        description: root.counters-text;
+    }
+    SettingsCard {
+        icon: @image-url("icons/link.svg");
+        title: "iSCSI connection";
+        description: root.iscsi-endpoint;
+    }
+
+    SectionHeader { text: "Maintenance"; }
+
+    SettingsCard {
+        icon: @image-url("icons/flush.svg");
+        title: "Write pending data to the hard drive";
+        description: "Immediately flushes everything waiting in the write-back journal.";
+        Button {
+            text: "Flush now";
+            clicked => { root.flush-dirty(); }
+        }
+    }
+    SettingsCard {
+        icon: @image-url("icons/reset.svg");
+        title: "Clear the cache";
+        description: "Removes all cached data. The cache refills automatically as you use the drive.";
+        Button {
+            text: "Clear cache";
+            clicked => { root.reset-cache(); }
+        }
+    }
+    SettingsCard {
+        icon: @image-url("icons/wizard.svg");
+        title: "Change cache setup";
+        description: "Choose a different SSD, hard drive, cache size or mode.";
+        clickable: true;
+        clicked => { root.open-wizard(); }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  Performance
+// ════════════════════════════════════════════════════════════════════
+component SliderTrailing inherits HorizontalLayout {
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step: 1;
+    in property <float> value;
+    in property <string> value-text;
+    in property <bool> enabled: true;
+    callback changed(float);
+    spacing: 12px;
+    Text {
+        text: root.value-text;
+        min-width: 92px;
+        color: root.enabled ? Theme.text-primary : Theme.text-disabled;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+    Slider {
+        width: 200px;
+        enabled: root.enabled;
+        minimum: root.minimum;
+        maximum: root.maximum;
+        step: root.step;
+        value: root.value;
+        changed(v) => { root.changed(v); }
+    }
+}
+
+export component PerformancePage inherits Page {
+    in property <bool> is-write-back: false;
+    in-out property <string> active-profile: "Balanced";
+    in-out property <bool> policy-dirty: false;
+    in-out property <bool> seq-bypass: false;
+    in-out property <int> seq-threshold-kb: 512;
+    in-out property <int> readahead-blocks: 0;
+    in-out property <int> probation-pct: 10;
+    in-out property <bool> write-to-read: true;
+    in-out property <int> decay-gb: 64;
+
+    callback select-profile(string);
+    callback apply-policy();
+    callback discard-policy();
+
+    Text {
+        text: "Pick the profile that matches how you use the accelerated drive. Profiles adjust the settings below for you.";
+        font-size: Theme.type-body;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+    }
+
+    SectionHeader { text: "Workload profile"; }
+
+    OptionCard {
+        icon: @image-url("icons/profile-balanced.svg");
+        title: "Balanced";
+        description: "Learns what you use most and keeps it fast. Best for everyday use.";
+        selected: root.active-profile == "Balanced" && !root.policy-dirty;
+        clicked => { root.select-profile("Balanced"); }
+    }
+    OptionCard {
+        icon: @image-url("icons/profile-gaming.svg");
+        title: "Gaming & apps";
+        description: "Keeps game assets hot and skips one-off large copies.";
+        selected: root.active-profile == "GamingAndApps" && !root.policy-dirty;
+        clicked => { root.select-profile("Gaming"); }
+    }
+    OptionCard {
+        icon: @image-url("icons/profile-media.svg");
+        title: "Media & video";
+        description: "Reads ahead for smooth playback and scrubbing of large files.";
+        selected: root.active-profile == "MediaAndVideo" && !root.policy-dirty;
+        clicked => { root.select-profile("Media"); }
+    }
+
+    if root.policy-dirty : VerticalLayout {
+        padding-top: 4px;
+        InfoBar {
+            severity: "info";
+            title: "Unsaved changes";
+            message: "Select Apply to save your fine-tuning, or Discard to undo.";
+        }
+    }
+    if !root.policy-dirty && root.active-profile == "Custom" : VerticalLayout {
+        padding-top: 4px;
+        InfoBar {
+            severity: "info";
+            title: "Custom settings active";
+            message: "Pick a profile above to switch back to a preset.";
+        }
+    }
+
+    SectionHeader { text: "Fine-tuning"; }
+
+    SettingsCard {
+        icon: @image-url("icons/swap.svg");
+        title: "Skip large sequential reads";
+        description: "Bypass the cache for long, continuous reads like big file copies or backups to reduce SSD wear.";
+        ToggleTrailing {
+            checked <=> root.seq-bypass;
+            toggled => { root.policy-dirty = true; }
+        }
+    }
+    SettingsCard {
+        icon: @image-url("icons/sliders.svg");
+        title: "Large read threshold";
+        description: root.seq-bypass
+            ? "Continuous reads longer than this are skipped instead of cached."
+            : "Continuous reads longer than this are handled as sequential.";
+        SliderTrailing {
+            minimum: 0;
+            maximum: 6;
+            step: 1;
+            value: Fmt.kb-to-step(root.seq-threshold-kb);
+            value-text: Fmt.fmt-kb(root.seq-threshold-kb);
+            changed(v) => {
+                root.seq-threshold-kb = Fmt.step-to-kb(Math.round(v));
+                root.policy-dirty = true;
+            }
+        }
+    }
+    SettingsCard {
+        icon: @image-url("icons/profile-media.svg");
+        title: "Sequential read-ahead";
+        enabled: !root.seq-bypass;
+        description: root.seq-bypass
+            ? "Unavailable while \"Skip large sequential reads\" is on."
+            : "Extra data preloaded ahead of sequential reads for smoother video.";
+        SliderTrailing {
+            enabled: !root.seq-bypass;
+            minimum: 0;
+            maximum: 16;
+            step: 1;
+            value: Math.clamp(root.readahead-blocks, 0, 16);
+            value-text: Fmt.fmt-readahead(root.readahead-blocks, root.seq-bypass);
+            changed(v) => {
+                root.readahead-blocks = Math.round(v);
+                root.policy-dirty = true;
+            }
+        }
+    }
+    SettingsCard {
+        icon: @image-url("icons/journal.svg");
+        title: "Keep newly saved files cached";
+        enabled: root.is-write-back;
+        description: root.is-write-back
+            ? "Files you just wrote stay in the SSD cache so reopening them is fast."
+            : "Applies in Write-back mode only. In Write-through mode, writes go straight to the hard drive.";
+        ToggleTrailing {
+            enabled: root.is-write-back;
+            checked <=> root.write-to-read;
+            toggled => { root.policy-dirty = true; }
+        }
+    }
+    SettingsCard {
+        icon: @image-url("icons/layers.svg");
+        title: "Trial space for new data";
+        description: "Cache share for newly read data until reused. Protects frequent files from one-off reads.";
+        SliderTrailing {
+            minimum: 5;
+            maximum: 40;
+            step: 5;
+            value: Math.clamp(root.probation-pct, 5, 40);
+            value-text: root.probation-pct + "%";
+            changed(v) => {
+                root.probation-pct = Math.round(v / 5) * 5;
+                root.policy-dirty = true;
+            }
+        }
+    }
+    SettingsCard {
+        icon: @image-url("icons/chart.svg");
+        title: "Usage history window";
+        description: "Older file popularity halves after this much data is read. Lower adapts faster; idle time never resets it.";
+        SliderTrailing {
+            minimum: 0;
+            maximum: 6;
+            step: 1;
+            value: Fmt.decay-to-step(root.decay-gb);
+            value-text: Fmt.fmt-decay(root.decay-gb);
+            changed(v) => {
+                root.decay-gb = Fmt.step-to-decay(Math.round(v));
+                root.policy-dirty = true;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-top: 16px;
+        spacing: Theme.inline-gap;
+        alignment: end;
+        if root.policy-dirty : Button {
+            text: "Discard";
+            clicked => { root.discard-policy(); }
+        }
+        Button {
+            text: "Apply";
+            primary: true;
+            enabled: root.policy-dirty;
+            clicked => { root.apply-policy(); }
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  Rules & pre-warm
+// ════════════════════════════════════════════════════════════════════
+export component RulesPage inherits Page {
+    in property <[RuleRow]> rules: [];
+    in property <bool> folder-picker-open: false;
+    in property <string> cached-drive-hint: "";
+    in property <string> cached-drive-example: "D:\\Games\\MyGame";
+    in-out property <string> rule-input-text: "";
+    in-out property <string> prewarm-folder-path: "";
+    callback add-rule(string, string);
+    callback remove-rule(int);
+    callback prewarm-folder(string);
+    callback browse-rule-folder(string, string);
+    callback browse-prewarm-folder(string);
+
+    property <[string]> kinds: ["Exclude a file type", "Exclude a folder", "Always cache a folder"];
+    property <[string]> kind-codes: ["ext", "excl", "pin"];
+
+    Text {
+        text: "Rules decide what the SSD cache keeps. Exclusions always win over pinned folders, and both take priority over the workload profile.";
+        font-size: Theme.type-body;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+    }
+
+    SectionHeader { text: "Add a rule"; }
+
+    Card {
+        VerticalLayout {
+            padding: Theme.card-pad;
+            spacing: Theme.inline-gap + 4px;
+
+            HorizontalLayout {
+                spacing: Theme.inline-gap;
+                kind-box := ComboBox {
+                    width: 210px;
+                    model: root.kinds;
+                    current-index: 0;
+                }
+                rule-input := LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> root.rule-input-text;
+                    placeholder-text: kind-box.current-index == 0 ? "File extension, for example mkv or zip" : ("Folder path, for example " + root.cached-drive-example);
+                    accepted(t) => {
+                        if (t != "") {
+                            root.add-rule(root.kind-codes[kind-box.current-index], t);
+                        }
+                    }
+                }
+                if kind-box.current-index != 0 : Button {
+                    text: "Browse";
+                    icon: @image-url("icons/folder.svg");
+                    colorize-icon: true;
+                    enabled: !root.folder-picker-open;
+                    clicked => { root.browse-rule-folder(root.kind-codes[kind-box.current-index], root.rule-input-text); }
+                }
+                Button {
+                    text: "Add rule";
+                    primary: true;
+                    enabled: root.rule-input-text != "";
+                    clicked => {
+                        root.add-rule(root.kind-codes[kind-box.current-index], root.rule-input-text);
+                    }
+                }
+            }
+            Text {
+                text: kind-box.current-index == 0 ? "Files with this extension will never be cached. Useful for large videos or archives you only read once."
+                    : kind-box.current-index == 1 ? (root.cached-drive-hint != ""
+                        ? "Nothing inside this folder on " + root.cached-drive-hint + " will be cached."
+                        : "Nothing inside this folder on your cached drive will be cached.")
+                    : (root.cached-drive-hint != ""
+                        ? "Data in this folder on " + root.cached-drive-hint + " is always kept in the cache, ideal for a favourite game."
+                        : "Data in this folder on your cached drive is always kept in the cache, ideal for a favourite game.");
+                font-size: Theme.type-caption;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    Card {
+        VerticalLayout {
+            padding: Theme.card-pad;
+            spacing: Theme.inline-gap + 4px;
+
+            HorizontalLayout {
+                spacing: Theme.leading-gap;
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    Icon {
+                        width: Theme.icon-size;
+                        height: Theme.icon-size;
+                        source: @image-url("icons/sparkles.svg");
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: Theme.text-gap;
+                    Text {
+                        min-height: Theme.line-box;
+                        vertical-alignment: center;
+                        text: "Pre-warm a folder";
+                        font-size: Theme.type-body;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: root.cached-drive-hint != ""
+                            ? "Load a folder from your cached drive (" + root.cached-drive-hint + ") into the cache now, so it's fast the very first time you open it."
+                            : "Load a folder from your cached drive into the cache now, so it's fast the very first time you open it.";
+                        font-size: Theme.type-caption;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.inline-gap;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> root.prewarm-folder-path;
+                    placeholder-text: root.cached-drive-example;
+                    accepted(t) => {
+                        if (t != "") {
+                            root.prewarm-folder(t);
+                        }
+                    }
+                }
+                Button {
+                    text: "Browse";
+                    icon: @image-url("icons/folder.svg");
+                    colorize-icon: true;
+                    enabled: !root.folder-picker-open;
+                    clicked => { root.browse-prewarm-folder(root.prewarm-folder-path); }
+                }
+                Button {
+                    text: "Pre-warm";
+                    enabled: root.prewarm-folder-path != "";
+                    clicked => { root.prewarm-folder(root.prewarm-folder-path); }
+                }
+            }
+        }
+    }
+
+    SectionHeader { text: root.rules.length == 0 ? "Your rules" : "Your rules (" + root.rules.length + ")"; }
+
+    if root.rules.length == 0 : Card {
+        VerticalLayout {
+            padding: 24px;
+            spacing: 4px;
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Icon {
+                    width: 32px;
+                    height: 32px;
+                    source: @image-url("icons/nav-rules.svg");
+                    tint: Theme.text-tertiary;
+                }
+            }
+            Text {
+                text: "No rules yet";
+                font-weight: 600;
+                color: Theme.text-primary;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Everything on the drive is cached automatically based on how often you use it.";
+                font-size: Theme.type-caption;
+                color: Theme.text-secondary;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    for r in root.rules : SettingsCard {
+        icon: r.kind == "Pin Dir" ? @image-url("icons/pin.svg") : @image-url("icons/ban.svg");
+        title: r.target;
+        description: r.kind == "Pin Dir" ? "Always cached folder"
+            : r.kind == "Exclude Dir" ? "Excluded folder"
+            : "Excluded file type";
+        Tag {
+            text: r.kind == "Pin Dir" ? "Pinned" : "Excluded";
+            kind: r.kind == "Pin Dir" ? "accent" : "neutral";
+        }
+        SubtleIconButton {
+            icon: @image-url("icons/trash.svg");
+            clicked => { root.remove-rule(r.id); }
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  Storage
+// ════════════════════════════════════════════════════════════════════
+export component SettingsPage inherits Page {
+    in property <string> ssd-summary: "";
+    in property <string> hdd-summary: "";
+    in property <string> active-topology: "";
+    in property <string> active-backend-detail: "";
+    in property <int> active-cache-gb: 64;
+    in property <int> max-resize-gb: 256;
+    in property <bool> is-partition-backend: false;
+    in property <bool> is-write-back: false;
+    in property <[DiskRow]> disks: [];
+    in-out property <int> resize-gb: 64;
+    property <bool> confirm-stop: false;
+    property <bool> delete-cache-on-stop: false;
+
+    callback open-wizard();
+    callback deactivate-setup(bool);
+    callback set-cache-mode(bool);
+    callback apply-resize-gb(int);
+
+    SectionHeader { text: "Current setup"; padding-top: 0px; }
+
+    Rectangle {
+        background: Theme.card;
+        border-radius: Theme.radius-overlay;
+        border-width: 1px;
+        border-color: Theme.card-stroke;
+        VerticalLayout {
+            padding: Theme.card-pad-lg;
+            spacing: Theme.leading-gap;
+            StorageFlow {
+                ssd-title: root.is-partition-backend ? "Cache partition" : "Cache drive";
+                ssd-detail: root.ssd-summary;
+                hdd-title: "Accelerated drive";
+                hdd-detail: root.hdd-summary;
+                link-label: root.active-cache-gb + " GB cache";
+                active: true;
+            }
+            Divider { }
+            if !root.confirm-stop : HorizontalLayout {
+                spacing: Theme.inline-gap;
+                Button {
+                    text: "Change setup";
+                    icon: @image-url("icons/edit.svg");
+                    colorize-icon: true;
+                    primary: true;
+                    clicked => { root.open-wizard(); }
+                }
+                Button {
+                    text: "Stop caching";
+                    icon: @image-url("icons/power.svg");
+                    colorize-icon: true;
+                    clicked => {
+                        root.delete-cache-on-stop = false;
+                        root.confirm-stop = true;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.confirm-stop : VerticalLayout {
+                spacing: Theme.inline-gap;
+                InfoBar {
+                    severity: "caution";
+                    title: "Stop caching this drive?";
+                    message: "All pending writes will be saved to your hard drive first, and direct Windows access to the hard drive will be restored. Close any apps using files on the drive before continuing.";
+                }
+                if !root.is-partition-backend : HorizontalLayout {
+                    spacing: Theme.inline-gap;
+                    alignment: start;
+                    Text {
+                        text: "Also delete the cache file from your SSD after flushing";
+                        font-size: Theme.type-body;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    ToggleTrailing {
+                        checked <=> root.delete-cache-on-stop;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.inline-gap;
+                    Button {
+                        text: "Confirm stop caching";
+                        primary: true;
+                        clicked => {
+                            root.confirm-stop = false;
+                            root.deactivate-setup(root.delete-cache-on-stop);
+                        }
+                    }
+                    Button {
+                        text: "Cancel";
+                        clicked => { root.confirm-stop = false; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+    }
+
+    SectionHeader { text: "Caching mode"; }
+
+    OptionCard {
+        icon: @image-url("icons/bolt.svg");
+        title: "Write-back";
+        tag: "Fastest";
+        tag-kind: "accent";
+        description: "Writes land on the SSD first and are copied to the hard drive in the background. Faster writes, with a journal that protects against crashes.";
+        selected: root.is-write-back;
+        clicked => { if (!root.is-write-back) { root.set-cache-mode(true); } }
+    }
+    OptionCard {
+        icon: @image-url("icons/shield-check.svg");
+        title: "Write-through";
+        tag: "Safest";
+        tag-kind: "success";
+        description: "Every write goes to the hard drive before it's confirmed. The SSD only speeds up reads, so nothing is ever at risk.";
+        selected: !root.is-write-back;
+        clicked => { if (root.is-write-back) { root.set-cache-mode(false); } }
+    }
+    if root.is-write-back : VerticalLayout {
+        padding-top: 4px;
+        InfoBar {
+            severity: "caution";
+            message: "Don't bring the hard drive online in Disk Management while data is still waiting to be written.";
+        }
+    }
+
+    SectionHeader { text: "Cache size"; }
+
+    if !root.is-partition-backend : SettingsCard {
+        icon: @image-url("icons/layers.svg");
+        title: "Cache size";
+        description: "How much SSD space the cache file may use (currently " + root.active-cache-gb + " GB).";
+        SliderTrailing {
+            minimum: 1;
+            maximum: Math.max(2, root.max-resize-gb);
+            value: Math.clamp(root.resize-gb, 1, Math.max(2, root.max-resize-gb));
+            value-text: root.resize-gb + " GB";
+            changed(v) => { root.resize-gb = Math.round(v); }
+        }
+        Button {
+            text: "Resize";
+            enabled: root.resize-gb != root.active-cache-gb;
+            clicked => { root.apply-resize-gb(root.resize-gb); }
+        }
+    }
+    if root.is-partition-backend : SettingsCard {
+        icon: @image-url("icons/partition.svg");
+        title: "Cache size";
+        description: "Fixed to the size of the dedicated cache partition.";
+        Text {
+            text: root.active-cache-gb + " GB";
+            color: Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+
+    SectionHeader { text: "Drives on this PC"; }
+
+    for d in root.disks : SettingsCard {
+        icon: d.is-ssd ? @image-url("icons/ssd.svg") : @image-url("icons/hdd.svg");
+        title: "Disk " + d.number + "  ·  " + d.model;
+        description: d.size + "  ·  " + d.bus + (d.letters != "" ? "  ·  " + d.letters : "");
+        if d.is-system : Tag { text: "System"; kind: "neutral"; }
+        if d.is-offline : Tag { text: "Offline"; kind: "caution"; }
+        Tag {
+            text: d.is-ssd ? "SSD" : "HDD";
+            kind: d.is-ssd ? "accent" : "neutral";
+        }
+    }
+}

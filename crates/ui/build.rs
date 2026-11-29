@@ -1,0 +1,132 @@
+﻿use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn main() {
+    let config = slint_build::CompilerConfiguration::new().with_style("fluent".into());
+    slint_build::compile_with_config("ui/app.slint", config).unwrap();
+
+    println!("cargo:rerun-if-changed=assets/openwincache.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_windows_resources();
+    }
+}
+
+fn find_windows_kit_rc() -> Option<PathBuf> {
+    let base = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let entries = fs::read_dir(base).ok()?;
+    let mut versions: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    versions.sort();
+    for dir in versions.into_iter().rev() {
+        let rc = dir.join("x64").join("rc.exe");
+        if rc.is_file() {
+            return Some(rc);
+        }
+    }
+    None
+}
+
+fn embed_windows_resources() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let ico = manifest_dir.join("assets").join("openwincache.ico");
+    if !ico.exists() {
+        return;
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
+    let mut nums = ver
+        .split(['.', '-'])
+        .filter_map(|p| p.parse::<u16>().ok())
+        .collect::<Vec<_>>();
+    while nums.len() < 4 {
+        nums.push(0);
+    }
+    let ico_escaped = ico.to_string_lossy().replace('\\', "\\\\");
+    let rc_content = format!(
+        r#"1 ICON "{ico_escaped}"
+
+1 VERSIONINFO
+FILEVERSION {v0},{v1},{v2},{v3}
+PRODUCTVERSION {v0},{v1},{v2},{v3}
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "OpenWinCache"
+            VALUE "FileDescription", "OpenWinCache Desktop UI"
+            VALUE "FileVersion", "{ver}"
+            VALUE "InternalName", "openwincache-ui"
+            VALUE "OriginalFilename", "openwincache-ui.exe"
+            VALUE "ProductName", "OpenWinCache"
+            VALUE "ProductVersion", "{ver}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"#,
+        v0 = nums[0],
+        v1 = nums[1],
+        v2 = nums[2],
+        v3 = nums[3],
+    );
+
+    let rc_path = out_dir.join("openwincache-ui.rc");
+    if fs::write(&rc_path, rc_content).is_err() {
+        return;
+    }
+
+    let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    if is_msvc {
+        let res_path = out_dir.join("openwincache-ui.res");
+        let rc_exe = Command::new("rc.exe")
+            .arg("/?")
+            .output()
+            .ok()
+            .map(|_| PathBuf::from("rc.exe"))
+            .or_else(find_windows_kit_rc);
+        if let Some(rc) = rc_exe {
+            let ok = Command::new(rc)
+                .args(["/nologo", "/fo"])
+                .arg(&res_path)
+                .arg(&rc_path)
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok && res_path.exists() {
+                println!("cargo:rustc-link-arg-bin=openwincache-ui={}", res_path.display());
+            }
+        }
+    } else {
+        let obj_path = out_dir.join("openwincache-ui.res.o");
+        for tool in ["llvm-windres", "windres"] {
+            let ok = Command::new(tool)
+                .arg(&rc_path)
+                .arg("-O")
+                .arg("coff")
+                .arg("-o")
+                .arg(&obj_path)
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok && obj_path.exists() {
+                println!("cargo:rustc-link-arg-bin=openwincache-ui={}", obj_path.display());
+                break;
+            }
+        }
+    }
+}

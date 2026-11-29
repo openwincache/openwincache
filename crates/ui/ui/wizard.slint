@@ -1,0 +1,799 @@
+import { Button, LineEdit, ScrollView, Slider, Spinner } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    AppLogo, Card, CapacityBar, DiskRow, Divider, HyperlinkButton, Icon, InfoBar, LineSlot,
+    OptionCard, PartitionRow, SectionHeader, SettingsCard, StorageFlow, Tag, VolumeRow
+} from "types.slint";
+import { Fmt, Page } from "dashboard.slint";
+
+// ════════════════════════════════════════════════════════════════════
+//  Welcome / not connected
+// ════════════════════════════════════════════════════════════════════
+export component DisconnectedView inherits Rectangle {
+    in property <string> status-message;
+    in property <string> status-severity: "info";
+    in property <bool> busy: false;
+    callback launch-sandbox();
+    callback reconnect();
+
+    property <bool> is-error: root.status-severity == "critical";
+
+    background: Theme.canvas;
+
+    ScrollView {
+        VerticalLayout {
+            alignment: center;
+            padding: 40px;
+
+            HorizontalLayout {
+                alignment: center;
+
+                VerticalLayout {
+                    width: 560px;
+                    spacing: Theme.card-gap;
+
+                    HorizontalLayout {
+                        alignment: start;
+                        AppLogo { size: 56px; }
+                    }
+                    Rectangle { height: 16px; }
+                    Text {
+                        text: "Welcome to OpenWinCache";
+                        font-size: Theme.type-title;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: "Speed up a slower hard drive by using spare space on your SSD as a smart cache. Your hard drive stays a normal NTFS drive, and no kernel drivers are installed.";
+                        font-size: Theme.type-body;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    SectionHeader { text: "Get started"; padding-top: 28px; }
+
+                    SettingsCard {
+                        icon: @image-url("icons/shield-check.svg");
+                        title: root.busy ? "Starting the sandbox…" : "Try it in a safe sandbox";
+                        description: "Runs with virtual drives only. No real disks are touched, and no admin rights are needed.";
+                        clickable: !root.busy;
+                        clicked => { root.launch-sandbox(); }
+                        if root.busy : Spinner {
+                            width: 20px;
+                            height: 20px;
+                            indeterminate: true;
+                        }
+                    }
+                    SettingsCard {
+                        icon: @image-url("icons/link.svg");
+                        title: "Connect to the OpenWinCache service";
+                        description: "Use this if the OpenWinCache service is already installed and running on this PC.";
+                        clickable: !root.busy;
+                        clicked => { root.reconnect(); }
+                    }
+
+                    if root.status-message != "" : VerticalLayout {
+                        padding-top: 12px;
+                        InfoBar {
+                            severity: root.is-error ? "critical" : "info";
+                            title: root.is-error ? "Couldn't connect" : "";
+                            message: root.status-message;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  Wizard step list item (left pane)
+// ════════════════════════════════════════════════════════════════════
+component StepItem inherits Rectangle {
+    in property <int> index;
+    in property <int> current;
+    in property <string> title;
+    in property <string> summary;
+    in property <bool> last: false;
+    callback clicked();
+
+    property <bool> done: index < current;
+    property <bool> active: index == current;
+
+    // Vertical rhythm: content block (20 line + 2 gap + 16 summary = 38px)
+    // centred in the 60px row, i.e. 11px above and below.
+    property <length> pad-v: (root.height - Theme.line-box - Theme.text-gap - 16px) / 2;
+
+    height: 60px;
+    border-radius: Theme.radius-control;
+    background: active ? Theme.nav-selected : (done && ta.has-hover ? Theme.subtle-hover : transparent);
+
+    ta := TouchArea {
+        enabled: root.done;
+        clicked => { root.clicked(); }
+    }
+
+    // Connector from this circle to the next one (spans the 4px pane gap).
+    if !root.last : Rectangle {
+        x: Theme.card-pad + Theme.line-box / 2 - 1px;
+        // starts below the circle, which sits text-top-inset lower than the row top
+        y: root.pad-v + (step-title.font-metrics.ascent - step-title.font-metrics.cap-height) + Theme.line-box + 3px;
+        width: 2px;
+        height: root.height + 4px - Theme.line-box - 6px;
+        background: root.done ? Theme.accent : Theme.divider;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.card-pad;
+        padding-right: Theme.card-pad - 4px;
+        padding-top: root.pad-v;
+        padding-bottom: root.pad-v;
+        spacing: Theme.leading-gap;
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: start;
+            LineSlot {
+                width: Theme.line-box;
+                text-top-inset: step-title.font-metrics.ascent - step-title.font-metrics.cap-height;
+                Rectangle {
+                    width: Theme.line-box;
+                    height: Theme.line-box;
+                    border-radius: self.width / 2;
+                    background: (root.done || root.active) ? Theme.accent : Theme.card;
+                    border-width: (root.done || root.active) ? 0px : 1px;
+                    border-color: Theme.control-strong-stroke;
+
+                    if root.done : Icon {
+                        width: 12px;
+                        height: 12px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/glyph-check.svg");
+                        tint: Theme.accent-fg;
+                    }
+                    if !root.done : Text {
+                        text: root.index + 1;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: root.active ? Theme.accent-fg : Theme.text-secondary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: start;
+            spacing: Theme.text-gap;
+            horizontal-stretch: 1;
+            step-title := Text {
+                height: Theme.line-box;
+                text: root.title;
+                font-size: Theme.type-body;
+                font-weight: root.active ? 600 : 400;
+                color: (root.done || root.active) ? Theme.text-primary : Theme.text-secondary;
+                vertical-alignment: top;
+                overflow: elide;
+            }
+            Text {
+                height: 16px;
+                text: root.summary;
+                font-size: Theme.type-caption;
+                color: Theme.text-tertiary;
+                vertical-alignment: top;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  Setup wizard
+// ════════════════════════════════════════════════════════════════════
+export component SetupWizard inherits Rectangle {
+    in property <string> mode-badge: "SANDBOX";
+    in-out property <int> wizard-step: 0;
+    in property <bool> wizard-can-cancel: false;
+
+    in-out property <int> cache-method: 0; // 0 = Cache File, 1 = Dedicated Partition
+    in-out property <string> selected-volume-letter: "";
+    in-out property <string> cache-file-path: "";
+    in-out property <int> selected-part-disk: -1;
+    in-out property <int> selected-part-num: -1;
+    in-out property <int> selected-ssd-disk-num: -1;
+    in-out property <int> selected-hdd-disk: -1;
+    in-out property <string> selected-hdd-label: "";
+    in-out property <int> wizard-cache-gb: 64;
+    in-out property <int> wizard-max-cache-gb: 256;
+    in-out property <int> wizard-volume-total-gb: 500;
+    in-out property <int> wizard-volume-free-gb: 256;
+    in-out property <string> wizard-priority: "Balanced";
+    in-out property <bool> wizard-write-back: false;
+    in property <string> wizard-error: "";
+    in property <bool> wizard-busy: false;
+    in property <bool> folder-picker-open: false;
+
+    in property <[VolumeRow]> volumes: [];
+    in property <[PartitionRow]> partitions: [];
+    in property <[DiskRow]> disks: [];
+
+    callback select-volume(string, int, int, int, int);
+    callback select-partition(int, int, int);
+    callback select-hdd(int, string);
+    callback update-cache-file-path(string);
+    callback browse-cache-folder();
+    callback apply-setup();
+    callback cancel-wizard();
+
+    property <bool> step1-valid: root.cache-method == 0
+        ? (root.cache-file-path != "" && root.wizard-max-cache-gb >= 1)
+        : (root.selected-part-disk >= 0 && root.selected-part-num >= 1);
+
+    property <bool> step2-valid: root.selected-hdd-disk >= 0
+        && (root.cache-method == 0 || root.selected-hdd-disk != root.selected-part-disk);
+
+    property <bool> can-advance: root.wizard-step == 0 ? true
+        : root.wizard-step == 1 ? root.step1-valid
+        : root.wizard-step == 2 ? root.step2-valid
+        : true;
+
+    property <string> ssd-choice: root.cache-method == 0
+        ? root.cache-file-path
+        : ("Disk " + root.selected-part-disk + ", partition " + root.selected-part-num);
+
+    property <string> step-title: root.wizard-step == 0 ? "How should the cache be stored?"
+        : root.wizard-step == 1 ? (root.cache-method == 0 ? "Choose an SSD for the cache" : "Choose a cache partition")
+        : root.wizard-step == 2 ? "Choose the drive to speed up"
+        : root.wizard-step == 3 ? "Size and behaviour"
+        : "Review and turn on";
+
+    property <string> step-subtitle: root.wizard-step == 0 ? "OpenWinCache keeps the data you use most from your hard drive on a fast SSD. Choose where that cache lives."
+        : root.wizard-step == 1 ? (root.cache-method == 0
+            ? "Pick a fast drive with free space. A 16 GB safety reserve is always left free on it."
+            : "Select a GPT partition on a non-system SSD that has been prepared for OpenWinCache.")
+        : root.wizard-step == 2 ? "Pick the slower hard drive you want to accelerate. The Windows drive and the cache SSD can't be selected."
+        : root.wizard-step == 3 ? "Decide how much SSD space to use and how the cache should behave. You can change these later."
+        : "Check your choices, then turn on caching. You can change any of this later from Storage.";
+
+    background: Theme.canvas;
+
+    HorizontalLayout {
+        // ── Left pane: identity + steps ───────────────────────────────
+        Rectangle {
+            width: 280px;
+            background: Theme.pane;
+
+            VerticalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                padding-top: 16px;
+                padding-bottom: 12px;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    padding-left: Theme.card-pad;
+                    padding-right: Theme.card-pad - 4px;
+                    padding-bottom: 20px;
+                    spacing: Theme.inline-gap + 4px;
+                    AppLogo { size: 48px; }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: Theme.text-gap;
+                        Text { text: "OpenWinCache"; font-size: 16px; font-weight: 600; color: Theme.text-primary; }
+                        Text {
+                            text: root.mode-badge == "PRODUCTION" ? "Setup" : "Setup · Sandbox mode";
+                            font-size: Theme.type-caption;
+                            color: Theme.text-secondary;
+                        }
+                    }
+                }
+
+                StepItem {
+                    index: 0;
+                    current: root.wizard-step;
+                    title: "Storage method";
+                    summary: root.cache-method == 0 ? "Cache file" : "Dedicated partition";
+                    clicked => { root.wizard-step = 0; }
+                }
+                StepItem {
+                    index: 1;
+                    current: root.wizard-step;
+                    title: "Cache drive";
+                    summary: root.step1-valid ? root.ssd-choice : "Not chosen yet";
+                    clicked => { root.wizard-step = 1; }
+                }
+                StepItem {
+                    index: 2;
+                    current: root.wizard-step;
+                    title: "Drive to speed up";
+                    summary: root.selected-hdd-label != "" ? root.selected-hdd-label : "Not chosen yet";
+                    clicked => { root.wizard-step = 2; }
+                }
+                StepItem {
+                    index: 3;
+                    current: root.wizard-step;
+                    title: "Size and behaviour";
+                    summary: root.wizard-cache-gb + " GB  ·  " + Fmt.profile-name(root.wizard-priority);
+                    clicked => { root.wizard-step = 3; }
+                }
+                StepItem {
+                    index: 4;
+                    current: root.wizard-step;
+                    title: "Review";
+                    summary: root.wizard-write-back ? "Write-back" : "Write-through";
+                    last: true;
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                if root.wizard-can-cancel : HorizontalLayout {
+                    padding-left: Theme.card-pad - 4px;
+                    padding-right: Theme.card-pad - 4px;
+                    Button {
+                        horizontal-stretch: 1;
+                        text: "Cancel setup";
+                        clicked => { root.cancel-wizard(); }
+                    }
+                }
+            }
+        }
+
+        // ── Right: step content ───────────────────────────────────────
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            VerticalLayout {
+                padding-left: Theme.page-padding;
+                padding-right: Theme.page-padding;
+                padding-top: 28px;
+                padding-bottom: 20px;
+                spacing: 4px;
+                Text {
+                    text: "Step " + (root.wizard-step + 1) + " of 5";
+                    font-size: Theme.type-caption;
+                    color: Theme.text-secondary;
+                }
+                Text {
+                    text: root.step-title;
+                    font-size: Theme.type-title;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: root.step-subtitle;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+
+                // STEP 0 — storage method
+                if root.wizard-step == 0 : Page {
+                    OptionCard {
+                        icon: @image-url("icons/file-cache.svg");
+                        title: "Cache file";
+                        tag: "Recommended";
+                        tag-kind: "success";
+                        description: "Creates a cache file on an existing SSD drive, such as C: or a second SSD. Safe, easy to remove, and you can resize it at any time.";
+                        selected: root.cache-method == 0;
+                        clicked => { root.cache-method = 0; }
+                    }
+                    OptionCard {
+                        icon: @image-url("icons/partition.svg");
+                        title: "Dedicated partition";
+                        tag: "Advanced";
+                        tag-kind: "caution";
+                        description: "Uses a raw partition prepared for OpenWinCache for direct access with no file system overhead. Requires an SSD that isn't your Windows drive.";
+                        selected: root.cache-method == 1;
+                        clicked => { root.cache-method = 1; }
+                    }
+                    VerticalLayout {
+                        padding-top: 12px;
+                        InfoBar {
+                            severity: "info";
+                            message: "Either way, your hard drive stays a normal NTFS drive and keeps all its files.";
+                        }
+                    }
+                }
+
+                // STEP 1A — cache file volume
+                if root.wizard-step == 1 && root.cache-method == 0 : Page {
+                    for v in root.volumes : OptionCard {
+                        property <bool> usable: v.max-cache-gb >= 1;
+                        icon: v.is-ssd ? @image-url("icons/ssd.svg") : @image-url("icons/hdd.svg");
+                        title: (v.label != "" ? v.label : "Local Disk") + " (" + v.letter + ")";
+                        description: v.disk-model + "  ·  " + v.filesystem + (v.is-system ? "  ·  Windows drive" : "");
+                        tag: v.is-ssd ? "SSD" : "Hard drive";
+                        tag-kind: v.is-ssd ? "accent" : "caution";
+                        selected: root.selected-volume-letter == v.letter;
+                        enabled: usable;
+                        clicked => { root.select-volume(v.letter, v.disk-number, v.total-gb, v.free-gb, v.max-cache-gb); }
+
+                        VerticalLayout {
+                            padding-top: Theme.block-gap - Theme.text-gap;
+                            spacing: 4px;
+                            // Bar is capped at 360px without capping the text column.
+                            HorizontalLayout {
+                                CapacityBar {
+                                    horizontal-stretch: 1;
+                                    max-width: 360px;
+                                    progress: v.used-ratio;
+                                }
+                                Rectangle { horizontal-stretch: 0.0001; }
+                            }
+                            Text {
+                                text: v.free-gb + " GB free of " + v.total-gb + " GB" + (usable ? "  ·  up to " + v.max-cache-gb + " GB for the cache" : "  ·  not enough free space");
+                                font-size: Theme.type-caption;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                    }
+
+                    SectionHeader { text: "Cache file location"; }
+                    Card {
+                        VerticalLayout {
+                            padding: Theme.card-pad;
+                            spacing: Theme.inline-gap + 4px;
+
+                            HorizontalLayout {
+                                spacing: Theme.leading-gap;
+                                VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+                                    Icon {
+                                        width: Theme.icon-size;
+                                        height: Theme.icon-size;
+                                        source: @image-url("icons/folder.svg");
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: Theme.text-gap;
+                                    Text {
+                                        min-height: Theme.line-box;
+                                        vertical-alignment: center;
+                                        text: "File path";
+                                        font-size: Theme.type-body;
+                                        color: Theme.text-primary;
+                                    }
+                                    Text {
+                                        text: "Choose where the cache file is created. The default is fine for most people.";
+                                        font-size: Theme.type-caption;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: Theme.inline-gap;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.cache-file-path;
+                                    placeholder-text: "E:\\OpenWinCache\\cache.owc";
+                                    edited(val) => { root.update-cache-file-path(val); }
+                                }
+                                Button {
+                                    text: "Browse";
+                                    icon: @image-url("icons/folder.svg");
+                                    colorize-icon: true;
+                                    enabled: !root.folder-picker-open;
+                                    clicked => { root.browse-cache-folder(); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // STEP 1B — dedicated partition
+                if root.wizard-step == 1 && root.cache-method == 1 : Page {
+                    for p in root.partitions : OptionCard {
+                        property <bool> ready: p.is-opencache-gpt && !p.is-system;
+                        icon: @image-url("icons/partition.svg");
+                        title: "Disk " + p.disk-number + "  ·  Partition " + p.partition-number;
+                        description: p.disk-model + "  ·  " + p.size-gb + " GB" + (p.label != "" ? "  ·  " + p.label : "");
+                        tag: ready ? "Ready" : p.is-system ? "Windows disk" : "Not prepared";
+                        tag-kind: ready ? "success" : "neutral";
+                        selected: root.selected-part-disk == p.disk-number && root.selected-part-num == p.partition-number;
+                        enabled: p.eligible;
+                        clicked => { root.select-partition(p.disk-number, p.partition-number, p.size-gb); }
+                    }
+
+                    if root.partitions.length == 0 : Card {
+                        VerticalLayout {
+                            padding: 24px;
+                            Text {
+                                text: "No partitions found.";
+                                color: Theme.text-secondary;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    SectionHeader { text: "Need a partition?"; }
+                    SettingsCard {
+                        icon: @image-url("icons/info.svg");
+                        title: "Prepare a partition with diskpart";
+                        description: "set id=6f8c1b2e-4d3a-4c55-9a7e-0c4f0e5a1b77  (non-system SSD only)";
+                        mono-description: true;
+                        Button {
+                            text: "Use a cache file instead";
+                            clicked => { root.cache-method = 0; }
+                        }
+                    }
+                }
+
+                // STEP 2 — target hard drive
+                if root.wizard-step == 2 : Page {
+                    for d in root.disks : OptionCard {
+                        property <bool> is-cache-disk: d.number == root.selected-ssd-disk-num;
+                        property <bool> selectable: !d.is-system && !is-cache-disk;
+                        icon: d.is-system ? @image-url("icons/shield-lock.svg") : d.is-ssd ? @image-url("icons/ssd.svg") : @image-url("icons/hdd.svg");
+                        title: "Disk " + d.number + "  ·  " + d.model;
+                        description: d.size + "  ·  " + d.bus + (d.letters != "" ? "  ·  " + d.letters : "  ·  No drive letters")
+                            + (d.is-system ? "\nContains Windows, so it can't be accelerated."
+                            : is-cache-disk ? "\nThis disk holds the cache, so it can't be accelerated."
+                            : "");
+                        tag: d.is-system ? "Windows disk" : is-cache-disk ? "Cache SSD" : d.is-offline ? "Offline" : d.is-ssd ? "SSD" : "Hard drive";
+                        tag-kind: d.is-system ? "neutral" : is-cache-disk ? "accent" : d.is-offline ? "caution" : "neutral";
+                        selected: root.selected-hdd-disk == d.number;
+                        enabled: selectable;
+                        clicked => {
+                            root.select-hdd(d.number, "Disk " + d.number + " — " + d.model + (d.letters != "" ? " (" + d.letters + ")" : ""));
+                        }
+                    }
+                }
+
+                // STEP 3 — size, profile, mode
+                if root.wizard-step == 3 : Page {
+                    SectionHeader { text: "Cache size"; padding-top: 0px; }
+
+                    if root.cache-method == 0 : Card {
+                        VerticalLayout {
+                            padding: Theme.card-pad;
+                            spacing: Theme.inline-gap + 4px;
+
+                            HorizontalLayout {
+                                spacing: Theme.leading-gap;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        width: Theme.icon-size;
+                                        height: Theme.icon-size;
+                                        source: @image-url("icons/layers.svg");
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: Theme.text-gap;
+                                    Text { min-height: Theme.line-box; vertical-alignment: center; text: "SSD space for the cache"; color: Theme.text-primary; }
+                                    Text {
+                                        text: "Up to " + root.wizard-max-cache-gb + " GB available on " + root.selected-volume-letter + " (" + root.wizard-volume-free-gb + " GB free).";
+                                        font-size: Theme.type-caption;
+                                        color: Theme.text-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                Text {
+                                    text: root.wizard-cache-gb + " GB";
+                                    font-size: Theme.type-subtitle;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Slider {
+                                minimum: 1;
+                                maximum: Math.max(2, root.wizard-max-cache-gb);
+                                value: Math.clamp(root.wizard-cache-gb, 1, Math.max(2, root.wizard-max-cache-gb));
+                                changed(v) => { root.wizard-cache-gb = Math.round(v); }
+                            }
+
+                            HorizontalLayout {
+                                spacing: Theme.inline-gap;
+                                alignment: start;
+                                for gb in [16, 32, 64, 128, 256] : Button {
+                                    text: gb + " GB";
+                                    primary: root.wizard-cache-gb == gb;
+                                    enabled: root.wizard-max-cache-gb >= gb;
+                                    clicked => { root.wizard-cache-gb = gb; }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.cache-method == 1 : SettingsCard {
+                        icon: @image-url("icons/partition.svg");
+                        title: "SSD space for the cache";
+                        description: "A dedicated partition is always used in full.";
+                        Text {
+                            text: root.wizard-cache-gb + " GB";
+                            font-size: Theme.type-subtitle;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    SectionHeader { text: "What do you mostly use this drive for?"; }
+
+                    HorizontalLayout {
+                        spacing: Theme.inline-gap;
+                        OptionCard {
+                            horizontal-stretch: 1;
+                            icon: @image-url("icons/profile-balanced.svg");
+                            title: "Balanced";
+                            tag: "Default";
+                            tag-kind: "neutral";
+                            description: "Learns what you use most and keeps it fast.";
+                            selected: root.wizard-priority == "Balanced";
+                            clicked => { root.wizard-priority = "Balanced"; }
+                        }
+                        OptionCard {
+                            horizontal-stretch: 1;
+                            icon: @image-url("icons/profile-gaming.svg");
+                            title: "Gaming & apps";
+                            description: "Keeps game assets hot and skips one-off large copies.";
+                            selected: root.wizard-priority == "Gaming";
+                            clicked => { root.wizard-priority = "Gaming"; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.inline-gap;
+                        OptionCard {
+                            horizontal-stretch: 1;
+                            icon: @image-url("icons/profile-media.svg");
+                            title: "Media & video";
+                            description: "Reads ahead for smooth playback of large files.";
+                            selected: root.wizard-priority == "Media";
+                            clicked => { root.wizard-priority = "Media"; }
+                        }
+                        OptionCard {
+                            horizontal-stretch: 1;
+                            icon: @image-url("icons/profile-custom.svg");
+                            title: "Custom";
+                            description: "Start balanced, then fine-tune it yourself later.";
+                            selected: root.wizard-priority == "Custom";
+                            clicked => { root.wizard-priority = "Custom"; }
+                        }
+                    }
+
+                    SectionHeader { text: "Caching mode"; }
+
+                    OptionCard {
+                        icon: @image-url("icons/bolt.svg");
+                        title: "Write-back";
+                        tag: "Fastest";
+                        tag-kind: "accent";
+                        description: "Writes land on the SSD first and are copied to the hard drive in the background. Don't bring the hard drive online in Disk Management while data is pending.";
+                        selected: root.wizard-write-back;
+                        clicked => { root.wizard-write-back = true; }
+                    }
+                    OptionCard {
+                        icon: @image-url("icons/shield-check.svg");
+                        title: "Write-through";
+                        tag: "Safest";
+                        tag-kind: "success";
+                        description: "Every write goes straight to the hard drive. The SSD only speeds up reads, so your data is never at risk.";
+                        selected: !root.wizard-write-back;
+                        clicked => { root.wizard-write-back = false; }
+                    }
+                }
+
+                // STEP 4 — review
+                if root.wizard-step == 4 : Page {
+                    if root.wizard-error != "" : VerticalLayout {
+                        padding-bottom: 8px;
+                        InfoBar {
+                            severity: "critical";
+                            title: "Couldn't turn on caching";
+                            message: root.wizard-error;
+                        }
+                    }
+
+                    Rectangle {
+                        background: Theme.card;
+                        border-radius: Theme.radius-overlay;
+                        border-width: 1px;
+                        border-color: Theme.card-stroke;
+                        VerticalLayout {
+                            padding: Theme.card-pad-lg;
+                            StorageFlow {
+                                ssd-title: root.cache-method == 0 ? "Cache file" : "Cache partition";
+                                ssd-detail: root.ssd-choice;
+                                hdd-title: "Drive to speed up";
+                                hdd-detail: root.selected-hdd-label;
+                                link-label: root.wizard-cache-gb + " GB cache";
+                                active: root.step1-valid && root.step2-valid;
+                            }
+                        }
+                    }
+
+                    SectionHeader { text: "Your choices"; }
+
+                    SettingsCard {
+                        icon: root.cache-method == 0 ? @image-url("icons/file-cache.svg") : @image-url("icons/partition.svg");
+                        title: "Storage method";
+                        description: root.cache-method == 0 ? "Cache file" : "Dedicated partition";
+                        HyperlinkButton { text: "Change"; clicked => { root.wizard-step = 0; } }
+                    }
+                    SettingsCard {
+                        icon: @image-url("icons/ssd.svg");
+                        title: "Cache drive";
+                        description: root.ssd-choice;
+                        HyperlinkButton { text: "Change"; clicked => { root.wizard-step = 1; } }
+                    }
+                    SettingsCard {
+                        icon: @image-url("icons/hdd.svg");
+                        title: "Drive to speed up";
+                        description: root.selected-hdd-label;
+                        HyperlinkButton { text: "Change"; clicked => { root.wizard-step = 2; } }
+                    }
+                    SettingsCard {
+                        icon: @image-url("icons/layers.svg");
+                        title: "Cache size";
+                        description: root.wizard-cache-gb + " GB";
+                        HyperlinkButton { text: "Change"; clicked => { root.wizard-step = 3; } }
+                    }
+                    SettingsCard {
+                        icon: @image-url("icons/nav-performance.svg");
+                        title: "Workload profile";
+                        description: Fmt.profile-name(root.wizard-priority);
+                        HyperlinkButton { text: "Change"; clicked => { root.wizard-step = 3; } }
+                    }
+                    SettingsCard {
+                        icon: root.wizard-write-back ? @image-url("icons/bolt.svg") : @image-url("icons/shield-check.svg");
+                        title: "Caching mode";
+                        description: root.wizard-write-back ? "Write-back" : "Write-through";
+                        HyperlinkButton { text: "Change"; clicked => { root.wizard-step = 3; } }
+                    }
+                }
+            }
+
+            // ── Footer command bar ────────────────────────────────────
+            Rectangle {
+                height: 1px;
+                background: Theme.divider;
+            }
+            Rectangle {
+                background: Theme.footer;
+                HorizontalLayout {
+                    padding-left: Theme.page-padding;
+                    padding-right: Theme.page-padding;
+                    padding-top: Theme.card-pad;
+                    padding-bottom: Theme.card-pad;
+                    spacing: Theme.inline-gap;
+
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        min-width: 120px;
+                        text: "Back";
+                        enabled: root.wizard-step > 0 && !root.wizard-busy;
+                        clicked => { root.wizard-step -= 1; }
+                    }
+                    if root.wizard-step < 4 : Button {
+                        min-width: 120px;
+                        text: "Next";
+                        primary: true;
+                        enabled: root.can-advance && !root.wizard-busy;
+                        clicked => { root.wizard-step += 1; }
+                    }
+                    if root.wizard-step == 4 : Button {
+                        min-width: 160px;
+                        text: root.wizard-busy ? "Turning on…" : "Turn on caching";
+                        primary: true;
+                        enabled: !root.wizard-busy;
+                        clicked => { root.apply-setup(); }
+                    }
+                }
+            }
+        }
+    }
+}

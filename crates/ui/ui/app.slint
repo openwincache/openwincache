@@ -1,0 +1,399 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    AppLogo, DiskRow, Icon, InfoBar, NavItem, PartitionRow, RuleRow, VolumeRow
+} from "types.slint";
+import { DisconnectedView, SetupWizard } from "wizard.slint";
+import { OverviewPage, PerformancePage, RulesPage, SettingsPage } from "dashboard.slint";
+
+export { RuleRow, DiskRow, VolumeRow, PartitionRow }
+
+export component AppWindow inherits Window {
+    title: "OpenWinCache";
+    preferred-width: 1100px;
+    preferred-height: 760px;
+    min-width: 900px;
+    min-height: 600px;
+    background: Theme.canvas;
+    default-font-family: Theme.ui-font;
+    default-font-size: 14px;
+
+    // Top-level screen state
+    in-out property <bool> connected: false;
+    in-out property <bool> configured: false;
+    in-out property <bool> show-wizard: false;
+    in-out property <int> active-nav: 0; // 0=Home, 1=Performance, 2=Rules, 3=Storage
+    in-out property <string> mode-badge: "Disconnected";
+    in-out property <string> status-message: "";
+    in-out property <string> status-severity: "info"; // info | success | caution | critical
+    in-out property <bool> status-visible: false;
+    in-out property <bool> sandbox-launching: false;
+    in-out property <bool> folder-picker-open: false;
+    in-out property <string> rule-input-text: "";
+    in-out property <string> prewarm-folder-path: "";
+    in-out property <string> cached-drive-hint: "";
+    in-out property <string> cached-drive-example: "D:\\Games\\MyGame";
+
+    // Wizard state
+    in-out property <int> wizard-step: 0;
+    in-out property <bool> wizard-can-cancel: false;
+    in-out property <int> cache-method: 0;
+    in-out property <string> selected-volume-letter: "";
+    in-out property <string> cache-file-path: "";
+    in-out property <int> selected-part-disk: -1;
+    in-out property <int> selected-part-num: -1;
+    in-out property <int> selected-ssd-disk-num: -1;
+    in-out property <int> selected-hdd-disk: -1;
+    in-out property <string> selected-hdd-label: "";
+    in-out property <int> wizard-cache-gb: 64;
+    in-out property <int> wizard-max-cache-gb: 256;
+    in-out property <int> wizard-volume-total-gb: 500;
+    in-out property <int> wizard-volume-free-gb: 256;
+    in-out property <string> wizard-priority: "Balanced";
+    in-out property <bool> wizard-write-back: false;
+    in-out property <string> wizard-error: "";
+    in-out property <bool> wizard-busy: false;
+
+    // Storage discovery lists
+    in-out property <[VolumeRow]> volumes: [];
+    in-out property <[PartitionRow]> partitions: [];
+    in-out property <[DiskRow]> disks: [];
+    in-out property <[RuleRow]> rules: [];
+
+    // Telemetry & Active config
+    in-out property <string> ssd-summary: "SSD Cache";
+    in-out property <string> hdd-summary: "Target HDD";
+    in-out property <string> active-topology: "Not configured";
+    in-out property <string> active-backend-detail: "";
+    in-out property <int> active-cache-gb: 64;
+    in-out property <int> max-resize-gb: 256;
+    in-out property <int> resize-gb: 64;
+    in-out property <bool> is-partition-backend: false;
+    in-out property <string> cache-mode-label: "Write-Through";
+    in-out property <bool> is-write-back: false;
+    in-out property <string> iscsi-endpoint: "127.0.0.1:3260 (0 sessions)";
+    in-out property <string> uptime-text: "0s";
+    in-out property <float> hit-rate-pct: 0.0;
+    in-out property <string> hit-rate-text: "0.0%";
+    in-out property <string> cache-usage-text: "0 / 0 MiB";
+    in-out property <float> cache-usage-ratio: 0.0;
+    in-out property <string> latency-speedup-text: "--";
+    in-out property <string> latency-text: "HDD EWMA: 0 us  |  SSD EWMA: 0 us";
+    in-out property <string> io-ssd-text: "Read: 0.0 MiB  |  Written (Wear): 0.0 MiB";
+    in-out property <string> io-hdd-text: "Read: 0.0 MiB  |  Written: 0.0 MiB";
+    in-out property <string> journal-text: "0.0 / 0.0 MiB (0.0%)";
+    in-out property <float> journal-ratio: 0.0;
+    in-out property <string> counters-text: "Hits: 0  |  Misses: 0  |  Dirty Hits: 0  |  Evictions: 0  |  Bypasses: 0";
+
+    // Profiles & tuning
+    in-out property <string> active-profile: "Balanced";
+    in-out property <bool> policy-dirty: false;
+    in-out property <bool> seq-bypass: false;
+    in-out property <int> seq-threshold-kb: 512;
+    in-out property <int> readahead-blocks: 0;
+    in-out property <int> probation-pct: 10;
+    in-out property <bool> write-to-read: true;
+    in-out property <int> decay-gb: 64;
+
+    // Callbacks to Rust backend
+    callback launch-sandbox();
+    callback refresh-now();
+    callback select-volume(string, int, int, int, int);
+    callback select-partition(int, int, int);
+    callback select-hdd(int, string);
+    callback update-cache-file-path(string);
+    callback browse-cache-folder();
+    callback apply-setup();
+    callback open-wizard();
+    callback cancel-wizard();
+    callback deactivate-setup(bool);
+    callback flush-dirty();
+    callback reset-cache();
+    callback select-profile(string);
+    callback apply-policy();
+    callback discard-policy();
+    callback set-cache-mode(bool);
+    callback add-rule(string, string);
+    callback remove-rule(int);
+    callback prewarm-folder(string);
+    callback browse-rule-folder(string, string);
+    callback browse-prewarm-folder(string);
+    callback apply-resize-gb(int);
+
+    // ── Notification (InfoBar) state ─────────────────────────────────
+    property <bool> status-is-error: root.status-severity == "critical";
+    property <bool> status-is-progress: root.status-severity == "info"
+        && (root.status-message.ends-with("...") || root.status-message.ends-with("…"));
+    property <bool> show-status: root.status-visible && root.status-message != "";
+
+    // Auto-hide non-error notifications on the connected dashboard after a few seconds.
+    Timer {
+        interval: 6s;
+        running: root.connected && root.show-status && !root.status-is-error && !root.status-is-progress;
+        triggered => { root.status-visible = false; }
+    }
+
+    // 1. Welcome / not connected
+    if !root.connected : DisconnectedView {
+        width: root.width;
+        height: root.height;
+        status-message: root.show-status ? root.status-message : "";
+        status-severity: root.status-severity;
+        busy: root.sandbox-launching;
+        launch-sandbox => { root.launch-sandbox(); }
+        reconnect => { root.refresh-now(); }
+    }
+
+    // 2. First-run / reconfigure setup
+    if root.connected && (!root.configured || root.show-wizard) : SetupWizard {
+        width: root.width;
+        height: root.height;
+        mode-badge: root.mode-badge;
+        wizard-step <=> root.wizard-step;
+        wizard-can-cancel: root.wizard-can-cancel;
+        cache-method <=> root.cache-method;
+        selected-volume-letter <=> root.selected-volume-letter;
+        cache-file-path <=> root.cache-file-path;
+        selected-part-disk <=> root.selected-part-disk;
+        selected-part-num <=> root.selected-part-num;
+        selected-ssd-disk-num <=> root.selected-ssd-disk-num;
+        selected-hdd-disk <=> root.selected-hdd-disk;
+        selected-hdd-label <=> root.selected-hdd-label;
+        wizard-cache-gb <=> root.wizard-cache-gb;
+        wizard-max-cache-gb <=> root.wizard-max-cache-gb;
+        wizard-volume-total-gb <=> root.wizard-volume-total-gb;
+        wizard-volume-free-gb <=> root.wizard-volume-free-gb;
+        wizard-priority <=> root.wizard-priority;
+        wizard-write-back <=> root.wizard-write-back;
+        wizard-error: root.wizard-error;
+        wizard-busy: root.wizard-busy;
+        folder-picker-open: root.folder-picker-open;
+        volumes: root.volumes;
+        partitions: root.partitions;
+        disks: root.disks;
+
+        select-volume(l, dn, t, f, m) => { root.select-volume(l, dn, t, f, m); }
+        select-partition(dn, pn, s) => { root.select-partition(dn, pn, s); }
+        select-hdd(dn, lbl) => { root.select-hdd(dn, lbl); }
+        update-cache-file-path(p) => { root.update-cache-file-path(p); }
+        browse-cache-folder => { root.browse-cache-folder(); }
+        apply-setup => { root.apply-setup(); }
+        cancel-wizard => { root.cancel-wizard(); }
+    }
+
+    // 3. Main window — Windows 11 Settings-style NavigationView
+    if root.connected && root.configured && !root.show-wizard : HorizontalLayout {
+        width: root.width;
+        height: root.height;
+
+        // ── Navigation pane ──────────────────────────────────────────
+        Rectangle {
+            width: 280px;
+            background: Theme.pane;
+
+            VerticalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                padding-top: 16px;
+                padding-bottom: 12px;
+                spacing: 4px;
+
+                // App identity (like the account card in Settings)
+                HorizontalLayout {
+                    padding-left: Theme.card-pad;
+                    padding-right: Theme.card-pad - 4px;
+                    padding-bottom: 20px;
+                    spacing: Theme.inline-gap + 4px;
+                    AppLogo { size: 48px; }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: Theme.text-gap;
+                        Text {
+                            text: "OpenWinCache";
+                            font-size: 16px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            overflow: elide;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: Theme.success;
+                                }
+                            }
+                            Text {
+                                text: (root.mode-badge == "SANDBOX" ? "Sandbox" : "Running") + "  ·  " + root.cache-mode-label;
+                                font-size: Theme.type-caption;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                NavItem {
+                    icon: @image-url("icons/nav-home.svg");
+                    label: "Home";
+                    selected: root.active-nav == 0;
+                    clicked => { root.active-nav = 0; }
+                }
+                NavItem {
+                    icon: @image-url("icons/nav-performance.svg");
+                    label: "Performance";
+                    selected: root.active-nav == 1;
+                    clicked => { root.active-nav = 1; }
+                }
+                NavItem {
+                    icon: @image-url("icons/nav-rules.svg");
+                    label: "Rules & pre-warm";
+                    selected: root.active-nav == 2;
+                    clicked => { root.active-nav = 2; }
+                }
+                NavItem {
+                    icon: @image-url("icons/nav-storage.svg");
+                    label: "Storage";
+                    selected: root.active-nav == 3;
+                    clicked => { root.active-nav = 3; }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                NavItem {
+                    icon: @image-url("icons/wizard.svg");
+                    label: "Setup wizard";
+                    clicked => { root.open-wizard(); }
+                }
+            }
+        }
+
+        // ── Content ──────────────────────────────────────────────────
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            // Page header
+            HorizontalLayout {
+                padding-left: Theme.page-padding;
+                padding-right: Theme.page-padding;
+                padding-top: 28px;
+                padding-bottom: 20px;
+                spacing: 12px;
+                Text {
+                    text: root.active-nav == 0 ? "Home"
+                        : root.active-nav == 1 ? "Performance"
+                        : root.active-nav == 2 ? "Rules & pre-warm"
+                        : "Storage";
+                    font-size: Theme.type-title;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Refresh";
+                        icon: @image-url("icons/refresh.svg");
+                        colorize-icon: true;
+                        clicked => { root.refresh-now(); }
+                    }
+                }
+            }
+
+            if root.show-status : HorizontalLayout {
+                padding-left: Theme.page-padding;
+                padding-right: Theme.page-padding;
+                padding-bottom: 16px;
+                InfoBar {
+                    horizontal-stretch: 1;
+                    severity: root.status-severity;
+                    message: root.status-message;
+                    closable: true;
+                    closed => { root.status-visible = false; }
+                }
+            }
+
+            if root.active-nav == 0 : OverviewPage {
+                vertical-stretch: 1;
+                ssd-summary: root.ssd-summary;
+                hdd-summary: root.hdd-summary;
+                active-profile: root.active-profile;
+                cache-mode-label: root.cache-mode-label;
+                is-write-back: root.is-write-back;
+                iscsi-endpoint: root.iscsi-endpoint;
+                uptime-text: root.uptime-text;
+                hit-rate-pct: root.hit-rate-pct;
+                hit-rate-text: root.hit-rate-text;
+                cache-usage-text: root.cache-usage-text;
+                cache-usage-ratio: root.cache-usage-ratio;
+                latency-speedup-text: root.latency-speedup-text;
+                latency-text: root.latency-text;
+                journal-text: root.journal-text;
+                journal-ratio: root.journal-ratio;
+                io-ssd-text: root.io-ssd-text;
+                io-hdd-text: root.io-hdd-text;
+                counters-text: root.counters-text;
+
+                flush-dirty => { root.flush-dirty(); }
+                reset-cache => { root.reset-cache(); }
+                open-wizard => { root.open-wizard(); }
+                refresh-now => { root.refresh-now(); }
+            }
+
+            if root.active-nav == 1 : PerformancePage {
+                vertical-stretch: 1;
+                is-write-back: root.is-write-back;
+                active-profile <=> root.active-profile;
+                policy-dirty <=> root.policy-dirty;
+                seq-bypass <=> root.seq-bypass;
+                seq-threshold-kb <=> root.seq-threshold-kb;
+                readahead-blocks <=> root.readahead-blocks;
+                probation-pct <=> root.probation-pct;
+                write-to-read <=> root.write-to-read;
+                decay-gb <=> root.decay-gb;
+
+                select-profile(p) => { root.select-profile(p); }
+                apply-policy => { root.apply-policy(); }
+                discard-policy => { root.discard-policy(); }
+            }
+
+            if root.active-nav == 2 : RulesPage {
+                vertical-stretch: 1;
+                rules: root.rules;
+                folder-picker-open: root.folder-picker-open;
+                cached-drive-hint: root.cached-drive-hint;
+                cached-drive-example: root.cached-drive-example;
+                rule-input-text <=> root.rule-input-text;
+                prewarm-folder-path <=> root.prewarm-folder-path;
+                add-rule(k, v) => { root.add-rule(k, v); }
+                remove-rule(id) => { root.remove-rule(id); }
+                prewarm-folder(f) => { root.prewarm-folder(f); }
+                browse-rule-folder(k, cur) => { root.browse-rule-folder(k, cur); }
+                browse-prewarm-folder(cur) => { root.browse-prewarm-folder(cur); }
+            }
+
+            if root.active-nav == 3 : SettingsPage {
+                vertical-stretch: 1;
+                ssd-summary: root.ssd-summary;
+                hdd-summary: root.hdd-summary;
+                active-topology: root.active-topology;
+                active-backend-detail: root.active-backend-detail;
+                active-cache-gb: root.active-cache-gb;
+                max-resize-gb: root.max-resize-gb;
+                is-partition-backend: root.is-partition-backend;
+                is-write-back: root.is-write-back;
+                disks: root.disks;
+                resize-gb <=> root.resize-gb;
+
+                open-wizard => { root.open-wizard(); }
+                deactivate-setup(del) => { root.deactivate-setup(del); }
+                set-cache-mode(wb) => { root.set-cache-mode(wb); }
+                apply-resize-gb(gb) => { root.apply-resize-gb(gb); }
+            }
+        }
+    }
+}

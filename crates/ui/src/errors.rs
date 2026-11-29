@@ -1,0 +1,715 @@
+//! Translates backend IPC/OS errors and status messages into plain-English copy for the desktop UI,
+//! and validates that folder targets belong to the currently cached drive.
+
+use openwincache_protocol::{
+    extract_drive_letter, normalize_drive_letter, CacheMode, CacheRuleKind, DiskInfo, IpcRequest,
+    SetupConfig, WorkloadProfile,
+};
+use std::io;
+
+const GB_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderTarget {
+    Prewarm,
+    Rule,
+}
+
+/// Returns the normalized uppercase drive letters (e.g. `["D:"]`) that belong to the cached drive.
+pub fn cached_drive_letters(disks: &[DiskInfo], cfg: Option<&SetupConfig>) -> Vec<String> {
+    let Some(cfg) = cfg else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for d in &cfg.target_drive_letters {
+        if let Some(norm) = normalize_drive_letter(d) {
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    if let Some(disk) = disks.iter().find(|d| d.disk_number == cfg.target_hdd_disk) {
+        for d in &disk.drive_letters {
+            if let Some(norm) = normalize_drive_letter(d) {
+                if !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    // Fallback: parse drive letters embedded in target_hdd_label, e.g. "Disk 2 — Games (D:, G:)".
+    parse_drives_from_label(&cfg.target_hdd_label)
+}
+
+fn parse_drives_from_label(label: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = label.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let next_ok = i + 2 >= bytes.len()
+                || matches!(bytes[i + 2], b' ' | b',' | b')' | b'\\' | b'/');
+            if prev_ok && next_ok {
+                let norm = format!("{}:", (bytes[i] as char).to_ascii_uppercase());
+                if !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Formats a list of drive letters for human-readable prose (`"D:"`, `"D: or G:"`, `"D:, G:, or H:"`).
+pub fn format_drive_list(drives: &[String]) -> String {
+    match drives {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} or {b}"),
+        many => {
+            let head = many[..many.len() - 1].join(", ");
+            format!("{head}, or {}", many[many.len() - 1])
+        }
+    }
+}
+
+/// Validates that `folder` is a full path located on one of `allowed_drives`.
+/// Returns `Ok(trimmed_path)` or `Err(user_friendly_message)`.
+pub fn validate_folder_for_cached_drive(
+    folder: &str,
+    allowed_drives: &[String],
+    target: FolderTarget,
+) -> Result<String, String> {
+    let trimmed = folder.trim();
+    if allowed_drives.is_empty() {
+        return Err(match target {
+            FolderTarget::Prewarm => {
+                "Your cached drive doesn't have a drive letter assigned yet, so folders can't be pre-warmed."
+                    .into()
+            }
+            FolderTarget::Rule => {
+                "Your cached drive doesn't have a drive letter assigned yet, so folder rules can't be added."
+                    .into()
+            }
+        });
+    }
+
+    let Some(actual) = extract_drive_letter(trimmed) else {
+        let example_drive = &allowed_drives[0];
+        return Err(format!(
+            "Please enter a full folder path on your cached drive (for example, {example_drive}\\Games)."
+        ));
+    };
+
+    if allowed_drives.iter().any(|d| d.eq_ignore_ascii_case(&actual)) {
+        return Ok(trimmed.to_string());
+    }
+
+    Err(wrong_drive_message(Some(&actual), allowed_drives, target))
+}
+
+fn wrong_drive_message(
+    actual_drive: Option<&str>,
+    allowed_drives: &[String],
+    target: FolderTarget,
+) -> String {
+    let action = match target {
+        FolderTarget::Prewarm => "pre-warmed",
+        FolderTarget::Rule => "added as folder rules",
+    };
+    let scope = match allowed_drives.len() {
+        0 => "your cached drive".to_string(),
+        1 => format!("your cached drive ({})", allowed_drives[0]),
+        _ => format!("your cached drives ({})", format_drive_list(allowed_drives)),
+    };
+    match actual_drive {
+        Some(actual) => {
+            format!("Only folders on {scope} can be {action}. You selected a folder on {actual}.")
+        }
+        None => {
+            format!("Only folders on {scope} can be {action}. Please choose a folder on that drive.")
+        }
+    }
+}
+
+/// Extracts a drive letter like `"C:"` from a backend wrong-drive error message if present.
+fn extract_actual_drive_from_message(raw: &str) -> Option<String> {
+    // Expected backend pattern: "folder on C: is not on cached drive (D:)"
+    let marker = "folder on ";
+    let idx = raw.find(marker)?;
+    let rest = &raw[idx + marker.len()..];
+    let token = rest.split_whitespace().next()?;
+    normalize_drive_letter(token)
+}
+
+/// Translates a structured IPC error (`code` + raw backend `message`) into plain, non-technical
+/// language suitable for displaying directly in the UI.
+pub fn translate_ipc_error(code: &str, raw_message: &str, allowed_drives: &[String]) -> String {
+    let lower = raw_message.to_ascii_lowercase();
+    match code {
+        "prewarm_wrong_drive" => {
+            let actual = extract_actual_drive_from_message(raw_message);
+            wrong_drive_message(actual.as_deref(), allowed_drives, FolderTarget::Prewarm)
+        }
+        "prewarm_invalid_path" => {
+            if let Some(first) = allowed_drives.first() {
+                format!(
+                    "Please enter a full folder path on your cached drive (for example, {first}\\Games)."
+                )
+            } else {
+                "Please enter a full folder path on your cached drive.".into()
+            }
+        }
+        "prewarm_no_drive_letter" => {
+            "Your cached drive doesn't have a drive letter assigned yet, so folders can't be pre-warmed."
+                .into()
+        }
+        "prewarm_sandbox_unsupported" => {
+            "Pre-warming folders isn't available in sandbox mode because the virtual drive doesn't contain real files. Switch to a real drive to pre-warm folders."
+                .into()
+        }
+        "prewarm_not_found" => {
+            "That folder couldn't be found. Check that the folder exists on your cached drive and try again."
+                .into()
+        }
+        "prewarm_not_a_directory" => {
+            "Please select a folder rather than a single file.".into()
+        }
+        "prewarm_error" => translate_prewarm_fallback(&lower, raw_message, allowed_drives),
+        "rule_wrong_drive" => {
+            let actual = extract_actual_drive_from_message(raw_message);
+            wrong_drive_message(actual.as_deref(), allowed_drives, FolderTarget::Rule)
+        }
+        "rule_invalid_path" => {
+            if let Some(first) = allowed_drives.first() {
+                format!(
+                    "Please enter a full folder path on your cached drive (for example, {first}\\Games)."
+                )
+            } else {
+                "Please enter a full folder path on your cached drive.".into()
+            }
+        }
+        "access_denied" => {
+            "Administrator permissions are required for this action. Please restart OpenWinCache as an administrator."
+                .into()
+        }
+        "not_configured" => {
+            "Caching isn't set up yet. Complete the setup wizard first to use this feature.".into()
+        }
+        "not_found" => {
+            "That item could no longer be found. The view has been refreshed.".into()
+        }
+        "bad_request" => {
+            "The app couldn't process that request. Try restarting OpenWinCache.".into()
+        }
+        "setup_error" => translate_setup_error(&lower),
+        "deactivate_error" => {
+            if lower.contains("failed to flush") || lower.contains("unflushed") {
+                "Couldn't finish saving pending writes to the hard drive, so the drive was kept protected. Check that the drive is connected and try again."
+                    .into()
+            } else {
+                "Couldn't stop caching right now. Close any programs or Explorer windows using files on the cached drive and try again."
+                    .into()
+            }
+        }
+        "resize_error" => translate_resize_error(&lower),
+        "mode_error" => {
+            "Couldn't switch the caching mode right now. Try flushing pending writes first, then try again."
+                .into()
+        }
+        "flush_error" => {
+            "Couldn't finish saving pending writes to the hard drive. Make sure the drive is connected and try again."
+                .into()
+        }
+        "reset_error" => {
+            "Couldn't clear the cache right now. Please try again in a moment.".into()
+        }
+        "disk_query" | "volume_query" | "partition_query" => {
+            "Couldn't read the list of drives on this PC. Try refreshing in a moment.".into()
+        }
+        _ => translate_generic_error(&lower),
+    }
+}
+
+fn translate_prewarm_fallback(lower: &str, raw: &str, allowed_drives: &[String]) -> String {
+    if lower.contains("folder not resolvable") || lower.contains("sandbox") {
+        return "Pre-warming folders isn't available in sandbox mode because the virtual drive doesn't contain real files. Switch to a real drive to pre-warm folders."
+            .into();
+    }
+    if lower.contains("not on cached drive") {
+        let actual = extract_actual_drive_from_message(raw);
+        return wrong_drive_message(actual.as_deref(), allowed_drives, FolderTarget::Prewarm);
+    }
+    if is_access_denied(lower) {
+        return "OpenWinCache doesn't have permission to read that folder. Choose another folder or run as administrator."
+            .into();
+    }
+    if is_not_found(lower) {
+        return "That folder couldn't be found. Check that the folder exists on your cached drive and try again."
+            .into();
+    }
+    "Couldn't pre-warm that folder right now. Make sure it's an accessible folder on your cached drive and try again."
+        .into()
+}
+
+fn translate_setup_error(lower: &str) -> String {
+    if lower.contains("cache file path cannot be empty") {
+        return "Please choose a folder for the cache file before continuing.".into();
+    }
+    if lower.contains("cache size must be at least")
+        || lower.contains("cache size too small")
+        || lower.contains("too small for layout")
+    {
+        return "The chosen cache size is too small. Please select at least 1 GB.".into();
+    }
+    if lower.contains("cannot reside on the target hdd") {
+        return "The cache can't be placed on the same drive you're speeding up. Please choose a different SSD."
+            .into();
+    }
+    if lower.contains("free-space guardrail")
+        || lower.contains("storage full")
+        || lower.contains("not enough space")
+        || lower.contains("os error 112")
+    {
+        return "There isn't enough free space on the selected SSD (16 GB is always kept free for safety). Try a smaller cache size or another drive."
+            .into();
+    }
+    if lower.contains("system/boot")
+        || lower.contains("pagefile")
+        || lower.contains("protected")
+    {
+        return "The Windows system drive is protected and can't be used this way. Please pick a secondary drive."
+            .into();
+    }
+    if lower.contains("no openwincache partition found") {
+        return "No prepared OpenWinCache partition was found on that SSD. Choose a cache file instead or prepare a partition first."
+            .into();
+    }
+    if lower.contains("virtual cache backend") {
+        return "Please choose a real SSD drive or partition to store the cache.".into();
+    }
+    if lower.contains("different target disk") || lower.contains("unflushed write-back data") {
+        return "That cache file still has unsaved data for a different hard drive. Reconnect the original drive to flush it first, or choose a new cache file path."
+            .into();
+    }
+    if lower.contains("no longer matches the saved disk identity")
+        || lower.contains("could not be found")
+    {
+        return "The previously cached hard drive couldn't be found or appears to have changed. Check that the drive is connected and re-select it in the setup wizard."
+            .into();
+    }
+    if lower.contains("os error 32")
+        || lower.contains("being used by another process")
+        || lower.contains("sharing violation")
+        || lower.contains("session_busy")
+        || lower.contains("currently in use")
+    {
+        return "The cache file or drive is currently in use by another program. Close any apps using it and try again."
+            .into();
+    }
+    if is_access_denied(lower) {
+        return "Administrator permissions are required to set up caching on this drive. Please restart OpenWinCache as an administrator."
+            .into();
+    }
+    if is_not_found(lower) {
+        return "The selected drive or folder couldn't be found. Check that the drive is connected and try again."
+            .into();
+    }
+    if lower.contains("iscsi")
+        || lower.contains("msiscsi")
+        || lower.contains("address already in use")
+        || lower.contains("10048")
+    {
+        return "Couldn't attach the accelerated drive. Make sure the Windows iSCSI service is enabled and try again."
+            .into();
+    }
+    if lower.contains("load saved config") {
+        return "Your previous cache settings couldn't be read. Please run through the setup wizard to configure caching again."
+            .into();
+    }
+    "Couldn't turn on caching with these settings. Check that your drives are connected and have enough free space, then try again."
+        .into()
+}
+
+fn translate_resize_error(lower: &str) -> String {
+    if lower.contains("dedicated partition") {
+        return "A dedicated cache partition uses its full size and can't be resized here.".into();
+    }
+    if lower.contains("not configured") {
+        return "Caching isn't set up yet. Complete the setup wizard first.".into();
+    }
+    if lower.contains("free-space guardrail")
+        || lower.contains("storage full")
+        || lower.contains("not enough space")
+        || lower.contains("os error 112")
+    {
+        return "There isn't enough free space on the cache drive for that size. Try a smaller cache size."
+            .into();
+    }
+    if is_access_denied(lower) {
+        return "Administrator permissions are required to resize the cache.".into();
+    }
+    "Couldn't resize the cache right now. Make sure enough free space is available and try again."
+        .into()
+}
+
+fn translate_generic_error(lower: &str) -> String {
+    if is_access_denied(lower) {
+        return "Administrator permissions are required for this action. Please restart OpenWinCache as an administrator."
+            .into();
+    }
+    if is_not_found(lower) {
+        return "The requested drive or folder couldn't be found. Check your selection and try again."
+            .into();
+    }
+    "Something went wrong while completing that action. Please try again.".into()
+}
+
+fn is_access_denied(lower: &str) -> bool {
+    lower.contains("access is denied")
+        || lower.contains("permission denied")
+        || lower.contains("os error 5")
+        || lower.contains("administrator")
+}
+
+fn is_not_found(lower: &str) -> bool {
+    lower.contains("cannot find the path")
+        || lower.contains("cannot find the file")
+        || lower.contains("os error 2")
+        || lower.contains("os error 3")
+        || lower.contains("not found")
+}
+
+/// Translates `SetupState::last_error` (persisted startup/setup error) into plain English.
+pub fn translate_last_setup_error(raw: &str) -> String {
+    translate_setup_error(&raw.to_ascii_lowercase())
+}
+
+/// Translates Named Pipe transport errors during a user action into plain English.
+pub fn translate_transport_error(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::NotFound => {
+            "Couldn't reach the OpenWinCache service. Make sure the service is running and try again."
+                .into()
+        }
+        io::ErrorKind::PermissionDenied => {
+            "Permission denied while contacting the OpenWinCache service. Try running OpenWinCache as an administrator."
+                .into()
+        }
+        io::ErrorKind::TimedOut => {
+            "The OpenWinCache service is taking longer than expected to respond. Please try again in a moment."
+                .into()
+        }
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset => {
+            "The connection to the OpenWinCache service was interrupted. Please try again.".into()
+        }
+        _ => {
+            let lower = err.to_string().to_ascii_lowercase();
+            if is_access_denied(&lower) {
+                "Permission denied while contacting the OpenWinCache service. Try running OpenWinCache as an administrator."
+                    .into()
+            } else if lower.contains("os error 2") || lower.contains("cannot find") {
+                "Couldn't reach the OpenWinCache service. Make sure the service is running and try again."
+                    .into()
+            } else {
+                "Lost connection to the OpenWinCache service. Make sure it's running and try again."
+                    .into()
+            }
+        }
+    }
+}
+
+/// Translates Named Pipe polling errors while disconnected.
+/// Returns `(is_error, friendly_message)` so a normal "service not started yet" state is shown
+/// as informational rather than a critical error.
+pub fn translate_disconnect_error(err: &io::Error) -> (bool, String) {
+    match err.kind() {
+        io::ErrorKind::NotFound => (
+            false,
+            "The OpenWinCache service isn't running yet. Start the service or try the sandbox mode above."
+                .into(),
+        ),
+        io::ErrorKind::PermissionDenied => (
+            true,
+            "Permission denied when connecting to the OpenWinCache service. Try running as administrator."
+                .into(),
+        ),
+        io::ErrorKind::TimedOut => (
+            true,
+            "The OpenWinCache service is busy right now. Try reconnecting in a moment.".into(),
+        ),
+        _ => {
+            let lower = err.to_string().to_ascii_lowercase();
+            if lower.contains("os error 2") || lower.contains("cannot find") {
+                (
+                    false,
+                    "The OpenWinCache service isn't running yet. Start the service or try the sandbox mode above."
+                        .into(),
+                )
+            } else if is_access_denied(&lower) {
+                (
+                    true,
+                    "Permission denied when connecting to the OpenWinCache service. Try running as administrator."
+                        .into(),
+                )
+            } else {
+                (
+                    true,
+                    "Couldn't connect to the OpenWinCache service. Make sure the service is running and try again."
+                        .into(),
+                )
+            }
+        }
+    }
+}
+
+/// Translates a successful `IpcResponse::Ok` into clear, properly capitalized feedback for the UI banner.
+pub fn translate_ipc_ok(req: &IpcRequest, raw: &str) -> String {
+    match req {
+        IpcRequest::ApplySetup(_) => "Caching is now active.".into(),
+        IpcRequest::DeactivateSetup => "Caching has been stopped and your hard drive is back online.".into(),
+        IpcRequest::DeactivateWithCleanup { delete_cache_file } => {
+            if *delete_cache_file {
+                "Caching has been stopped, your hard drive is back online, and the cache file was deleted."
+                    .into()
+            } else {
+                "Caching has been stopped and your hard drive is back online.".into()
+            }
+        }
+        IpcRequest::SetProfile(p) => {
+            let name = match p {
+                WorkloadProfile::Balanced => "Balanced",
+                WorkloadProfile::GamingAndApps => "Gaming & apps",
+                WorkloadProfile::MediaAndVideo => "Media & video",
+                WorkloadProfile::Custom => "Custom",
+            };
+            format!("Workload profile switched to {name}.")
+        }
+        IpcRequest::SetPolicy(_) => "Performance settings saved.".into(),
+        IpcRequest::SetCacheMode(m) => {
+            let name = match m {
+                CacheMode::WriteBack => "Write-back",
+                CacheMode::WriteThrough => "Write-through",
+            };
+            format!("Caching mode switched to {name}.")
+        }
+        IpcRequest::AddRule(kind) => match kind {
+            CacheRuleKind::ExcludeExtension(ext) => {
+                let clean = ext.trim().trim_start_matches('.');
+                format!("Files with the .{clean} extension will now be excluded from caching.")
+            }
+            CacheRuleKind::ExcludeFolder(path) => {
+                format!("Excluded \"{path}\" from the SSD cache.")
+            }
+            CacheRuleKind::PinFolder(path) => {
+                format!("Pinned \"{path}\" to stay in the SSD cache.")
+            }
+        },
+        IpcRequest::RemoveRule(_) => "Rule removed.".into(),
+        IpcRequest::FlushDirty => "All pending writes have been saved to the hard drive.".into(),
+        IpcRequest::ResetCache => {
+            "Cache cleared. It will refill automatically as you use the drive.".into()
+        }
+        IpcRequest::ResizeCache { new_size_bytes } => {
+            let gb = (*new_size_bytes / GB_BYTES).max(1);
+            format!("Cache resized to {gb} GB.")
+        }
+        IpcRequest::TriggerPrewarm { folder } => {
+            // Supports both "Pre-warmed <blocks> blocks from ..." and legacy "prewarmed <blocks> ..."
+            let lower = raw.to_ascii_lowercase();
+            let blocks = lower
+                .strip_prefix("pre-warmed ")
+                .or_else(|| lower.strip_prefix("prewarmed "))
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok());
+            match blocks {
+                Some(0) => format!(
+                    "No new data needed to be pre-warmed for \"{folder}\". Its files may already be cached or the folder is empty."
+                ),
+                Some(_) | None => {
+                    format!("Finished pre-warming \"{folder}\". Its files are now ready in the SSD cache.")
+                }
+            }
+        }
+        IpcRequest::Shutdown => "OpenWinCache service is shutting down.".into(),
+        _ => "Changes saved.".into(),
+    }
+}
+
+pub fn friendly_sandbox_launch_error(timed_out: bool) -> String {
+    if timed_out {
+        "The virtual sandbox took too long to start. Please try again.".into()
+    } else {
+        "Couldn't start the virtual sandbox. Make sure OpenWinCache is installed properly and try again."
+            .into()
+    }
+}
+
+pub fn friendly_folder_picker_error() -> String {
+    "Couldn't open the folder browser. You can still type or paste the folder path manually.".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_disks() -> Vec<DiskInfo> {
+        vec![DiskInfo {
+            disk_number: 2,
+            model: "Games HDD".into(),
+            size_bytes: 2_000_000_000_000,
+            is_system_or_boot: false,
+            is_offline: false,
+            is_virtual: true,
+            drive_letters: vec!["D:".into()],
+            is_ssd: false,
+            bus_type: "SATA".into(),
+            serial_number: "VIRT-2".into(),
+            disk_guid: "gpt:22222222-2222-2222-2222-222222222222".into(),
+        }]
+    }
+
+    #[test]
+    fn cached_drive_resolution_priority_and_label_fallback() {
+        let disks = sample_disks();
+
+        let mut cfg = SetupConfig {
+            target_hdd_disk: 2,
+            target_hdd_label: "Disk 2 — Games HDD (F:)".into(),
+            target_drive_letters: vec!["e:".into()],
+            ..Default::default()
+        };
+        assert_eq!(cached_drive_letters(&disks, Some(&cfg)), vec!["E:"]);
+
+        cfg.target_drive_letters.clear();
+        assert_eq!(cached_drive_letters(&disks, Some(&cfg)), vec!["D:"]);
+
+        // Offline disk without drive letters falls back to label parsing
+        cfg.target_hdd_disk = 9;
+        cfg.target_hdd_label = "Disk 9 — Archive (F:, G:)".into();
+        assert_eq!(cached_drive_letters(&disks, Some(&cfg)), vec!["F:", "G:"]);
+    }
+
+    #[test]
+    fn validate_folder_enforces_cached_drive_only() {
+        let allowed = vec!["D:".into()];
+        assert_eq!(
+            validate_folder_for_cached_drive(r"d:\Games\Cyberpunk", &allowed, FolderTarget::Prewarm),
+            Ok(r"d:\Games\Cyberpunk".into())
+        );
+
+        let wrong = validate_folder_for_cached_drive(r"C:\Users\Test", &allowed, FolderTarget::Prewarm)
+            .unwrap_err();
+        assert!(wrong.contains("D:"));
+        assert!(wrong.contains("C:"));
+        assert!(!wrong.contains('['));
+
+        let rel = validate_folder_for_cached_drive("Games\\Hot", &allowed, FolderTarget::Prewarm)
+            .unwrap_err();
+        assert!(rel.contains("full folder path"));
+        assert!(rel.contains("D:\\Games"));
+
+        let no_drive = validate_folder_for_cached_drive(r"D:\Games", &[], FolderTarget::Prewarm)
+            .unwrap_err();
+        assert!(no_drive.contains("drive letter"));
+    }
+
+    #[test]
+    fn ipc_errors_never_leak_technical_codes_or_raw_messages() {
+        let allowed = vec!["D:".into()];
+        let cases = vec![
+            ("prewarm_error", "folder not resolvable in this mode"),
+            ("prewarm_sandbox_unsupported", "folder pre-warming is not available in sandbox mode"),
+            ("prewarm_wrong_drive", "folder on C: is not on cached drive (D:)"),
+            ("prewarm_invalid_path", "invalid folder path"),
+            ("prewarm_not_found", "The system cannot find the path specified. (os error 3)"),
+            ("prewarm_not_a_directory", "path is not a folder"),
+            ("setup_error", "free-space guardrail: 100 bytes free, need 200 + 300 reserved"),
+            ("setup_error", "PhysicalDrive0 is protected (OS/boot/pagefile); refusing"),
+            ("setup_error", "The process cannot access the file because it is being used by another process. (os error 32)"),
+            ("access_denied", "administrator privileges required"),
+            ("resize_error", "dedicated partition cache size is fixed to the partition size"),
+            ("unknown_code_xyz", "raw internal panic detail os error 99"),
+        ];
+
+        for (code, raw) in cases {
+            let msg = translate_ipc_error(code, raw, &allowed);
+            assert!(!msg.is_empty());
+            assert!(!msg.contains('['), "leaked bracketed code in: {msg}");
+            assert!(!msg.contains("os error"), "leaked os error in: {msg}");
+            assert!(!msg.contains("PhysicalDrive"), "leaked device path in: {msg}");
+            assert!(!msg.contains("prewarm_error"), "leaked code name in: {msg}");
+            assert!(!msg.contains("folder not resolvable"), "leaked raw backend message in: {msg}");
+        }
+
+        // Verify specific helpful content
+        let wrong = translate_ipc_error(
+            "prewarm_wrong_drive",
+            "folder on C: is not on cached drive (D:)",
+            &allowed,
+        );
+        assert!(wrong.contains("D:"));
+        assert!(wrong.contains("C:"));
+
+        let sandbox = translate_ipc_error("prewarm_error", "folder not resolvable in this mode", &allowed);
+        assert!(sandbox.to_ascii_lowercase().contains("sandbox"));
+    }
+
+    #[test]
+    fn transport_and_disconnect_errors_are_non_technical() {
+        let not_found = io::Error::new(io::ErrorKind::NotFound, r"\\.\pipe\openwincache (os error 2)");
+        let (is_err, disc_msg) = translate_disconnect_error(&not_found);
+        assert!(!is_err);
+        assert!(!disc_msg.contains("pipe"));
+        assert!(!disc_msg.contains("os error"));
+
+        let act_msg = translate_transport_error(&not_found);
+        assert!(!act_msg.contains("pipe"));
+        assert!(!act_msg.contains("os error"));
+    }
+
+    #[test]
+    fn all_success_notifications_are_properly_capitalized_and_friendly() {
+        let requests: Vec<(IpcRequest, &str)> = vec![
+            (IpcRequest::ApplySetup(SetupConfig::default()), "OpenWinCache active on iSCSI 127.0.0.1:3260"),
+            (IpcRequest::DeactivateSetup, "OpenWinCache deactivated."),
+            (IpcRequest::SetProfile(WorkloadProfile::Balanced), "profile set to Balanced"),
+            (IpcRequest::SetProfile(WorkloadProfile::GamingAndApps), "profile set to GamingAndApps"),
+            (IpcRequest::SetProfile(WorkloadProfile::MediaAndVideo), "profile set to MediaAndVideo"),
+            (IpcRequest::SetPolicy(Default::default()), "policy applied (profile: Custom)"),
+            (IpcRequest::SetCacheMode(CacheMode::WriteBack), "cache mode set to WriteBack"),
+            (IpcRequest::SetCacheMode(CacheMode::WriteThrough), "cache mode set to WriteThrough"),
+            (IpcRequest::AddRule(CacheRuleKind::ExcludeExtension(".mkv".into())), "added rule id=1"),
+            (IpcRequest::AddRule(CacheRuleKind::ExcludeFolder(r"D:\Temp".into())), "added rule id=2"),
+            (IpcRequest::AddRule(CacheRuleKind::PinFolder(r"D:\Games".into())), "added rule id=3"),
+            (IpcRequest::RemoveRule(1), "removed rule 1"),
+            (IpcRequest::FlushDirty, "flushed all dirty blocks"),
+            (IpcRequest::ResetCache, "cache reset"),
+            (IpcRequest::ResizeCache { new_size_bytes: 32 * GB_BYTES }, "OpenWinCache active"),
+            (IpcRequest::TriggerPrewarm { folder: r"D:\Games".into() }, "Pre-warmed 0 blocks from D:\\Games."),
+            (IpcRequest::TriggerPrewarm { folder: r"D:\Games".into() }, "Pre-warmed 42 blocks from D:\\Games."),
+        ];
+
+        for (req, raw) in requests {
+            let msg = translate_ipc_ok(&req, raw);
+            let first = msg.chars().next().expect("non-empty notification");
+            assert!(first.is_ascii_uppercase(), "notification must start capitalized: {msg}");
+            assert!(msg.ends_with('.'), "notification must end with period: {msg}");
+            assert!(!msg.contains("GamingAndApps"), "leaked enum name: {msg}");
+            assert!(!msg.contains("MediaAndVideo"), "leaked enum name: {msg}");
+            assert!(!msg.contains("WriteBack"), "leaked enum name: {msg}");
+            assert!(!msg.contains("WriteThrough"), "leaked enum name: {msg}");
+            assert!(!msg.contains("id="), "leaked internal id: {msg}");
+        }
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "openwincache-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "openwincache-ui"
+path = "src/main.rs"
+
+[dependencies]
+openwincache-protocol.workspace = true
+clap.workspace = true
+parking_lot.workspace = true
+slint = { version = "1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "software-renderer-path"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+# On MSVC Windows builds, enable Skia (software surface) so Slint uses native Windows DirectWrite text rendering
+# without pulling in wgpu-30 (which conflicts with workspace windows = "0.58").
+[target.'cfg(target_env = "msvc")'.dependencies]
+slint = { version = "1", default-features = false, features = ["renderer-skia-software"] }
+
+[build-dependencies]
+slint-build = "1"

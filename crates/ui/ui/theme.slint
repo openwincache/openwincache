@@ -1,0 +1,88 @@
+import { Palette } from "std-widgets.slint";
+
+// Windows 11 Fluent Design tokens (WinUI 3 / Settings app).
+// Colours follow the system light/dark mode; the accent follows the
+// Windows accent colour via the Fluent style Palette.
+export global Theme {
+    out property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
+
+    // ── Typography (Segoe UI type ramp) ─────────────────────────────
+    out property <string> ui-font: "Segoe UI";
+    out property <string> mono-font: "Consolas";
+    out property <length> type-caption: 12px;
+    out property <length> type-body: 14px;
+    out property <length> type-subtitle: 20px;
+    out property <length> type-title: 28px;
+
+    // ── Geometry ────────────────────────────────────────────────────
+    out property <length> radius-control: 4px;
+    out property <length> radius-card: 6px;
+    out property <length> radius-overlay: 8px;
+    out property <length> page-padding: 36px;
+    out property <length> card-gap: 4px;
+
+    // ── Layout rhythm (4px grid). Every card uses these, nothing ad hoc.
+    // line-box: height of a card's first text line. Leading glyphs
+    // (radio, icon, step number, status icon) and tags are centred inside
+    // a box of this height so they always line up with the title.
+    out property <length> line-box: 20px;
+    out property <length> icon-size: 20px;      // icon beside a title + description block (settings rows)
+    out property <length> inline-icon-size: 16px; // icon beside ONE line of 14px text (Fluent pairing)
+    out property <length> nav-icon-size: inline-icon-size;
+    out property <length> card-pad: 16px;       // padding inside cards (all sides)
+    out property <length> card-pad-lg: 20px;    // padding inside hero cards
+    out property <length> card-min-height: 68px;
+    out property <length> leading-gap: 16px;    // leading glyph → next glyph/text
+    out property <length> inline-gap: 8px;      // title → tag, between trailing controls
+    out property <length> text-gap: 2px;        // title → description
+    out property <length> block-gap: 8px;       // description → extra content
+    out property <length> tag-height: 20px;
+    out property <length> option-tile-size: 40px; // trailing icon tile on option cards
+
+    // ── Surfaces (Mica base + layered cards) ────────────────────────
+    out property <color> canvas: is-dark ? #202020 : #F3F3F3;
+    out property <color> pane: is-dark ? #202020 : #F3F3F3;
+    out property <color> card: is-dark ? #2B2B2B : #FBFBFB;
+    out property <color> card-hover: is-dark ? #323232 : #F6F6F6;
+    out property <color> card-pressed: is-dark ? #272727 : #F0F0F0;
+    out property <color> card-stroke: is-dark ? #1D1D1D : #E5E5E5;
+    out property <color> card-inset: is-dark ? #262626 : #F7F7F7;
+    out property <color> footer: is-dark ? #1C1C1C : #EBEBEB;
+    out property <color> divider: is-dark ? #3A3A3A : #E5E5E5;
+
+    out property <color> subtle-hover: is-dark ? #FFFFFF0F : #0000000A;
+    out property <color> subtle-pressed: is-dark ? #FFFFFF0A : #00000006;
+    out property <color> nav-selected: is-dark ? #FFFFFF0F : #0000000A;
+
+    out property <color> control-strong-stroke: is-dark ? #FFFFFF8B : #00000072;
+    out property <color> control-track: is-dark ? #FFFFFF29 : #00000029;
+    out property <color> control-alt: is-dark ? #0000001A : #00000005;
+
+    // ── Text ────────────────────────────────────────────────────────
+    out property <color> text-primary: is-dark ? #FFFFFF : #1A1A1A;
+    out property <color> text-secondary: is-dark ? #C5C5C5 : #5D5D5D;
+    out property <color> text-tertiary: is-dark ? #9A9A9A : #8A8A8A;
+    out property <color> text-disabled: is-dark ? #FFFFFF5D : #0000005C;
+
+    // Back-compat aliases
+    out property <color> text-muted: text-tertiary;
+
+    // ── Accent (follows Windows accent colour) ──────────────────────
+    out property <brush> accent: Palette.accent-background;
+    out property <brush> accent-fg: Palette.accent-foreground;
+    out property <brush> accent-soft: Palette.accent-background.with-alpha(is-dark ? 0.16 : 0.10);
+    out property <brush> accent-text: is-dark ? Palette.accent-background : Palette.accent-background.darker(0.15);
+
+    // ── Status (InfoBar / badges) ───────────────────────────────────
+    out property <color> success: is-dark ? #6CCB5F : #0F7B0F;
+    out property <color> success-bg: is-dark ? #393D1B : #DFF6DD;
+    out property <color> caution: is-dark ? #FCE100 : #9D5D00;
+    out property <color> caution-bg: is-dark ? #433519 : #FFF4CE;
+    out property <color> critical: is-dark ? #FF99A4 : #C42B1C;
+    out property <color> critical-bg: is-dark ? #442726 : #FDE7E9;
+    out property <color> neutral-bg: is-dark ? #FFFFFF0F : #0000000A;
+    out property <color> on-status: is-dark ? #000000 : #FFFFFF;
+
+    // Window elevation shadow for selected/flyout surfaces
+    out property <color> shadow: is-dark ? #00000042 : #00000024;
+}
