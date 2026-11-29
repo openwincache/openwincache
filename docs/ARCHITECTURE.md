@@ -28,7 +28,8 @@ openwincache/
 │   │               # RuleEngine, VirtualDisk/VirtualCacheStore, IOCP/Windows backends, iSCSI stack
 │   ├── service/    # openwincache-svc.exe  (headless service, SCM + MSiSCSI + Sandbox; zero GUI deps)
 │   ├── cli/        # openwincache-cli.exe  (IPC control, iSCSI test, benchmarks, crash-fuzz, recovery)
-│   └── ui/         # openwincache-ui.exe   (Slint Fluent 2 dashboard; optional at runtime)
+│   ├── ui/         # openwincache-ui.exe   (Slint Fluent 2 dashboard; optional at runtime)
+│   └── tray/       # openwincache-tray.exe (raw Win32 notification-area icon; ~1-3 MB RAM)
 ├── docs/           # Technical architecture and testing guides
 └── scripts/        # Dev setup, sandbox runner, and manual production SCM scripts
 ```
@@ -48,6 +49,9 @@ App / Game reads D:
 
 ### Process & Privilege Split
 - **Service and UI are separate processes.** Closing `openwincache-ui.exe` exits the GPU window completely.
+- **Tray icon (`openwincache-tray.exe`):** a tiny per-user process (one hidden window + one thread polling the SCM state and two read-only IPC requests every 3 s) that shows whether caching is active. Click opens/raises the UI; the menu toggles *Start with Windows* (`HKCU\...\Run`, honoring Task Manager's StartupApproved flag) and *Exit OpenWinCache*, which signals the UI to close and then stops the service through the SCM (a normal stop: pending writes are flushed first).
+- **Service lifecycle from the desktop:** the UI (single instance, `Local\OpenWinCache.UI`) starts the `OpenWinCache` service automatically when it is stopped (after *Exit*, or after it was ended in Task Manager and SCM recovery did not restart it), showing a "Starting OpenWinCache…" screen instead of asking the user. The installer grants Interactive Users start/stop/query rights on the service DACL so neither the tray nor the UI needs UAC for this; older installs fall back to a UAC-elevated `openwincache-cli service start|stop`. `--sandbox` is developer-only and never shown to end users.
+- **UI ↔ tray coordination (`protocol::instance`):** named mutexes/events created with an Authenticated-Users DACL and a low integrity label, so the unelevated tray can raise or close an elevated UI.
 - **Privilege split:** read-only IPC requests (`Ping`, `GetTelemetry`, `GetPolicy`, `ListRules`, `ListDisks`, `GetStatus`) work without UAC elevation. Mutating requests check `ImpersonateNamedPipeClient` + `TokenElevation` in `Production` mode (bypassed in `Sandbox` mode).
 
 ---
@@ -120,7 +124,8 @@ App / Game reads D:
 
 - **RFC 3720 Target (`crates/engine/src/iscsi/`):** Supports Discovery (`SendTargets=All`) and Normal sessions, Immediate Data + R2T/Data-Out writes, multi-PDU Data-In reads, NOP-Out/In keepalives, and Logout.
 - **SCSI SBC-3/SPC-4 (`scsi.rs`):** `TEST UNIT READY`, `REQUEST SENSE`, `INQUIRY` (standard + VPD `0x00`, `0x80`, `0x83`, `0xB0`), `REPORT LUNS`, `MODE SENSE (6)/(10)` (Caching Page `0x08`), `START STOP UNIT`, `READ CAPACITY (10)/(16)`, `READ/WRITE (6)/(10)/(16)` with `FUA`, `VERIFY (10)`, and `SYNCHRONIZE CACHE (10)/(16)`.
-- **SCM & Power (`scm.rs`, `msiscsi.rs`):** Handles `SERVICE_CONTROL_PRESHUTDOWN`, `SERVICE_CONTROL_STOP`, and `SERVICE_CONTROL_POWEREVENT` (`PBT_APMSUSPEND` pauses flusher & drains dirty journal; `PBT_APMRESUMEAUTOMATIC` resumes). Dynamically loads `iscsidsc.dll` (`AddIScsiStaticTargetW`, `LoginIScsiTargetW`, `LogoutIScsiTarget`, `RemoveIScsiStaticTargetW`).
+- **SCM & Power (`scm.rs`, `msiscsi.rs`):** Handles `SERVICE_CONTROL_PRESHUTDOWN`, `SERVICE_CONTROL_STOP`, and `SERVICE_CONTROL_POWEREVENT` (`PBT_APMSUSPEND` pauses flusher & drains dirty journal; `PBT_APMRESUMEAUTOMATIC` resumes). Dynamically loads `iscsidsc.dll` (`AddIScsiStaticTargetW`, `LoginIScsiTargetW`, `LogoutIScsiTarget`, `RemoveIScsiStaticTargetW`). Before logging out of the loopback session on stop, the service `FlushFileBuffers` each cached volume so NTFS data/metadata still in the Windows cache reaches the engine even on a forced teardown.
+- **Installer (`installer/openwincache.iss`):** upgrade/uninstall close the tray + UI, pin the service stopped (no SCM recovery restarts, demand start) and stop it with a single `openwincache-cli service stop --timeout 300` behind a marquee page (Inno pumps messages during `Exec`, so the wizard never freezes); post-install restores `start= auto`, crash-restart recovery actions, and the service DACL, then starts the tray as the signed-in user.
 
 ---
 

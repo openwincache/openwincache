@@ -1,7 +1,7 @@
 ﻿[workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/engine", "crates/service", "crates/cli", "crates/ui", "xtask"]
-default-members = ["crates/protocol", "crates/engine", "crates/service", "crates/cli", "crates/ui"]
+members = ["crates/protocol", "crates/engine", "crates/service", "crates/cli", "crates/ui", "crates/tray", "xtask"]
+default-members = ["crates/protocol", "crates/engine", "crates/service", "crates/cli", "crates/ui", "crates/tray"]
 
 [workspace.package]
 edition = "2021"

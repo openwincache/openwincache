@@ -20,7 +20,9 @@ Read this before modifying or running code in `openwincache`.
   - `iscsi/`: RFC 3720 target (`target.rs`, `scsi.rs`, `pdu.rs`) and test initiator (`initiator.rs`).
 - `crates/service` (`openwincache-svc`): Headless service binary (**must keep zero GUI dependencies**).
 - `crates/cli` (`openwincache-cli`): IPC CLI, `sandbox`, `iscsi-test`, `bench`, `crash-fuzz`, and gated `recover`.
-- `crates/ui` (`openwincache-ui`): Optional Slint Fluent 2 desktop UI (`ui/app.slint`, `src/main.rs`).
+- `crates/ui` (`openwincache-ui`): Optional Slint Fluent 2 desktop UI (`ui/app.slint`, `src/main.rs`). Production mode is single-instance and auto-starts the service; `--sandbox` is dev-only.
+- `crates/tray` (`openwincache-tray`): Raw Win32 notification-area icon (status, open UI, Start with Windows, Exit = stop service). No GUI framework.
+- `crates/protocol/src/svcctl.rs` / `instance.rs`: SCM start/stop/query client and UI↔tray named mutex/events.
 - `docs/ARCHITECTURE.md`: Full technical architecture and design specs.
 - `docs/TESTING.md`: Sandbox, benchmark, and crash-fuzz instructions.
 
@@ -43,7 +45,7 @@ cargo test-all
 ```
 
 Cargo `xtask` aliases (defined in `.cargo/config.toml`):
-- `cargo dev` — Builds debug service + UI, launches the virtual sandbox + UI, and shuts down cleanly on UI close.
+- `cargo dev` — Builds debug service + UI, launches the virtual sandbox + UI (`--no-tray`), and shuts down cleanly on UI close.
 - `cargo app -- --physical-disk <N> --cache-file <path>` — Builds release binaries and runs the real Windows Service + UI end-user workflow (Admin VM/prod shell only; installs a temporary `OpenWinCache` Windows Service and stops/deletes it + restores the disk Online on exit).
 - `cargo test-all` — Runs `cargo test --workspace` plus live sandbox CLI `status`, `iscsi-test`, `bench`, and 200-iter `crash-fuzz`.
 - `cargo dist` — Builds release `.exe` binaries into `target\release\`.
@@ -60,3 +62,4 @@ When editing the engine or IPC layers, preserve these invariants:
 - **Clean shutdown (`engine.rs`):** Stop `TrickleFlusher` first, clear `promo_tx` (shared `Arc<Mutex<Option<SyncSender>>>` so `promo_thread` unblocks immediately), `flush_all_dirty()`, persist `FrequencySketch`, then write `FLAG_CLEAN_SHUTDOWN` superblock.
 - **Named Pipe shutdown (`pipe.rs`):** All overlapped server reads/writes/accepts wait on `[io_event, shutdown_event]` so `PipeServer::shutdown()` never hangs.
 - **Privilege split:** Keep `openwincache-svc` completely free of GUI crates; keep `allow_physical_access()` off by default.
+- **Desktop processes never fight the installer:** the tray only starts the service on an explicit user click, and must signal the UI to exit *before* stopping the service (an open UI auto-starts a stopped service). Dev tooling launches the UI with `--no-tray`; never write the HKCU Run value from tests.

@@ -37,6 +37,13 @@ struct Cli {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ServiceAction {
+    Status,
+    Start,
+    Stop,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum ProfileArg {
     Balanced,
     Gaming,
@@ -123,6 +130,15 @@ enum Cmd {
     },
     Disks,
     Shutdown,
+    /// Query, start, or stop the installed OpenWinCache Windows Service via the SCM
+    /// (waits for the requested state; stop flushes pending writes first)
+    Service {
+        #[arg(value_enum)]
+        action: ServiceAction,
+        /// Seconds to wait for the service to reach the requested state
+        #[arg(long, default_value_t = 180)]
+        timeout: u64,
+    },
     /// End-to-end RFC 3720 loopback iSCSI verification (Discovery + Login + SCSI R/W/FUA/Sync)
     IscsiTest {
         #[arg(long, default_value = "127.0.0.1:13260")]
@@ -237,6 +253,48 @@ fn print_telemetry(t: &openwincache_protocol::TelemetrySnapshot) {
         t.sequential_bypasses,
         t.uptime_secs,
     );
+}
+
+/// Exit codes: 0 = requested state reached, 1 = error, 2 = timed out, 3 = service not installed
+/// (`status` exits 0 whenever the query itself succeeds). Used by the installer.
+fn run_service_action(action: ServiceAction, timeout: Duration) -> Result<()> {
+    use openwincache_protocol::svcctl::{self, ServiceState, SERVICE_NAME};
+    let state = svcctl::query(SERVICE_NAME)?;
+    match action {
+        ServiceAction::Status => {
+            println!("{SERVICE_NAME}: {}", state.label());
+            return Ok(());
+        }
+        ServiceAction::Start => {
+            if state == ServiceState::NotInstalled {
+                eprintln!("{SERVICE_NAME} service is not installed");
+                std::process::exit(3);
+            }
+            if state == ServiceState::StopPending {
+                svcctl::wait_until(SERVICE_NAME, timeout, |s| s != ServiceState::StopPending)?;
+            }
+            svcctl::start(SERVICE_NAME)?;
+            let st = svcctl::wait_until(SERVICE_NAME, timeout, |s| {
+                matches!(s, ServiceState::Running | ServiceState::Stopped)
+            })?;
+            println!("{SERVICE_NAME}: {}", st.label());
+            if st != ServiceState::Running {
+                std::process::exit(2);
+            }
+        }
+        ServiceAction::Stop => {
+            if state == ServiceState::NotInstalled {
+                println!("{SERVICE_NAME}: not installed");
+                return Ok(());
+            }
+            let st = svcctl::stop_and_wait(SERVICE_NAME, timeout)?;
+            println!("{SERVICE_NAME}: {}", st.label());
+            if !matches!(st, ServiceState::Stopped | ServiceState::NotInstalled) {
+                std::process::exit(2);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -452,6 +510,7 @@ fn main() -> Result<()> {
                 println!("{m}");
             }
         }
+        Cmd::Service { action, timeout } => run_service_action(action, Duration::from_secs(timeout))?,
         Cmd::IscsiTest { addr } => run_iscsi_test(addr)?,
         Cmd::Bench { addr, workload } => run_bench(addr, workload)?,
         Cmd::CrashFuzz { iterations, hdd_mb, cache_mb } => run_crash_fuzz(iterations, hdd_mb, cache_mb)?,

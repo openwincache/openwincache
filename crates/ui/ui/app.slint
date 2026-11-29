@@ -106,7 +106,6 @@ export component AppWindow inherits Window {
     in-out property <int> decay-gb: 64;
 
     // Callbacks to Rust backend
-    callback launch-sandbox();
     callback refresh-now();
     callback select-volume(string, int, int, int, int);
     callback select-partition(int, int, int);
@@ -147,14 +146,13 @@ export component AppWindow inherits Window {
         triggered => { root.status-visible = false; }
     }
 
-    // 1. Welcome / not connected
+    // 1. Connecting / starting the service (or why it can't)
     if !root.connected : DisconnectedView {
         width: root.width;
         height: root.height;
         status-message: root.show-status ? root.status-message : "";
         status-severity: root.status-severity;
         busy: root.sandbox-launching;
-        launch-sandbox => { root.launch-sandbox(); }
         reconnect => { root.refresh-now(); }
     }
 

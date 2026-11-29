@@ -465,7 +465,7 @@ pub fn translate_disconnect_error(err: &io::Error) -> (bool, String) {
     match err.kind() {
         io::ErrorKind::NotFound => (
             false,
-            "The OpenWinCache service isn't running yet. Start the service or try the sandbox mode above."
+            "Waiting for the OpenWinCache service to start…"
                 .into(),
         ),
         io::ErrorKind::PermissionDenied => (
@@ -482,7 +482,7 @@ pub fn translate_disconnect_error(err: &io::Error) -> (bool, String) {
             if lower.contains("os error 2") || lower.contains("cannot find") {
                 (
                     false,
-                    "The OpenWinCache service isn't running yet. Start the service or try the sandbox mode above."
+                    "Waiting for the OpenWinCache service to start…"
                         .into(),
                 )
             } else if is_access_denied(&lower) {

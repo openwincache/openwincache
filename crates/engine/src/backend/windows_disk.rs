@@ -767,6 +767,20 @@ pub fn set_disk_offline(disk_number: u32, offline: bool) -> io::Result<()> {
     Err(last_err.unwrap_or_else(|| io::Error::other("failed to change disk offline state")))
 }
 
+/// Flushes NTFS data + metadata of the mounted volume `letter` (e.g. `"D:"`) to its disk.
+///
+/// Called before the loopback iSCSI session is torn down so anything Windows still holds in its
+/// file-system cache reaches the cache engine (and from there the HDD) while the disk exists.
+/// Volume flushes never touch a `PhysicalDrive` directly.
+pub fn flush_volume(letter: &str) -> io::Result<()> {
+    let l = letter.trim().trim_end_matches('\\');
+    if l.len() != 2 || !l.ends_with(':') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad drive letter {letter:?}")));
+    }
+    let h = OwnedHandle(open_rw_meta(&format!(r"\\.\{l}"))?);
+    unsafe { FlushFileBuffers(h.0) }.map_err(werr)
+}
+
 fn open_rw_meta(path: &str) -> io::Result<HANDLE> {
     let w = wide(path);
     unsafe {

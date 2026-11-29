@@ -13,71 +13,71 @@ export component DisconnectedView inherits Rectangle {
     in property <string> status-message;
     in property <string> status-severity: "info";
     in property <bool> busy: false;
-    callback launch-sandbox();
     callback reconnect();
 
     property <bool> is-error: root.status-severity == "critical";
 
     background: Theme.canvas;
 
-    ScrollView {
-        VerticalLayout {
+    VerticalLayout {
+        alignment: center;
+        padding: 40px;
+
+        HorizontalLayout {
             alignment: center;
-            padding: 40px;
 
-            HorizontalLayout {
-                alignment: center;
+            VerticalLayout {
+                width: 480px;
+                spacing: Theme.card-gap;
 
-                VerticalLayout {
-                    width: 560px;
-                    spacing: Theme.card-gap;
+                HorizontalLayout {
+                    alignment: center;
+                    AppLogo { size: 64px; }
+                }
+                Rectangle { height: 12px; }
+                Text {
+                    text: "OpenWinCache";
+                    font-size: Theme.type-title;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
 
+                if !root.is-error : VerticalLayout {
+                    spacing: 16px;
+                    padding-top: 12px;
                     HorizontalLayout {
-                        alignment: start;
-                        AppLogo { size: 56px; }
-                    }
-                    Rectangle { height: 16px; }
-                    Text {
-                        text: "Welcome to OpenWinCache";
-                        font-size: Theme.type-title;
-                        font-weight: 600;
-                        color: Theme.text-primary;
-                    }
-                    Text {
-                        text: "Speed up a slower hard drive by using spare space on your SSD as a smart cache. Your hard drive stays a normal NTFS drive, and no kernel drivers are installed.";
-                        font-size: Theme.type-body;
-                        color: Theme.text-secondary;
-                        wrap: word-wrap;
-                    }
-
-                    SectionHeader { text: "Get started"; padding-top: 28px; }
-
-                    SettingsCard {
-                        icon: @image-url("icons/shield-check.svg");
-                        title: root.busy ? "Starting the sandbox…" : "Try it in a safe sandbox";
-                        description: "Runs with virtual drives only. No real disks are touched, and no admin rights are needed.";
-                        clickable: !root.busy;
-                        clicked => { root.launch-sandbox(); }
-                        if root.busy : Spinner {
-                            width: 20px;
-                            height: 20px;
+                        alignment: center;
+                        Spinner {
+                            width: 28px;
+                            height: 28px;
                             indeterminate: true;
                         }
                     }
-                    SettingsCard {
-                        icon: @image-url("icons/link.svg");
-                        title: "Connect to the OpenWinCache service";
-                        description: "Use this if the OpenWinCache service is already installed and running on this PC.";
-                        clickable: !root.busy;
-                        clicked => { root.reconnect(); }
+                    Text {
+                        text: root.status-message != "" ? root.status-message : "Connecting to OpenWinCache…";
+                        font-size: Theme.type-body;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
                     }
+                }
 
-                    if root.status-message != "" : VerticalLayout {
-                        padding-top: 12px;
-                        InfoBar {
-                            severity: root.is-error ? "critical" : "info";
-                            title: root.is-error ? "Couldn't connect" : "";
-                            message: root.status-message;
+                if root.is-error : VerticalLayout {
+                    spacing: 16px;
+                    padding-top: 12px;
+                    InfoBar {
+                        severity: "critical";
+                        title: "OpenWinCache isn't running";
+                        message: root.status-message;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Try again";
+                            primary: true;
+                            enabled: !root.busy;
+                            clicked => { root.reconnect(); }
                         }
                     }
                 }

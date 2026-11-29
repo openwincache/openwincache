@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod instance;
 pub mod pipe;
+pub mod svcctl;
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\openwincache";
 pub const SANDBOX_PIPE_NAME: &str = r"\\.\pipe\openwincache-sandbox";

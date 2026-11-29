@@ -2,6 +2,11 @@
 //! `openwincache-ui`: Windows 11 Fluent 2 desktop wizard & dashboard.
 //! Connects over Named Pipe while open; exiting closes the window, frees all GPU resources,
 //! and cleanly terminates any UI-launched virtual sandbox child process.
+//!
+//! In production (the default) the UI is single-instance, makes sure the `openwincache-tray`
+//! icon is running, and automatically starts the `OpenWinCache` Windows Service if it is stopped
+//! (e.g. after "Exit" from the tray or after it was ended from Task Manager). `--sandbox` is a
+//! developer-only mode that launches/attaches to a virtual sandbox service instead.
 
 mod elevation;
 mod errors;
@@ -10,7 +15,7 @@ mod folder_picker;
 use clap::Parser;
 use errors::FolderTarget;
 use openwincache_protocol::{
-    pipe, CacheBackendKind, CacheMode, CacheRule, CacheRuleKind, DiskInfo, EnginePolicy,
+    instance, pipe, svcctl, CacheBackendKind, CacheMode, CacheRule, CacheRuleKind, DiskInfo, EnginePolicy,
     IpcRequest, IpcResponse, PartitionInfo, PrewarmPhase, PrewarmStatus, ServiceMode, SetupConfig,
     SetupState, TelemetrySnapshot, VolumeInfo, WorkloadProfile, DEFAULT_ISCSI_PORT,
     DEFAULT_PIPE_NAME, SANDBOX_PIPE_NAME,
@@ -48,6 +53,9 @@ struct Args {
     snapshot_height: Option<u32>,
     #[arg(long, hide = true)]
     no_auto_elevate: bool,
+    /// Don't launch the notification-area icon (used by dev tooling).
+    #[arg(long, hide = true)]
+    no_tray: bool,
 }
 
 enum UiCmd {
@@ -108,6 +116,10 @@ enum PollMsg {
     },
     SandboxLaunchDone {
         ok: bool,
+        message: String,
+    },
+    /// The service is stopped and this (unelevated) user may not start it: relaunch elevated.
+    NeedsElevation {
         message: String,
     },
 }
@@ -208,20 +220,258 @@ fn find_service_exe() -> PathBuf {
     PathBuf::from("openwincache-svc.exe")
 }
 
+fn sibling_exe(name: &str) -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let p = dir.join(name);
+    p.exists().then_some(p)
+}
+
+/// A second launch (Start menu, desktop shortcut, tray) just raises the running window.
+fn raise_existing_instance() {
+    #[cfg(windows)]
+    unsafe {
+        // ASFW_ANY: we were just launched by the user, so we may hand foreground rights over.
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX);
+    }
+    instance::signal(instance::UI_SHOW_EVENT);
+}
+
+/// Starts the notification-area icon if it isn't running (it is single-instance itself).
+fn ensure_tray_running() {
+    if instance::instance_exists(instance::TRAY_MUTEX) {
+        return;
+    }
+    if let Some(tray) = sibling_exe("openwincache-tray.exe") {
+        if let Err(e) = Command::new(&tray).spawn() {
+            eprintln!("[openwincache-ui] Failed to start {}: {e}", tray.display());
+        }
+    }
+}
+
+/// Restores and focuses this process's top-level window.
+fn bring_to_front(a: &AppWindow) {
+    let _ = a.window().show();
+    a.window().set_minimized(false);
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumThreadWindows, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+            SW_RESTORE,
+        };
+        unsafe extern "system" fn first_visible(hwnd: HWND, out: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd).as_bool() {
+                *(out.0 as *mut isize) = hwnd.0 as isize;
+                return false.into();
+            }
+            true.into()
+        }
+        let mut found: isize = 0;
+        let _ = EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(first_visible),
+            LPARAM(&mut found as *mut isize as isize),
+        );
+        if found != 0 {
+            let hwnd = HWND(found as *mut std::ffi::c_void);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// Listens for the tray's / a second launch's "show" request and the tray's "exit" request.
+fn spawn_instance_signal_listener(weak: slint::Weak<AppWindow>, closing: Arc<AtomicBool>) {
+    let (Ok((show, _)), Ok((exit, _))) = (
+        instance::NamedEvent::create(instance::UI_SHOW_EVENT),
+        instance::NamedEvent::create(instance::UI_EXIT_EVENT),
+    ) else {
+        eprintln!("[openwincache-ui] Could not create instance events; tray integration disabled");
+        return;
+    };
+    // Ignore stale signals from before this process started.
+    show.reset();
+    exit.reset();
+    let _ = std::thread::Builder::new().name("owc-ui-instance".into()).spawn(move || {
+        while !closing.load(Ordering::Relaxed) {
+            if exit.wait(Duration::from_millis(200)) {
+                // Tray "Exit OpenWinCache": close now so we don't restart the service it stops.
+                closing.store(true, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(|| {
+                    let _ = slint::quit_event_loop();
+                });
+                break;
+            }
+            if show.wait(Duration::ZERO) {
+                show.reset();
+                let w = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(a) = w.upgrade() {
+                        bring_to_front(&a);
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// Keeps the production Windows Service running while the UI is open: when the pipe is
+/// unreachable it checks the SCM and starts a stopped service (a few attempts, then a "Try again"
+/// error), so users never have to start the service by hand — including after it was stopped
+/// from the tray or ended from Task Manager.
+struct ServiceSupervisor {
+    is_elevated: bool,
+    last_start: Option<Instant>,
+    attempts: u32,
+    elevation_requested: bool,
+    /// When we started showing "starting/connecting" without reaching the service.
+    waiting_since: Option<Instant>,
+}
+
+const MAX_START_ATTEMPTS: u32 = 3;
+const START_SETTLE: Duration = Duration::from_secs(10);
+/// Startup (MSiSCSI login, journal replay) normally takes seconds; give up the spinner after this.
+const MAX_WAIT: Duration = Duration::from_secs(150);
+
+impl ServiceSupervisor {
+    fn new(is_elevated: bool) -> Self {
+        ServiceSupervisor {
+            is_elevated,
+            last_start: None,
+            attempts: 0,
+            elevation_requested: false,
+            waiting_since: None,
+        }
+    }
+
+    /// "Try again" from the UI.
+    fn reset(&mut self) {
+        self.last_start = None;
+        self.attempts = 0;
+        self.elevation_requested = false;
+        self.waiting_since = None;
+    }
+
+    fn on_connected(&mut self) {
+        self.last_start = None;
+        self.attempts = 0;
+        self.waiting_since = None;
+    }
+
+    fn progress_msg(&mut self, msg: &str) -> Option<PollMsg> {
+        let since = *self.waiting_since.get_or_insert_with(Instant::now);
+        if since.elapsed() > MAX_WAIT {
+            return Self::error(
+                "OpenWinCache is taking unusually long to start. It may still be preparing your drive:                  choose Try again in a minute, or restart your PC if this keeps happening.",
+            );
+        }
+        Some(PollMsg::Disconnected { is_error: false, message: msg.into() })
+    }
+
+    fn error(msg: &str) -> Option<PollMsg> {
+        Some(PollMsg::Disconnected { is_error: true, message: msg.into() })
+    }
+
+    /// Returns a replacement status message for the disconnected view (or `None` to keep the
+    /// pipe error as-is).
+    fn on_disconnected(&mut self) -> Option<PollMsg> {
+        use svcctl::ServiceState;
+        let state = match svcctl::query(svcctl::SERVICE_NAME) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[openwincache-ui] SCM query failed: {e}");
+                return None;
+            }
+        };
+        match state {
+            ServiceState::NotInstalled => Self::error(
+                "The OpenWinCache service isn't installed on this PC. Reinstall OpenWinCache to fix this.",
+            ),
+            ServiceState::StartPending => self.progress_msg("Starting OpenWinCache…"),
+            ServiceState::StopPending => self.progress_msg("OpenWinCache is finishing a restart…"),
+            ServiceState::Running | ServiceState::Other(_) => {
+                self.progress_msg("Connecting to OpenWinCache…")
+            }
+            ServiceState::Stopped => {
+                if self.last_start.is_some_and(|t| t.elapsed() < START_SETTLE) {
+                    return self.progress_msg("Starting OpenWinCache…");
+                }
+                if self.attempts >= MAX_START_ATTEMPTS {
+                    return Self::error(
+                        "OpenWinCache couldn't start its background service. Try again, or restart your PC. \
+                         Details are in %ProgramData%\\OpenWinCache\\logs.",
+                    );
+                }
+                self.last_start = Some(Instant::now());
+                self.attempts += 1;
+                match svcctl::start(svcctl::SERVICE_NAME) {
+                    Ok(()) => self.progress_msg("Starting OpenWinCache…"),
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        // Older installs don't grant users start rights on the service.
+                        self.attempts = MAX_START_ATTEMPTS;
+                        if !self.is_elevated && !self.elevation_requested {
+                            self.elevation_requested = true;
+                            Some(PollMsg::NeedsElevation {
+                                message: "OpenWinCache needs administrator permission to start its service."
+                                    .into(),
+                            })
+                        } else {
+                            Self::error(
+                                "OpenWinCache needs administrator permission to start its service. \
+                                 Choose Try again and approve the Windows prompt.",
+                            )
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[openwincache-ui] StartService failed: {e}");
+                        self.progress_msg("Starting OpenWinCache…")
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     if args.software_renderer {
         std::env::set_var("SLINT_BACKEND", "winit-software");
     }
 
-    let auto_discover = args.pipe.is_none() && !args.sandbox;
-    let initial_pipe = if let Some(p) = args.pipe {
+    let initial_pipe = if let Some(p) = args.pipe.clone() {
         p
     } else if args.sandbox {
         SANDBOX_PIPE_NAME.to_string()
     } else {
         DEFAULT_PIPE_NAME.to_string()
     };
+    // End-user mode: talk to the installed Windows Service, start it when needed, single instance.
+    let manage_service =
+        !args.sandbox && initial_pipe == DEFAULT_PIPE_NAME && args.dump_snapshot.is_none();
+
+    let _instance_guard = if manage_service {
+        // The elevated relaunch waits for its unelevated parent to exit and release the lock.
+        let wait = if args.no_auto_elevate { Duration::from_secs(15) } else { Duration::ZERO };
+        match instance::acquire_instance(instance::UI_MUTEX, wait) {
+            Ok(instance::InstanceLock::Acquired(g)) => Some(g),
+            Ok(instance::InstanceLock::AlreadyRunning) => {
+                raise_existing_instance();
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("[openwincache-ui] single-instance check failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if manage_service && !args.no_tray {
+        ensure_tray_running();
+    }
 
     let is_elevated = elevation::is_elevated();
     let allow_auto_elevate = !args.sandbox && !args.no_auto_elevate && args.dump_snapshot.is_none();
@@ -258,6 +508,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auto_elevate_attempted = Arc::new(AtomicBool::new(auto_elevate_done));
     let ui_closing = Arc::new(AtomicBool::new(false));
     let is_connected_bg = Arc::new(AtomicBool::new(false));
+    let service_retry = Arc::new(AtomicBool::new(false));
+    if manage_service {
+        spawn_instance_signal_listener(app.as_weak(), ui_closing.clone());
+    }
     let telemetry_nudge = Arc::new(Nudge::new());
     let storage_nudge = Arc::new(Nudge::new());
 
@@ -272,13 +526,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let connected_flag = is_connected_bg.clone();
         let tel_nudge = telemetry_nudge.clone();
         let st_nudge = storage_nudge.clone();
+        let retry = service_retry.clone();
         std::thread::Builder::new().name("owc-ui-telemetry".into()).spawn(move || {
             let mut was_connected = false;
+            let mut supervisor = ServiceSupervisor::new(is_elevated);
             loop {
                 if closing.load(Ordering::Relaxed) {
                     break;
                 }
-                let msg = poll_telemetry_once(&pipe_bg, auto_discover);
+                let mut msg = poll_telemetry_once(&pipe_bg);
+                if retry.swap(false, Ordering::SeqCst) {
+                    supervisor.reset();
+                }
+                if manage_service {
+                    if let PollMsg::Disconnected { .. } = msg {
+                        if let Some(m) = supervisor.on_disconnected() {
+                            msg = m;
+                        }
+                    } else {
+                        supervisor.on_connected();
+                    }
+                }
                 let mut prewarm_active = false;
                 if let PollMsg::Connected { ref telemetry, .. } = msg {
                     if let Some(ref t) = telemetry {
@@ -446,28 +714,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
     }
 
-    // Store shared state on UI callbacks
-    {
-        let tx = cmd_tx.clone();
-        let w = app.as_weak();
-        app.on_launch_sandbox(move || {
-            if let Some(a) = w.upgrade() {
-                a.set_sandbox_launching(true);
-                set_status(&a, "info", "Starting the virtual sandbox…");
-            }
-            let _ = tx.send(UiCmd::LaunchSandbox);
-        });
+    // Developer sandbox mode: attach to (or launch) the virtual sandbox service automatically.
+    if args.sandbox && args.dump_snapshot.is_none() {
+        app.set_sandbox_launching(true);
+        set_status(&app, "info", "Starting the virtual sandbox…");
+        let _ = cmd_tx.send(UiCmd::LaunchSandbox);
     }
     {
         let tel_nudge = telemetry_nudge.clone();
         let st_nudge = storage_nudge.clone();
+        let retry = service_retry.clone();
         let w = app.as_weak();
+        let tx = cmd_tx.clone();
+        let sandbox = args.sandbox;
         app.on_refresh_now(move || {
             if let Some(a) = w.upgrade() {
                 if !a.get_connected() && a.get_status_severity() == "critical" {
-                    clear_status(&a);
+                    if sandbox && !a.get_sandbox_launching() {
+                        a.set_sandbox_launching(true);
+                        set_status(&a, "info", "Starting the virtual sandbox…");
+                        let _ = tx.send(UiCmd::LaunchSandbox);
+                    } else {
+                        set_status(&a, "info", "Connecting to OpenWinCache…");
+                    }
                 }
             }
+            retry.store(true, Ordering::SeqCst);
             tel_nudge.notify();
             st_nudge.notify();
         });
@@ -1243,31 +1515,12 @@ fn disconnected_poll_msg(res: std::io::Result<IpcResponse>) -> PollMsg {
     }
 }
 
-fn poll_telemetry_once(active_pipe: &Arc<Mutex<String>>, auto_discover: bool) -> PollMsg {
-    let mut pipe_name = active_pipe.lock().clone();
+fn poll_telemetry_once(active_pipe: &Arc<Mutex<String>>) -> PollMsg {
+    let pipe_name = active_pipe.lock().clone();
     let setup = match pipe::request(&pipe_name, &IpcRequest::GetSetupState, Duration::from_secs(2))
     {
         Ok(IpcResponse::SetupState(s)) => s,
-        other => {
-            if auto_discover {
-                let alt = if pipe_name == DEFAULT_PIPE_NAME {
-                    SANDBOX_PIPE_NAME
-                } else {
-                    DEFAULT_PIPE_NAME
-                };
-                if let Ok(IpcResponse::SetupState(s)) =
-                    pipe::request(alt, &IpcRequest::GetSetupState, Duration::from_millis(500))
-                {
-                    *active_pipe.lock() = alt.to_string();
-                    pipe_name = alt.to_string();
-                    s
-                } else {
-                    return disconnected_poll_msg(other);
-                }
-            } else {
-                return disconnected_poll_msg(other);
-            }
-        }
+        other => return disconnected_poll_msg(other),
     };
 
     let (telemetry, policy, rules) = if setup.running {
@@ -1585,6 +1838,17 @@ fn prefill_wizard_from_config(a: &AppWindow, cfg: &SetupConfig, volumes: &[Volum
 
 fn apply_poll(a: &AppWindow, msg: PollMsg) {
     match msg {
+        PollMsg::NeedsElevation { message } => {
+            a.set_connected(false);
+            a.set_mode_badge("Disconnected".into());
+            set_status(a, "critical", message);
+            let elev = UI_SHARED.with(|cell| {
+                cell.borrow().as_ref().filter(|s| !s.is_elevated).map(|s| s.elevating.clone())
+            });
+            if let Some(elev) = elev {
+                spawn_relaunch_as_admin(a.as_weak(), elev);
+            }
+        }
         PollMsg::SandboxLaunchDone { ok, message } => {
             a.set_sandbox_launching(false);
             set_status(a, if ok { "success" } else { "critical" }, message);

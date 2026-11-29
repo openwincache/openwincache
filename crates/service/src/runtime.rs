@@ -6,7 +6,7 @@ use openwincache_engine::backend::virtual_dev::{
     Backing, VirtualCacheConfig, VirtualCacheStore, VirtualDisk, VirtualDiskConfig,
 };
 use openwincache_engine::backend::windows_disk::{
-    check_cache_file_free_space, list_disk_volume_mounts, list_partitions, list_physical_disks,
+    check_cache_file_free_space, flush_volume, list_disk_volume_mounts, list_partitions, list_physical_disks,
     list_volumes, match_target_hdd, physical_access_allowed, volume_partition_offset,
     CacheFileStore, DedicatedPartitionStore, PhysicalDiskBackend, DEFAULT_MIN_FREE_BYTES,
 };
@@ -127,7 +127,16 @@ impl ServiceRuntime {
     }
 
     fn stop_running_locked(&self, force: bool) -> Result<()> {
-        let Some(mut inst) = self.state.lock().running.take() else {
+        let (taken, cached_letters) = {
+            let mut st = self.state.lock();
+            let letters = st
+                .config
+                .as_ref()
+                .map(|c| c.target_drive_letters.clone())
+                .unwrap_or_default();
+            (st.running.take(), letters)
+        };
+        let Some(mut inst) = taken else {
             return Ok(());
         };
         if let Some(ref s) = inst.usn_stop {
@@ -135,6 +144,16 @@ impl ServiceRuntime {
         }
         if let Some(t) = inst.usn_thread.take() {
             let _ = t.join();
+        }
+        if inst.ms_session.is_some() {
+            // Push anything Windows still caches for the cached drive(s) through the iSCSI disk
+            // into the engine BEFORE logout, so even a forced teardown (SCM stop / OS shutdown
+            // with files still open) never drops NTFS metadata that was only in RAM.
+            for letter in &cached_letters {
+                if let Err(e) = flush_volume(letter) {
+                    tracing::warn!(drive = %letter, error = %e, "volume flush before iSCSI logout failed");
+                }
+            }
         }
         if let Some((api, sid)) = inst.ms_session.take() {
             if let Err(e) = api.logout_and_remove(DEFAULT_TARGET_IQN, &sid, force) {

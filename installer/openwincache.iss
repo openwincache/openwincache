@@ -1,5 +1,9 @@
 ; OpenWinCache Windows Setup Script (Inno Setup 6)
 ; Build via: cargo installer  (or: ISCC.exe /DAppVersion=0.1.0-beta.1 installer\openwincache.iss)
+;
+; Upgrade / uninstall never blocks the wizard: every wait happens inside a single Exec() of
+; openwincache-cli.exe (Inno pumps window messages while Exec waits) behind a marquee progress
+; page, instead of Sleep() polling loops that froze the window on "Preparing to install".
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
@@ -38,20 +42,25 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 DisableProgramGroupPage=yes
-CloseApplications=yes
-CloseApplicationsFilter=openwincache-ui.exe
+; Our own PrepareToInstall closes the UI/tray and stops the service before Restart Manager runs.
+; "force" keeps Restart Manager from waiting on (and freezing behind) an app that ignores the
+; polite close request; the service itself is never in this list.
+CloseApplications=force
+CloseApplicationsFilter=openwincache-ui.exe,openwincache-tray.exe,openwincache-cli.exe
 RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
+Name: "autostart"; Description: "Show the OpenWinCache icon in the notification area when I sign in"; GroupDescription: "Startup:"
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\openwincache-svc.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\openwincache-ui.exe";  DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\openwincache-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\openwincache-svc.exe";  DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\openwincache-ui.exe";   DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\openwincache-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\openwincache-cli.exe";  DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE";                              DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md";                            DestDir: "{app}"; Flags: ignoreversion
 
@@ -70,6 +79,21 @@ Filename: "{app}\openwincache-ui.exe"; Description: "Launch {#AppName} Setup Wiz
 [Code]
 const
   SVC_NAME = '{#ServiceName}';
+  RUN_KEY = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  APPROVED_KEY = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
+  { Service DACL: defaults, plus start/stop/query for interactive users so the unelevated tray and
+    UI can stop the cache from "Exit" and start it again when the app is opened. }
+  SVC_SDDL = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLORC;;;IU)(A;;CCLCSWLOCRRC;;;SU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)';
+  { Generous: a large write-back journal is flushed to the HDD before the service reports STOPPED. }
+  STOP_TIMEOUT_SECS = '300';
+
+var
+  BusyPage: TOutputProgressWizardPage;
+
+function ScExe(): string;
+begin
+  Result := ExpandConstant('{sys}\sc.exe');
+end;
 
 function RunHidden(const Exe, Params: string; var ExitCode: Integer): Boolean;
 begin
@@ -80,112 +104,132 @@ function ServiceExists(const Name: string): Boolean;
 var
   Code: Integer;
 begin
-  Result := RunHidden(ExpandConstant('{sys}\sc.exe'), 'query "' + Name + '"', Code) and (Code = 0);
+  Result := RunHidden(ScExe(), 'query "' + Name + '"', Code) and (Code = 0);
 end;
 
-function IsServiceStopped(const Name: string): Boolean;
+{ The tray and UI hold no state, so closing them is always safe. An open UI must be gone before
+  the service is stopped, otherwise it would notice and start the service again. }
+procedure CloseDesktopApps(Force: Boolean);
 var
-  TmpFile, Cmd: string;
-  Content: AnsiString;
+  Code: Integer;
+  Flags: string;
+begin
+  if Force then Flags := '/F ' else Flags := '';
+  RunHidden(ExpandConstant('{sys}\taskkill.exe'), Flags + '/IM openwincache-tray.exe', Code);
+  RunHidden(ExpandConstant('{sys}\taskkill.exe'), '/F /IM openwincache-ui.exe', Code);
+end;
+
+{ Make sure nothing restarts the service while we stop it / replace its files:
+  no SCM crash-recovery restarts and no automatic start. InstallOrUpdateService restores both. }
+procedure PinServiceStopped();
+var
   Code: Integer;
 begin
-  Result := False;
-  if not ServiceExists(Name) then
-  begin
-    Result := True;
-    Exit;
-  end;
-  TmpFile := ExpandConstant('{tmp}\owc_sc_query.txt');
-  Cmd := '/C sc.exe query "' + Name + '" > "' + TmpFile + '" 2>&1';
-  if RunHidden(ExpandConstant('{cmd}'), Cmd, Code) then
-  begin
-    if LoadStringFromFile(TmpFile, Content) then
-      Result := Pos('STOPPED', UpperCase(string(Content))) > 0;
-    DeleteFile(TmpFile);
-  end;
+  RunHidden(ScExe(), 'failure "' + SVC_NAME + '" reset= 0 actions= ""', Code);
+  RunHidden(ScExe(), 'config "' + SVC_NAME + '" start= demand', Code);
 end;
 
-{ Gracefully stops the service and polls until STOPPED (up to TimeoutSecs).
-  Never force-kills so pending Write-Back journal data always flushes cleanly. }
-function StopServiceGracefully(const Name: string; TimeoutSecs: Integer): Boolean;
-var
-  Code, ElapsedMs: Integer;
+{ Runs `openwincache-cli.exe service stop`, which stops the service through the SCM and waits for
+  STOPPED (pending writes are flushed by the service's own stop path). Exit codes: 0 stopped or
+  not installed, 2 timed out, anything else = error. }
+function StopServiceWithCli(const CliExe: string): Integer;
 begin
-  if not ServiceExists(Name) then
-  begin
-    Result := True;
-    Exit;
-  end;
-  if IsServiceStopped(Name) then
-  begin
-    Result := True;
-    Exit;
-  end;
-  RunHidden(ExpandConstant('{sys}\sc.exe'), 'stop "' + Name + '"', Code);
-  ElapsedMs := 0;
-  while ElapsedMs < (TimeoutSecs * 1000) do
-  begin
-    if IsServiceStopped(Name) then
-    begin
-      Result := True;
-      Exit;
-    end;
-    Sleep(500);
-    ElapsedMs := ElapsedMs + 500;
-  end;
-  Result := IsServiceStopped(Name);
+  if not Exec(CliExe, 'service stop --timeout ' + STOP_TIMEOUT_SECS, '', SW_HIDE, ewWaitUntilTerminated, Result) then
+    Result := -1;
 end;
 
-{ Runs right before files are copied: cleanly stops any older OpenWinCache service for in-place upgrade
-  while preserving %ProgramData%\OpenWinCache\config.json and the user's cache file. }
+procedure ShowBusy(const Title, Detail: string);
+begin
+  BusyPage.SetText(Title, Detail);
+  BusyPage.SetProgress(0, 0);
+  BusyPage.ProgressBar.Style := npbstMarquee;
+  BusyPage.Show;
+end;
+
+procedure InitializeWizard();
+begin
+  BusyPage := CreateOutputProgressPage('Preparing OpenWinCache',
+    'Setup is stopping the running OpenWinCache service so it can be updated.');
+end;
+
+{ Runs right before files are copied: closes the tray/UI and cleanly stops any older OpenWinCache
+  service for an in-place upgrade, keeping %ProgramData%\OpenWinCache\config.json and the cache
+  file so caching resumes automatically after the upgrade. }
 function PrepareToInstall(var NeedsRestart: Boolean): string;
+var
+  Code: Integer;
+  CliExe: string;
 begin
   Result := '';
-  if ServiceExists(SVC_NAME) then
+  CloseDesktopApps(False);
+  if not ServiceExists(SVC_NAME) then
   begin
-    WizardForm.StatusLabel.Caption := 'Stopping existing OpenWinCache service and flushing pending writes...';
-    if not StopServiceGracefully(SVC_NAME, 120) then
-    begin
-      Result := 'The existing OpenWinCache service did not stop cleanly within 2 minutes. ' +
-                'Please close any programs using your cached drive, stop caching in OpenWinCache, and run setup again.';
-    end;
+    CloseDesktopApps(True);
+    Exit;
+  end;
+
+  ShowBusy('Stopping OpenWinCache...',
+    'Saving any pending writes to your hard drive. This usually takes a few seconds, but can take a minute or two after heavy write activity.');
+  try
+    PinServiceStopped();
+    ExtractTemporaryFile('openwincache-cli.exe');
+    CliExe := ExpandConstant('{tmp}\openwincache-cli.exe');
+    Code := StopServiceWithCli(CliExe);
+    CloseDesktopApps(True);
+    if Code = 2 then
+      Result := 'The OpenWinCache service is still saving pending writes to your hard drive. ' +
+                'Your data is safe. Close Setup, wait a minute, and run Setup again.'
+    else if Code <> 0 then
+      Result := 'Setup could not stop the OpenWinCache service (error ' + IntToStr(Code) + '). ' +
+                'Restart your PC and run Setup again. Details are in ' +
+                ExpandConstant('{commonappdata}\OpenWinCache\logs') + '.';
+  finally
+    BusyPage.Hide;
   end;
 end;
 
 procedure InstallOrUpdateService();
 var
-  ScExe, SvcExe, BinPath: string;
+  SvcExe, BinPath: string;
   Code: Integer;
 begin
-  ScExe := ExpandConstant('{sys}\sc.exe');
   SvcExe := ExpandConstant('{app}\openwincache-svc.exe');
   // Escape inner quotes for sc.exe command-line parsing when the install path contains spaces.
   BinPath := '\"' + SvcExe + '\" --service';
 
   { Ensure Windows iSCSI Initiator starts automatically with Windows. }
-  RunHidden(ScExe, 'config MSiSCSI start= auto', Code);
-  RunHidden(ScExe, 'start MSiSCSI', Code);
+  RunHidden(ScExe(), 'config MSiSCSI start= auto', Code);
+  RunHidden(ScExe(), 'start MSiSCSI', Code);
 
   if ServiceExists(SVC_NAME) then
-  begin
-    RunHidden(
-      ScExe,
+    RunHidden(ScExe(),
       'config "' + SVC_NAME + '" binPath= "' + BinPath + '" start= auto depend= MSiSCSI DisplayName= "OpenWinCache Block Cache Service"',
-      Code
-    );
-  end
+      Code)
   else
-  begin
-    RunHidden(
-      ScExe,
+    RunHidden(ScExe(),
       'create "' + SVC_NAME + '" binPath= "' + BinPath + '" start= auto depend= MSiSCSI DisplayName= "OpenWinCache Block Cache Service"',
-      Code
-    );
-  end;
+      Code);
 
-  RunHidden(ScExe, 'description "' + SVC_NAME + '" "User-mode block-level SSD cache for secondary hard drives."', Code);
-  RunHidden(ScExe, 'failure "' + SVC_NAME + '" reset= 86400 actions= restart/2000/restart/5000/restart/10000', Code);
-  RunHidden(ScExe, 'start "' + SVC_NAME + '"', Code);
+  RunHidden(ScExe(), 'description "' + SVC_NAME + '" "User-mode block-level SSD cache for secondary hard drives."', Code);
+  { Restart automatically if the service crashes or is ended from Task Manager. }
+  RunHidden(ScExe(), 'failure "' + SVC_NAME + '" reset= 86400 actions= restart/2000/restart/5000/restart/10000', Code);
+  RunHidden(ScExe(), 'sdset "' + SVC_NAME + '" "' + SVC_SDDL + '"', Code);
+  { Returns once the service process is up; startup itself continues in the background. }
+  RunHidden(ScExe(), 'start "' + SVC_NAME + '"', Code);
+end;
+
+{ The tray runs as the signed-in (unelevated) user and owns the per-user autostart setting. }
+procedure StartTrayAsUser();
+var
+  TrayExe: string;
+  Code: Integer;
+begin
+  TrayExe := ExpandConstant('{app}\openwincache-tray.exe');
+  if WizardIsTaskSelected('autostart') then
+    ExecAsOriginalUser(TrayExe, '--set-autostart on', '', SW_HIDE, ewWaitUntilTerminated, Code)
+  else
+    ExecAsOriginalUser(TrayExe, '--set-autostart off', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  ExecAsOriginalUser(TrayExe, '', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -193,45 +237,57 @@ begin
   if CurStep = ssPostInstall then
   begin
     InstallOrUpdateService();
+    StartTrayAsUser();
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  ScExe, CliExe, DataDir, DeactArgs: string;
+  CliExe, DataDir, DeactArgs: string;
   Code: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    ScExe := ExpandConstant('{sys}\sc.exe');
     CliExe := ExpandConstant('{app}\openwincache-cli.exe');
+    CloseDesktopApps(True);
 
-    { 1. Gracefully deactivate caching (flushes dirty writes, detaches MSiSCSI, brings HDD Online). }
-    if FileExists(CliExe) then
+    if ServiceExists(SVC_NAME) then
     begin
-      DeactArgs := 'deactivate';
-      if (not UninstallSilent) and FileExists(ExpandConstant('{commonappdata}\OpenWinCache\config.json')) then
+      PinServiceStopped();
+
+      { 1. Gracefully deactivate caching (flushes dirty writes, detaches MSiSCSI, brings HDD Online). }
+      if FileExists(CliExe) then
       begin
-        if MsgBox(
-          'Do you also want to delete the SSD cache file (cache.owc) after all pending writes are safely flushed to your hard drive?' + #13#10#13#10 +
-          'Choose Yes to free up the SSD space used by the cache, or No to keep it.' + #13#10 +
-          '(Your hard drive data is never modified or deleted.)',
-          mbConfirmation, MB_YESNO or MB_DEFBUTTON1
-        ) = IDYES then
-          DeactArgs := 'deactivate --delete-cache';
+        DeactArgs := 'deactivate';
+        if (not UninstallSilent) and FileExists(ExpandConstant('{commonappdata}\OpenWinCache\config.json')) then
+        begin
+          if MsgBox(
+            'Do you also want to delete the SSD cache file (cache.owc) after all pending writes are safely flushed to your hard drive?' + #13#10#13#10 +
+            'Choose Yes to free up the SSD space used by the cache, or No to keep it.' + #13#10 +
+            '(Your hard drive data is never modified or deleted.)',
+            mbConfirmation, MB_YESNO or MB_DEFBUTTON1
+          ) = IDYES then
+            DeactArgs := 'deactivate --delete-cache';
+        end;
+        RunHidden(CliExe, DeactArgs, Code);
       end;
-      RunHidden(CliExe, DeactArgs, Code);
+
+      { 2. Stop the service cleanly and wait until STOPPED before removing it. }
+      if FileExists(CliExe) then
+        StopServiceWithCli(CliExe)
+      else
+        RunHidden(ScExe(), 'stop "' + SVC_NAME + '"', Code);
+      RunHidden(ScExe(), 'delete "' + SVC_NAME + '"', Code);
+
+      { 3. Safety net: bring any offline configured HDD back Online if the service had stopped earlier
+           (refuses automatically if unflushed Write-Back journal records remain). }
+      if FileExists(CliExe) then
+        RunHidden(CliExe, 'recover --from-config --confirm-physical-disk', Code);
     end;
 
-    { 2. Stop the service cleanly and wait until STOPPED before removing it. }
-    StopServiceGracefully(SVC_NAME, 120);
-    if ServiceExists(SVC_NAME) then
-      RunHidden(ScExe, 'delete "' + SVC_NAME + '"', Code);
-
-    { 3. Safety net: bring any offline configured HDD back Online if the service had stopped earlier
-         (refuses automatically if unflushed Write-Back journal records remain). }
-    if FileExists(CliExe) then
-      RunHidden(CliExe, 'recover --from-config --confirm-physical-disk', Code);
+    { 4. Remove the tray's per-user autostart entry (written by the tray for the signed-in user). }
+    RegDeleteValue(HKEY_CURRENT_USER, RUN_KEY, 'OpenWinCache');
+    RegDeleteValue(HKEY_CURRENT_USER, APPROVED_KEY, 'OpenWinCache');
   end
   else if CurUninstallStep = usPostUninstall then
   begin

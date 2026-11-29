@@ -62,7 +62,7 @@ enum Cmd {
         #[arg(long, default_value_t = 200)]
         iterations: usize,
     },
-    /// Build optimized release binaries (openwincache-svc, openwincache-cli, openwincache-ui)
+    /// Build optimized release binaries (openwincache-svc, openwincache-cli, openwincache-ui, openwincache-tray)
     Dist,
     /// Build release binaries and package the Windows Setup installer (Inno Setup 6)
     Installer {
@@ -286,6 +286,8 @@ impl Drop for RealServiceGuard {
 
 fn launch_ui_and_wait(ui_exe: &Path, sandbox: bool, software_renderer: bool, stop: &Arc<AtomicBool>) -> Result<()> {
     let mut cmd = Command::new(ui_exe);
+    // Dev sessions must leave zero lingering processes: never spawn the tray icon from here.
+    cmd.arg("--no-tray");
     if sandbox {
         cmd.arg("--sandbox");
     }
@@ -483,7 +485,7 @@ fn build_dist(root: &Path) -> Result<()> {
             .args(["build", "--workspace", "--release"]),
         "cargo build --release",
     )?;
-    for name in ["openwincache-svc", "openwincache-cli", "openwincache-ui"] {
+    for name in ["openwincache-svc", "openwincache-cli", "openwincache-ui", "openwincache-tray"] {
         let p = bin_path(root, true, name);
         let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         println!("  {} ({:.2} MiB)", p.display(), sz as f64 / 1_048_576.0);
