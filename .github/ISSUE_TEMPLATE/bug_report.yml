@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a crash, incorrect caching behavior, UI bug, or test failure.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security or privilege-escalation issues, please use **Security → Advisories** instead of a public issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Cache Engine / Journal / Eviction (openwincache-engine)
+        - IPC / Named Pipe (openwincache-protocol)
+        - Windows Service (openwincache-svc)
+        - CLI / Benchmarks / Crash-Fuzz (openwincache-cli)
+        - Desktop UI (openwincache-ui)
+        - Installer / Build Scripts
+        - Documentation
+    validations:
+      required: true
+  - type: dropdown
+    id: environment_mode
+    attributes:
+      label: Mode
+      options:
+        - Virtual Sandbox (cargo dev / sandbox)
+        - Automated Tests (cargo test / cargo test-all)
+        - Physical Disk / Windows Service
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: OpenWinCache & Windows Version
+      placeholder: "e.g., v0.1.0-alpha.1 (or commit hash), Windows 11 24H2 x64"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `...`
+        2. Click / execute `...`
+        3. Observe error
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs, crash-fuzz seed, or screenshots
+      render: text

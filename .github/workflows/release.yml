@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0-beta.1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Determine release version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($v)) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $v = "${{ github.ref_name }}".TrimStart('v')
+            } else {
+              $toml = Get-Content Cargo.toml -Raw
+              if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $v = $Matches[1] } else { $v = "0.1.0" }
+            }
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build release binaries and Windows Setup installer
+        run: cargo installer --version "${{ steps.ver.outputs.version }}"
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenWinCache-${{ steps.ver.outputs.version }}-windows-x64
+          path: |
+            target/installer/OpenWinCache-*-x64-Setup.exe
+            target/installer/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') || contains(github.ref_name, 'rc') }}
+          generate_release_notes: true
+          files: |
+            target/installer/OpenWinCache-*-x64-Setup.exe
+            target/installer/SHA256SUMS.txt

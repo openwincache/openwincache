@@ -1,0 +1,7 @@
+[alias]
+xtask = "run --package xtask --"
+dev = "run --package xtask -- dev"
+app = "run --package xtask -- app"
+test-all = "run --package xtask -- test"
+dist = "run --package xtask -- dist"
+installer = "run --package xtask -- installer"
