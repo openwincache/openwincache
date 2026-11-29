@@ -1,0 +1,81 @@
+# OpenWinCache — Virtual Sandbox & Testing Guide
+
+All automated tests, benchmarks, and crash-fuzz suites run in **Virtual Sandbox Mode** without administrator privileges, without touching any physical disk (`\\.\PhysicalDriveN`), and without modifying Windows Services, registry keys, or `MSiSCSI` settings.
+
+---
+
+## 1. How Zero-Touch Virtual Testing Works
+
+- **`VirtualDisk` (`crates/engine/src/backend/virtual_dev.rs`):** Simulates a physical HDD in memory or an auto-deleted `tempfile` (`delete-on-close`), with configurable seek latency, bandwidth throttling, SMR write-stall spikes, volatile write cache (power-loss simulation), and `FaultController` (`fail_after_writes`, `crash_now`, `drop_unflushed_and_reset`).
+- **`VirtualCacheStore`:** Simulates an SSD cache store with configurable latency, TBW wear counter, and fault injection.
+- **`IscsiInitiatorClient` (`crates/engine/src/iscsi/initiator.rs`):** A real RFC 3720 loopback TCP iSCSI initiator client used to test discovery, login, SCSI inquiry/capacity, multi-R2T writes, FUA, `SYNCHRONIZE CACHE`, and read caching without touching Windows' `MSiSCSI` service.
+- **Physical Access Guard (`windows_disk.rs`):** `allow_physical_access()` defaults to `false`, causing any accidental call to `PhysicalDiskBackend::open`, `list_physical_disks`, `set_disk_offline`, or `DedicatedPartitionStore::open` to fail with `PermissionDenied`.
+
+---
+
+## 2. Running the Automated Test Suite
+
+First activate the session environment (needed if using the portable GNU toolchain):
+
+```powershell
+. .\scripts\dev-env.ps1
+cargo test-all
+```
+
+Or run only the Rust unit/integration test suite with `cargo test --workspace`, or launch the interactive dev sandbox + UI with `cargo dev`.
+
+### Test Suites Included
+
+| Crate / File | What It Verifies |
+|---|---|
+| `crates/protocol/tests/pipe_ipc_tests.rs` | Concurrent Named Pipe clients, non-blocking shutdown, duplicate server rejection, token-elevation enforcement |
+| `crates/engine` unit tests (`--lib`) | 4 KiB aligned buffer pool, virtual device fault/power-loss models, physical-disk guard denial, S3-FIFO eviction & ghost promotion, decaying frequency sketch, A/B superblock failover, interval/rule precedence, journal wrap/recovery, batch coalescing |
+| `crates/engine/tests/cache_engine_tests.rs` | Write-through read promotion & write invalidation, clean vs unclean shutdown, Gaming vs Media vs Balanced profiles, rule precedence + pre-warm, Write-Back 3-tier read hits + write-to-read promotion |
+| `crates/engine/tests/iscsi_loopback_tests.rs` | Full RFC 3720 Discovery, Login, Inquiry + VPD pages, Mode Sense, Report Luns, Read Capacity, 128 KiB R2T Write + FUA + Sync, and cold-vs-warm latency speedup |
+| `crates/engine/tests/crash_fuzz_tests.rs` | **220 randomized crash iterations** with overlapping unaligned writes (512 B–80 KiB), fault injection mid-write and mid-flush, volatile HDD power-loss, recovery, and full-disk CRC32C/generation verification (0 errors required) |
+
+---
+
+## 3. Interactive CLI Benchmarks & Crash-Fuzz
+
+Start the sandbox service in terminal 1:
+
+```powershell
+. .\scripts\dev-env.ps1
+.\scripts\dev-sandbox.ps1 -HddMb 64 -CacheMb 16 -HddLatencyMs 4 -Port 13260
+```
+
+Run checks and benchmarks in terminal 2:
+
+```powershell
+. .\scripts\dev-env.ps1
+
+# Verify full iSCSI loopback protocol flow
+cargo run -p openwincache-cli -- iscsi-test --addr 127.0.0.1:13260
+
+# Benchmark cold vs warm speeds (gaming | media | mixed | scan)
+cargo run -p openwincache-cli -- bench --addr 127.0.0.1:13260 --workload gaming
+cargo run -p openwincache-cli -- bench --addr 127.0.0.1:13260 --workload media
+
+# Live telemetry and profile switching
+cargo run -p openwincache-cli -- --sandbox status
+cargo run -p openwincache-cli -- --sandbox profile media
+cargo run -p openwincache-cli -- --sandbox mode write-back
+cargo run -p openwincache-cli -- --sandbox flush
+
+# Standalone crash-fuzz harness (custom iteration count)
+cargo run -p openwincache-cli -- crash-fuzz --iterations 200
+
+# Clean shutdown (exits service with zero leftover state)
+cargo run -p openwincache-cli -- --sandbox shutdown
+```
+
+---
+
+## 4. Future Live-Windows Validation (Disposable VM Only)
+
+Before any production beta release, Phase 0 real-OS integration should be validated inside a **disposable Windows 10/11 VM with an attached secondary VHDX disk** (never on a developer's primary host):
+1. Attach a dummy NTFS VHDX as `PhysicalDrive1`.
+2. Verify `openwincache-svc --console-prod --physical-disk 1 --cache-file C:\temp\cache.owc --attach-msiscsi` mounts via `msiscsi.sys` cleanly.
+3. Run `chkdsk` after clean service shutdown, abrupt `taskkill /F`, Windows reboot (`SERVICE_CONTROL_PRESHUTDOWN`), and Sleep/Modern Standby resume.
+4. Confirm Secure Boot + HVCI enabled behavior and verify `openwincache-cli recover --disk 1 --confirm-physical-disk` restores `PhysicalDrive1` Online.
