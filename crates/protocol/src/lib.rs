@@ -1,0 +1,457 @@
+//! Shared IPC schema for OpenWinCache (telemetry, config, control).
+
+use serde::{Deserialize, Serialize};
+
+pub mod pipe;
+
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\openwincache";
+pub const SANDBOX_PIPE_NAME: &str = r"\\.\pipe\openwincache-sandbox";
+pub const DEFAULT_ISCSI_PORT: u16 = 3260;
+/// Custom GPT partition type GUID used to stamp OpenWinCache dedicated cache partitions.
+pub const OPENCACHE_GPT_TYPE_GUID: &str = "6f8c1b2e-4d3a-4c55-9a7e-0c4f0e5a1b77";
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceMode {
+    Production,
+    Sandbox,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheMode {
+    WriteThrough,
+    WriteBack,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkloadProfile {
+    Balanced,
+    GamingAndApps,
+    MediaAndVideo,
+    Custom,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EnginePolicy {
+    pub block_size_kb: u32,
+    pub sequential_bypass: bool,
+    pub sequential_threshold_kb: u32,
+    pub sequential_promotion_hits: u8,
+    pub decay_interval_gb: u64,
+    pub readahead_blocks: u32,
+    pub probation_ratio_pct: u8,
+    pub write_to_read_promotion: bool,
+    pub max_dirty_bytes: u64,
+    pub flusher_min_bw_pct: u8,
+    pub flusher_max_bw_pct: u8,
+    pub smr_latency_threshold_us: u64,
+}
+
+impl EnginePolicy {
+    pub fn for_profile(p: WorkloadProfile) -> Self {
+        let base = EnginePolicy {
+            block_size_kb: 64,
+            sequential_bypass: false,
+            sequential_threshold_kb: 512,
+            sequential_promotion_hits: 2,
+            decay_interval_gb: 64,
+            readahead_blocks: 0,
+            probation_ratio_pct: 10,
+            write_to_read_promotion: true,
+            max_dirty_bytes: 4 * 1024 * 1024 * 1024,
+            flusher_min_bw_pct: 40,
+            flusher_max_bw_pct: 80,
+            smr_latency_threshold_us: 200_000,
+        };
+        match p {
+            WorkloadProfile::Balanced | WorkloadProfile::Custom => base,
+            WorkloadProfile::GamingAndApps => EnginePolicy {
+                sequential_bypass: true,
+                sequential_threshold_kb: 256,
+                sequential_promotion_hits: 1,
+                readahead_blocks: 0,
+                ..base
+            },
+            WorkloadProfile::MediaAndVideo => EnginePolicy {
+                sequential_bypass: false,
+                sequential_promotion_hits: 1,
+                readahead_blocks: 4,
+                decay_interval_gb: 256,
+                ..base
+            },
+        }
+    }
+
+    /// Returns the preset this policy exactly matches, or `Custom`.
+    pub fn detect_profile(&self) -> WorkloadProfile {
+        for p in [
+            WorkloadProfile::Balanced,
+            WorkloadProfile::GamingAndApps,
+            WorkloadProfile::MediaAndVideo,
+        ] {
+            if *self == EnginePolicy::for_profile(p) {
+                return p;
+            }
+        }
+        WorkloadProfile::Custom
+    }
+}
+
+impl Default for EnginePolicy {
+    fn default() -> Self {
+        Self::for_profile(WorkloadProfile::Balanced)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum CacheRuleKind {
+    ExcludeExtension(String),
+    ExcludeFolder(String),
+    PinFolder(String),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CacheRule {
+    pub id: u64,
+    pub kind: CacheRuleKind,
+    pub enabled: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum CacheBackendKind {
+    CacheFile { path: String },
+    DedicatedPartition { disk_number: u32, partition_number: u32 },
+    VirtualMemory,
+    VirtualTempFile,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DiskInfo {
+    pub disk_number: u32,
+    pub model: String,
+    pub size_bytes: u64,
+    pub is_system_or_boot: bool,
+    pub is_offline: bool,
+    pub is_virtual: bool,
+    pub drive_letters: Vec<String>,
+    #[serde(default)]
+    pub is_ssd: bool,
+    #[serde(default)]
+    pub bus_type: String,
+    /// Hardware serial number from storage inquiry (may be empty on some USB/RAID bridges).
+    #[serde(default)]
+    pub serial_number: String,
+    /// Stable partition table disk identity (`"gpt:<uuid>"` or `"mbr:<hex>"`, empty if uninitialized).
+    #[serde(default)]
+    pub disk_guid: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct VolumeInfo {
+    pub drive_letter: String,
+    pub label: String,
+    pub filesystem: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub disk_number: Option<u32>,
+    pub disk_model: String,
+    pub is_ssd: bool,
+    pub is_system: bool,
+    pub is_virtual: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PartitionInfo {
+    pub disk_number: u32,
+    pub disk_model: String,
+    pub partition_number: u32,
+    pub offset_bytes: u64,
+    pub size_bytes: u64,
+    pub is_opencache_gpt: bool,
+    pub is_system_disk: bool,
+    pub is_ssd: bool,
+    pub is_virtual: bool,
+    pub label: String,
+}
+
+fn default_cache_size_gb() -> u32 {
+    64
+}
+fn default_cache_mode() -> CacheMode {
+    CacheMode::WriteThrough
+}
+fn default_profile() -> WorkloadProfile {
+    WorkloadProfile::Balanced
+}
+fn default_iscsi_port() -> u16 {
+    DEFAULT_ISCSI_PORT
+}
+fn default_attach_msiscsi() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SetupConfig {
+    pub cache_backend: CacheBackendKind,
+    pub target_hdd_disk: u32,
+    #[serde(default)]
+    pub target_hdd_label: String,
+    #[serde(default)]
+    pub target_hdd_guid: String,
+    #[serde(default)]
+    pub target_hdd_serial: String,
+    #[serde(default)]
+    pub target_hdd_model: String,
+    #[serde(default)]
+    pub target_hdd_size_bytes: u64,
+    #[serde(default)]
+    pub target_drive_letters: Vec<String>,
+    #[serde(default = "default_cache_size_gb")]
+    pub cache_size_gb: u32,
+    #[serde(default = "default_cache_mode")]
+    pub cache_mode: CacheMode,
+    #[serde(default = "default_profile")]
+    pub profile: WorkloadProfile,
+    #[serde(default)]
+    pub policy: EnginePolicy,
+    #[serde(default)]
+    pub rules: Vec<CacheRuleKind>,
+    #[serde(default = "default_attach_msiscsi")]
+    pub attach_msiscsi: bool,
+    #[serde(default = "default_iscsi_port")]
+    pub iscsi_port: u16,
+}
+
+impl Default for SetupConfig {
+    fn default() -> Self {
+        SetupConfig {
+            cache_backend: CacheBackendKind::CacheFile { path: r"C:\OpenWinCache\cache.owc".into() },
+            target_hdd_disk: 1,
+            target_hdd_label: String::new(),
+            target_hdd_guid: String::new(),
+            target_hdd_serial: String::new(),
+            target_hdd_model: String::new(),
+            target_hdd_size_bytes: 0,
+            target_drive_letters: Vec::new(),
+            cache_size_gb: default_cache_size_gb(),
+            cache_mode: default_cache_mode(),
+            profile: default_profile(),
+            policy: EnginePolicy::default(),
+            rules: Vec::new(),
+            attach_msiscsi: default_attach_msiscsi(),
+            iscsi_port: default_iscsi_port(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SetupState {
+    pub configured: bool,
+    pub running: bool,
+    pub service_mode: ServiceMode,
+    pub config: Option<SetupConfig>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TelemetrySnapshot {
+    pub service_mode: ServiceMode,
+    pub cache_mode: CacheMode,
+    pub profile: WorkloadProfile,
+    pub iscsi_endpoint: String,
+    pub iscsi_connected_sessions: u32,
+    pub cache_capacity_bytes: u64,
+    pub cache_used_bytes: u64,
+    pub hdd_capacity_bytes: u64,
+    pub read_hits: u64,
+    pub read_misses: u64,
+    pub write_hits: u64,
+    pub write_misses: u64,
+    pub dirty_hits: u64,
+    pub sequential_bypasses: u64,
+    pub promotions: u64,
+    pub promotions_dropped: u64,
+    pub evictions: u64,
+    pub bytes_read_from_ssd: u64,
+    pub bytes_read_from_hdd: u64,
+    pub bytes_written_to_ssd: u64,
+    pub bytes_written_to_hdd: u64,
+    pub dirty_bytes: u64,
+    pub journal_capacity_bytes: u64,
+    pub journal_fill_pct: f64,
+    pub flusher_paused_for_fg: bool,
+    pub flusher_rate_mb_s: f64,
+    pub hdd_latency_ewma_us: u64,
+    pub ssd_latency_ewma_us: u64,
+    pub hit_rate_pct: f64,
+    pub uptime_secs: u64,
+    pub clean_shutdown_state: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum IpcRequest {
+    // read-only
+    Ping,
+    GetTelemetry,
+    GetPolicy,
+    ListRules,
+    ListDisks,
+    ListVolumes,
+    ListPartitions,
+    GetSetupState,
+    GetStatus,
+    // mutating (admin in production)
+    ApplySetup(SetupConfig),
+    DeactivateSetup,
+    DeactivateWithCleanup { delete_cache_file: bool },
+    SetProfile(WorkloadProfile),
+    SetPolicy(EnginePolicy),
+    SetCacheMode(CacheMode),
+    AddRule(CacheRuleKind),
+    RemoveRule(u64),
+    TriggerPrewarm { folder: String },
+    FlushDirty,
+    ResetCache,
+    ResizeCache { new_size_bytes: u64 },
+    Shutdown,
+}
+
+impl IpcRequest {
+    pub fn requires_admin(&self) -> bool {
+        !matches!(
+            self,
+            IpcRequest::Ping
+                | IpcRequest::GetTelemetry
+                | IpcRequest::GetPolicy
+                | IpcRequest::ListRules
+                | IpcRequest::ListDisks
+                | IpcRequest::ListVolumes
+                | IpcRequest::ListPartitions
+                | IpcRequest::GetSetupState
+                | IpcRequest::GetStatus
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum IpcResponse {
+    Pong,
+    Ok(String),
+    Telemetry(TelemetrySnapshot),
+    Policy { profile: WorkloadProfile, policy: EnginePolicy },
+    Rules(Vec<CacheRule>),
+    Disks(Vec<DiskInfo>),
+    Volumes(Vec<VolumeInfo>),
+    Partitions(Vec<PartitionInfo>),
+    SetupState(SetupState),
+    Status { running: bool, mode: ServiceMode, iscsi_addr: String, pipe_name: String },
+    Error { code: String, message: String },
+}
+
+/// Normalizes a drive specifier such as `"d"`, `"d:"`, `"D:\\"`, or `"D:/"` into `"D:"`.
+pub fn normalize_drive_letter(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 1 && bytes[0].is_ascii_alphabetic() {
+        return Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()));
+    }
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()));
+    }
+    None
+}
+
+/// Extracts the normalized uppercase drive letter (e.g. `"D:"`) from an absolute Windows path.
+///
+/// Supports standard paths (`D:\Games`, `d:/Games`, `D:`) and Win32 extended-length paths
+/// (`\\?\D:\Games`). Rejects relative paths, drive-relative paths (`D:Games`), and UNC paths.
+pub fn extract_drive_letter(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = if let Some(stripped) = trimmed.strip_prefix(r"\\?\") {
+        if stripped.len() >= 4 && stripped[..4].eq_ignore_ascii_case(r"UNC\") {
+            return None;
+        }
+        stripped
+    } else {
+        trimmed
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/' {
+            return Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_roundtrip_detect() {
+        for p in [WorkloadProfile::Balanced, WorkloadProfile::GamingAndApps, WorkloadProfile::MediaAndVideo] {
+            assert_eq!(EnginePolicy::for_profile(p).detect_profile(), p);
+        }
+        let mut c = EnginePolicy::for_profile(WorkloadProfile::Balanced);
+        c.readahead_blocks = 9;
+        assert_eq!(c.detect_profile(), WorkloadProfile::Custom);
+    }
+
+    #[test]
+    fn admin_split() {
+        assert!(!IpcRequest::GetTelemetry.requires_admin());
+        assert!(!IpcRequest::GetSetupState.requires_admin());
+        assert!(!IpcRequest::ListVolumes.requires_admin());
+        assert!(!IpcRequest::ListPartitions.requires_admin());
+        assert!(IpcRequest::Shutdown.requires_admin());
+        assert!(IpcRequest::SetProfile(WorkloadProfile::Balanced).requires_admin());
+        assert!(IpcRequest::ApplySetup(SetupConfig::default()).requires_admin());
+        assert!(IpcRequest::DeactivateSetup.requires_admin());
+    }
+
+    #[test]
+    fn setup_config_serde_roundtrip() {
+        let cfg = SetupConfig {
+            cache_backend: CacheBackendKind::CacheFile { path: r"E:\OpenWinCache\cache.owc".into() },
+            target_hdd_disk: 2,
+            target_hdd_label: "D: Games".into(),
+            target_hdd_guid: "gpt:12345678-1234-1234-1234-123456789abc".into(),
+            target_hdd_serial: "WD-WCC123456".into(),
+            target_hdd_model: "WDC WD20EZBX".into(),
+            target_hdd_size_bytes: 2_000_398_934_016,
+            target_drive_letters: vec!["D:".into()],
+            cache_size_gb: 64,
+            cache_mode: CacheMode::WriteBack,
+            profile: WorkloadProfile::GamingAndApps,
+            policy: EnginePolicy::for_profile(WorkloadProfile::GamingAndApps),
+            rules: vec![CacheRuleKind::ExcludeExtension("mkv".into())],
+            attach_msiscsi: true,
+            iscsi_port: 3260,
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: SetupConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn drive_letter_parsing_handles_valid_and_invalid_paths() {
+        assert_eq!(normalize_drive_letter("d"), Some("D:".into()));
+        assert_eq!(normalize_drive_letter("d:"), Some("D:".into()));
+        assert_eq!(normalize_drive_letter(r" d:\ "), Some("D:".into()));
+        assert_eq!(normalize_drive_letter(""), None);
+        assert_eq!(normalize_drive_letter("1:"), None);
+
+        assert_eq!(extract_drive_letter(r"d:\Games\MyGame"), Some("D:".into()));
+        assert_eq!(extract_drive_letter("e:/Media/Clips"), Some("E:".into()));
+        assert_eq!(extract_drive_letter("F:"), Some("F:".into()));
+        assert_eq!(extract_drive_letter(r"\\?\g:\Archive"), Some("G:".into()));
+        assert_eq!(extract_drive_letter(r"D:relative"), None);
+        assert_eq!(extract_drive_letter(r"\\server\share\dir"), None);
+        assert_eq!(extract_drive_letter(r"\\?\UNC\server\share"), None);
+        assert_eq!(extract_drive_letter("relative/path"), None);
+        assert_eq!(extract_drive_letter("   "), None);
+    }
+}
