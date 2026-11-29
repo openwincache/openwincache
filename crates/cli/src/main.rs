@@ -108,6 +108,8 @@ enum Cmd {
     Prewarm {
         folder: String,
     },
+    /// Cancel an active background folder pre-warm (keeps already-cached data)
+    PrewarmCancel,
     Flush,
     Reset,
     Resize {
@@ -319,7 +321,89 @@ fn main() -> Result<()> {
             }
         },
         Cmd::Prewarm { folder } => {
-            if let IpcResponse::Ok(m) = send_timeout(&pipe, &IpcRequest::TriggerPrewarm { folder }, Duration::from_secs(300))? {
+            if let IpcResponse::Ok(m) = send(&pipe, &IpcRequest::TriggerPrewarm { folder })? {
+                println!("{m}");
+                // Poll live pre-warm progress until the background job finishes.
+                use openwincache_protocol::PrewarmPhase;
+                use std::io::Write;
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let Ok(IpcResponse::Telemetry(t)) = send(&pipe, &IpcRequest::GetTelemetry) else {
+                        break;
+                    };
+                    let p = &t.prewarm;
+                    match p.phase {
+                        PrewarmPhase::Scanning => {
+                            print!("\rScanning {} ({} files found)...          ", p.folder, p.files_scanned);
+                            let _ = std::io::stdout().flush();
+                        }
+                        PrewarmPhase::Warming => {
+                            let pct = if p.total_bytes == 0 {
+                                100.0
+                            } else {
+                                (p.warmed_bytes as f64 * 100.0 / p.total_bytes as f64).min(100.0)
+                            };
+                            print!(
+                                "\rPre-warming: {:.1} / {:.1} MiB ({:.0}%) | {} files selected          ",
+                                p.warmed_bytes as f64 / 1_048_576.0,
+                                p.total_bytes as f64 / 1_048_576.0,
+                                pct,
+                                p.files_selected
+                            );
+                            let _ = std::io::stdout().flush();
+                        }
+                        PrewarmPhase::Completed => {
+                            let mut notes = Vec::new();
+                            if p.replaced_bytes > 0 {
+                                notes.push(format!(
+                                    "replaced {:.1} MiB of older cold cache",
+                                    p.replaced_bytes as f64 / 1_048_576.0
+                                ));
+                            }
+                            if p.capped_by_capacity {
+                                notes.push(format!(
+                                    "{} lower-priority files skipped to protect hot/pinned cache",
+                                    p.files_skipped
+                                ));
+                            }
+                            let suffix = if notes.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", notes.join("; "))
+                            };
+                            println!(
+                                "\rPre-warm completed: {:.1} MiB warmed across {} files{}.          ",
+                                p.warmed_bytes as f64 / 1_048_576.0,
+                                p.files_selected,
+                                suffix
+                            );
+                            break;
+                        }
+                        PrewarmPhase::Cancelled => {
+                            println!(
+                                "\rPre-warm cancelled: {:.1} MiB kept in SSD cache.          ",
+                                p.warmed_bytes as f64 / 1_048_576.0
+                            );
+                            break;
+                        }
+                        PrewarmPhase::CacheFull => {
+                            println!("\rPre-warm skipped: cache is full of pinned or actively hot data.          ");
+                            break;
+                        }
+                        PrewarmPhase::Failed => {
+                            println!(
+                                "\rPre-warm failed: {}          ",
+                                p.error.as_deref().unwrap_or("unknown error")
+                            );
+                            break;
+                        }
+                        PrewarmPhase::Idle => break,
+                    }
+                }
+            }
+        }
+        Cmd::PrewarmCancel => {
+            if let IpcResponse::Ok(m) = send(&pipe, &IpcRequest::CancelPrewarm)? {
                 println!("{m}");
             }
         }

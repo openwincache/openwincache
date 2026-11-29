@@ -183,6 +183,9 @@ pub fn translate_ipc_error(code: &str, raw_message: &str, allowed_drives: &[Stri
         "prewarm_not_a_directory" => {
             "Please select a folder rather than a single file.".into()
         }
+        "prewarm_already_running" => {
+            "A folder is already being pre-warmed. Wait for it to finish or cancel it first.".into()
+        }
         "prewarm_error" => translate_prewarm_fallback(&lower, raw_message, allowed_drives),
         "rule_wrong_drive" => {
             let actual = extract_actual_drive_from_message(raw_message);
@@ -525,20 +528,19 @@ pub fn translate_ipc_ok(req: &IpcRequest, raw: &str) -> String {
             format!("Cache resized to {gb} GB.")
         }
         IpcRequest::TriggerPrewarm { folder } => {
-            // Supports both "Pre-warmed <blocks> blocks from ..." and legacy "prewarmed <blocks> ..."
             let lower = raw.to_ascii_lowercase();
-            let blocks = lower
-                .strip_prefix("pre-warmed ")
-                .or_else(|| lower.strip_prefix("prewarmed "))
-                .and_then(|s| s.split_whitespace().next())
-                .and_then(|n| n.parse::<u64>().ok());
-            match blocks {
-                Some(0) => format!(
-                    "No new data needed to be pre-warmed for \"{folder}\". Its files may already be cached or the folder is empty."
-                ),
-                Some(_) | None => {
-                    format!("Finished pre-warming \"{folder}\". Its files are now ready in the SSD cache.")
-                }
+            if lower.contains("already full") || lower.contains("full of pinned") {
+                "Cache is full of pinned or actively hot data — nothing was evicted.".into()
+            } else {
+                format!("Pre-warming started for \"{folder}\".")
+            }
+        }
+        IpcRequest::CancelPrewarm => {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("no pre-warm") {
+                "No pre-warm is currently running.".into()
+            } else {
+                "Cancelling pre-warm… Everything already cached will stay in the SSD cache.".into()
             }
         }
         IpcRequest::Shutdown => "OpenWinCache service is shutting down.".into(),
@@ -639,6 +641,7 @@ mod tests {
             ("prewarm_invalid_path", "invalid folder path"),
             ("prewarm_not_found", "The system cannot find the path specified. (os error 3)"),
             ("prewarm_not_a_directory", "path is not a folder"),
+            ("prewarm_already_running", "a pre-warm is already in progress"),
             ("setup_error", "free-space guardrail: 100 bytes free, need 200 + 300 reserved"),
             ("setup_error", "PhysicalDrive0 is protected (OS/boot/pagefile); refusing"),
             ("setup_error", "The process cannot access the file because it is being used by another process. (os error 32)"),
@@ -701,8 +704,10 @@ mod tests {
             (IpcRequest::FlushDirty, "flushed all dirty blocks"),
             (IpcRequest::ResetCache, "cache reset"),
             (IpcRequest::ResizeCache { new_size_bytes: 32 * GB_BYTES }, "OpenWinCache active"),
-            (IpcRequest::TriggerPrewarm { folder: r"D:\Games".into() }, "Pre-warmed 0 blocks from D:\\Games."),
-            (IpcRequest::TriggerPrewarm { folder: r"D:\Games".into() }, "Pre-warmed 42 blocks from D:\\Games."),
+            (IpcRequest::TriggerPrewarm { folder: r"D:\Games".into() }, "Started pre-warming D:\\Games."),
+            (IpcRequest::TriggerPrewarm { folder: r"D:\Games".into() }, "Cache is already full; no existing cached data was evicted."),
+            (IpcRequest::CancelPrewarm, "Cancelling pre-warm…"),
+            (IpcRequest::CancelPrewarm, "No pre-warm is currently running."),
         ];
 
         for (req, raw) in requests {

@@ -2,7 +2,10 @@
 
 use crate::runtime::ServiceRuntime;
 use openwincache_engine::rules::PrewarmError;
-use openwincache_protocol::{CacheMode, CacheRuleKind, IpcRequest, IpcResponse, WorkloadProfile};
+use openwincache_protocol::{
+    CacheMode, CacheRuleKind, IpcRequest, IpcResponse, PrewarmPhase, WorkloadProfile,
+};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -153,10 +156,12 @@ pub fn build_handler(
                 }
                 IpcRequest::TriggerPrewarm { folder } => {
                     runtime.ensure_production_rule_volumes();
-                    match engine.prewarm_folder(&folder) {
-                        Ok(blocks) => {
-                            IpcResponse::Ok(format!("Pre-warmed {blocks} blocks from {folder}."))
-                        }
+                    match engine.start_prewarm(&folder) {
+                        Ok(status) if status.phase == PrewarmPhase::CacheFull => IpcResponse::Ok(
+                            "Cache is full of pinned or actively hot data; nothing was evicted."
+                                .into(),
+                        ),
+                        Ok(_) => IpcResponse::Ok(format!("Started pre-warming {folder}.")),
                         Err(e) => {
                             let code = match e.get_ref().and_then(|r| r.downcast_ref::<PrewarmError>())
                             {
@@ -166,10 +171,20 @@ pub fn build_handler(
                                 Some(PrewarmError::SandboxMode) => "prewarm_sandbox_unsupported",
                                 Some(PrewarmError::FolderNotFound) => "prewarm_not_found",
                                 Some(PrewarmError::NotADirectory) => "prewarm_not_a_directory",
+                                None if e.kind() == io::ErrorKind::AlreadyExists => {
+                                    "prewarm_already_running"
+                                }
                                 None => "prewarm_error",
                             };
                             IpcResponse::Error { code: code.into(), message: e.to_string() }
                         }
+                    }
+                }
+                IpcRequest::CancelPrewarm => {
+                    if engine.cancel_prewarm() {
+                        IpcResponse::Ok("Cancelling pre-warm…".into())
+                    } else {
+                        IpcResponse::Ok("No pre-warm is currently running.".into())
                     }
                 }
                 IpcRequest::FlushDirty => match engine.flush_all_dirty() {

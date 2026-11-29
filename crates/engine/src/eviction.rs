@@ -31,9 +31,59 @@ struct EvictState {
     ghost_cap: usize,
 }
 
+enum VictimOutcome {
+    Evicted(u32),
+    BecameProtected,
+    Gone,
+}
+
 pub struct Reservation {
     pub slot: u32,
     pub to_main: bool,
+}
+
+/// Breakdown of cache slots available to a pre-warming job without touching pinned,
+/// actively hot (`freq >= 2`), or current-job blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrewarmSlotBudget {
+    /// Unallocated free slots (zero eviction cost).
+    pub free: usize,
+    /// Reclaimable cold slots: unpinned blocks with `freq == 0` and `ticket < job_start_ticket`.
+    /// Usable by any pre-warm file tier (0..=3).
+    pub cold: usize,
+    /// Reclaimable mildly warm slots: unpinned blocks with `freq == 1` and `ticket < job_start_ticket`.
+    /// Usable only by high-priority pre-warm files (Tier 0 Pinned / Tier 1 small seek-heavy files).
+    pub warm: usize,
+}
+
+impl PrewarmSlotBudget {
+    /// Slots usable for standard (Tier 2/3) pre-warm files: free + cold.
+    pub fn standard_total(self) -> usize {
+        self.free.saturating_add(self.cold)
+    }
+    /// Slots usable for high-priority (Tier 0/1) pre-warm files: free + cold + warm.
+    pub fn high_priority_total(self) -> usize {
+        self.free.saturating_add(self.cold).saturating_add(self.warm)
+    }
+}
+
+/// Cursor carried across a single pre-warm job so priority-aware eviction stays amortized O(1)
+/// instead of rescanning already-exhausted priority bands.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrewarmEvictCursor {
+    pub small_cold_exhausted: bool,
+    pub main_cold_exhausted: bool,
+    pub small_warm_exhausted: bool,
+    pub main_warm_exhausted: bool,
+}
+
+impl PrewarmEvictCursor {
+    pub fn cold_exhausted(&self) -> bool {
+        self.small_cold_exhausted && self.main_cold_exhausted
+    }
+    pub fn all_exhausted(&self) -> bool {
+        self.cold_exhausted() && self.small_warm_exhausted && self.main_warm_exhausted
+    }
 }
 
 pub struct S3FifoCache {
@@ -84,6 +134,41 @@ impl S3FifoCache {
     pub fn resident_blocks(&self) -> usize {
         self.resident.load(Ordering::Relaxed)
     }
+    /// Number of currently unallocated slots available without evicting any resident block.
+    pub fn free_slots(&self) -> usize {
+        self.state.lock().free.len()
+    }
+    /// Current monotonic insertion ticket. Blocks committed after this point have `ticket >= value`,
+    /// which allows a pre-warm job to guarantee it never self-evicts blocks it just warmed.
+    pub fn current_ticket(&self) -> u64 {
+        self.ticket.load(Ordering::SeqCst)
+    }
+
+    /// Computes how many slots are available for a pre-warm job starting at `job_start_ticket`:
+    /// - `free`: unallocated slots (always used first)
+    /// - `cold`: unpinned `freq == 0` blocks (`ticket < job_start_ticket`)
+    /// - `warm`: unpinned `freq == 1` blocks (`ticket < job_start_ticket`, high-priority pre-warm only)
+    ///
+    /// Protected blocks (`pinned == true`, `freq >= 2`, or `ticket >= job_start_ticket`) are never counted.
+    pub fn prewarm_slot_budget(&self, job_start_ticket: u64) -> PrewarmSlotBudget {
+        let free = self.state.lock().free.len();
+        let mut cold = 0usize;
+        let mut warm = 0usize;
+        for shard in &self.shards {
+            let g = shard.read();
+            for e in g.values() {
+                if e.pinned || e.ticket >= job_start_ticket {
+                    continue;
+                }
+                match e.freq.load(Ordering::Relaxed) {
+                    0 => cold += 1,
+                    1 => warm += 1,
+                    _ => {}
+                }
+            }
+        }
+        PrewarmSlotBudget { free, cold, warm }
+    }
     pub fn set_probation_pct(&self, pct: u8) {
         let mut st = self.state.lock();
         st.small_target = small_target_for(self.total_slots, pct);
@@ -129,6 +214,201 @@ impl S3FifoCache {
         };
         let to_main = pinned || freq_hint >= 2 || st.ghost_set.remove(&block);
         Some(Reservation { slot, to_main })
+    }
+
+    /// Reserves a free slot for `block` **without ever evicting** any existing resident block.
+    /// Returns `None` if no free slots remain.
+    pub fn reserve_no_evict(&self, block: u64, freq_hint: u8, pinned: bool) -> Option<Reservation> {
+        if self.total_slots == 0 {
+            return None;
+        }
+        let mut st = self.state.lock();
+        let slot = st.free.pop()?;
+        let to_main = pinned || freq_hint >= 2 || st.ghost_set.remove(&block);
+        Some(Reservation { slot, to_main })
+    }
+
+    /// Priority-aware slot reservation for pre-warming. Returns `(reservation, evicted_existing)`.
+    ///
+    /// Eviction order (lowest priority first):
+    /// 1. Free slots (zero evictions).
+    /// 2. Cold probation (`Q_SMALL`, unpinned, `freq == 0`, `ticket < job_start_ticket`).
+    /// 3. Cold main (`Q_MAIN`, unpinned, `freq == 0`, `ticket < job_start_ticket`).
+    /// 4. If `allow_warm_evict` (Tier 0/1 high-priority files): mildly warm (`freq <= 1`, unpinned,
+    ///    `ticket < job_start_ticket`) in `Q_SMALL` then `Q_MAIN`.
+    ///
+    /// Strictly protected (never evicted and their `freq`/`pin_credit` are never decremented):
+    /// - Pinned blocks (`PinFolder` rules)
+    /// - Actively hot blocks (`freq >= 2`)
+    /// - Blocks warmed by the current pre-warm job (`ticket >= job_start_ticket`)
+    pub fn reserve_for_prewarm(
+        &self,
+        block: u64,
+        freq_hint: u8,
+        pinned: bool,
+        job_start_ticket: u64,
+        allow_warm_evict: bool,
+        cursor: &mut PrewarmEvictCursor,
+    ) -> Option<(Reservation, bool)> {
+        if self.total_slots == 0 {
+            return None;
+        }
+        let mut st = self.state.lock();
+        if let Some(slot) = st.free.pop() {
+            let to_main = pinned || freq_hint >= 2 || st.ghost_set.remove(&block);
+            return Some((Reservation { slot, to_main }, false));
+        }
+
+        let mut victim: Option<u32> = None;
+
+        // Pass 1: Cold probation (Q_SMALL, freq == 0)
+        if !cursor.small_cold_exhausted {
+            victim = self.evict_queue_for_prewarm(&mut st, true, job_start_ticket, 0);
+            if victim.is_none() {
+                cursor.small_cold_exhausted = true;
+            }
+        }
+        // Pass 2: Idle main (Q_MAIN, freq == 0)
+        if victim.is_none() && !cursor.main_cold_exhausted {
+            victim = self.evict_queue_for_prewarm(&mut st, false, job_start_ticket, 0);
+            if victim.is_none() {
+                cursor.main_cold_exhausted = true;
+            }
+        }
+        // Pass 3 & 4: Mildly warm (freq <= 1), ONLY for high-priority (Tier 0/1) pre-warm files
+        if victim.is_none() && allow_warm_evict {
+            if !cursor.small_warm_exhausted {
+                victim = self.evict_queue_for_prewarm(&mut st, true, job_start_ticket, 1);
+                if victim.is_none() {
+                    cursor.small_warm_exhausted = true;
+                }
+            }
+            if victim.is_none() && !cursor.main_warm_exhausted {
+                victim = self.evict_queue_for_prewarm(&mut st, false, job_start_ticket, 1);
+                if victim.is_none() {
+                    cursor.main_warm_exhausted = true;
+                }
+            }
+        }
+
+        let slot = victim?;
+        let to_main = pinned || freq_hint >= 2 || st.ghost_set.remove(&block);
+        Some((Reservation { slot, to_main }, true))
+    }
+
+    fn evict_queue_for_prewarm(
+        &self,
+        st: &mut EvictState,
+        from_small: bool,
+        job_start_ticket: u64,
+        max_freq: u8,
+    ) -> Option<u32> {
+        let q_id = if from_small { Q_SMALL } else { Q_MAIN };
+        let mut remaining = if from_small { st.small.len() } else { st.main.len() };
+        while remaining > 0 {
+            remaining -= 1;
+            let (b, t) = if from_small {
+                st.small.pop_front()?
+            } else {
+                st.main.pop_front()?
+            };
+            enum Act {
+                Discard,
+                Keep,
+                Evict,
+            }
+            let act = {
+                let g = self.shards[shard_of(b)].read();
+                match g.get(&b) {
+                    Some(e) if e.ticket == t && e.queue.load(Ordering::Relaxed) == q_id => {
+                        if !e.pinned
+                            && e.ticket < job_start_ticket
+                            && e.freq.load(Ordering::Relaxed) <= max_freq
+                        {
+                            Act::Evict
+                        } else {
+                            Act::Keep
+                        }
+                    }
+                    _ => Act::Discard,
+                }
+            };
+            match act {
+                Act::Discard => continue,
+                Act::Keep => {
+                    if from_small {
+                        st.small.push_back((b, t));
+                    } else {
+                        st.main.push_back((b, t));
+                    }
+                }
+                Act::Evict => {
+                    match self.remove_victim_checked(st, b, t, from_small, job_start_ticket, max_freq) {
+                        VictimOutcome::Evicted(slot) => {
+                            if from_small {
+                                st.small_count -= 1;
+                            } else {
+                                st.main_count -= 1;
+                            }
+                            return Some(slot);
+                        }
+                        VictimOutcome::BecameProtected => {
+                            if from_small {
+                                st.small.push_back((b, t));
+                            } else {
+                                st.main.push_back((b, t));
+                            }
+                        }
+                        VictimOutcome::Gone => continue,
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn remove_victim_checked(
+        &self,
+        st: &mut EvictState,
+        block: u64,
+        ticket: u64,
+        to_ghost: bool,
+        job_start_ticket: u64,
+        max_freq: u8,
+    ) -> VictimOutcome {
+        let mut shard = self.shards[shard_of(block)].write();
+        match shard.get(&block) {
+            Some(e) if e.ticket == ticket => {
+                if e.pinned
+                    || e.ticket >= job_start_ticket
+                    || e.freq.load(Ordering::Relaxed) > max_freq
+                {
+                    return VictimOutcome::BecameProtected;
+                }
+            }
+            _ => return VictimOutcome::Gone,
+        }
+        let Some(e) = shard.remove(&block) else {
+            return VictimOutcome::Gone;
+        };
+        drop(shard);
+        self.slot_gen[e.slot as usize].fetch_add(1, Ordering::SeqCst);
+        self.resident.fetch_sub(1, Ordering::Relaxed);
+        self.evictions.fetch_add(1, Ordering::Relaxed);
+        if to_ghost {
+            if st.ghost_set.insert(block) {
+                st.ghost.push_back(block);
+            }
+            while st.ghost_set.len() > st.ghost_cap {
+                match st.ghost.pop_front() {
+                    Some(b) => {
+                        st.ghost_set.remove(&b);
+                    }
+                    None => break,
+                }
+            }
+        }
+        VictimOutcome::Evicted(e.slot)
     }
 
     pub fn release(&self, slot: u32) {
@@ -334,6 +614,82 @@ mod tests {
             assert!(c.resident_blocks() <= 10);
         }
         assert_eq!(c.resident_blocks(), 10);
+    }
+
+    #[test]
+    fn reserve_no_evict_stops_when_full_without_evictions() {
+        let c = S3FifoCache::new(6, 20);
+        assert_eq!(c.free_slots(), 6);
+        for b in 0..6 {
+            let r = c.reserve_no_evict(b, 2, false).expect("free slot should exist");
+            assert!(c.commit(b, r, false, || true));
+        }
+        assert_eq!(c.free_slots(), 0);
+        assert_eq!(c.resident_blocks(), 6);
+        assert!(c.reserve_no_evict(99, 3, true).is_none());
+        assert_eq!(c.evictions.load(Ordering::Relaxed), 0);
+        for b in 0..6 {
+            assert!(c.contains(b), "existing cached block {b} must not be evicted");
+        }
+    }
+
+    #[test]
+    fn reserve_for_prewarm_respects_priority_hierarchy_and_never_self_evicts() {
+        let c = S3FifoCache::new(6, 50);
+        // Fill all 6 slots with distinct priority levels:
+        // 1 = pinned (protected)
+        // 2 = hot main (freq == 2, protected)
+        // 3 = mildly warm main (freq == 1, evictable ONLY by high-priority prewarm)
+        // 4 = idle main (freq == 0, cold evictable)
+        // 5 = cold probation small (freq == 0, evicted FIRST)
+        // 6 = cold probation small (freq == 0, evicted SECOND)
+        assert!(insert(&c, 1, 2, true));
+        assert!(insert(&c, 2, 2, false));
+        c.lookup_hit(2);
+        c.lookup_hit(2);
+        assert!(insert(&c, 3, 2, false));
+        c.lookup_hit(3);
+        assert!(insert(&c, 4, 2, false));
+        assert!(insert(&c, 5, 0, false));
+        assert!(insert(&c, 6, 0, false));
+
+        let job_ticket = c.current_ticket();
+        let budget = c.prewarm_slot_budget(job_ticket);
+        assert_eq!(budget, PrewarmSlotBudget { free: 0, cold: 3, warm: 1 });
+
+        let mut cursor = PrewarmEvictCursor::default();
+        // First 2 evictions must take cold probation (5 and 6)
+        let (r1, ev1) = c.reserve_for_prewarm(100, 2, false, job_ticket, false, &mut cursor).unwrap();
+        assert!(ev1);
+        assert!(c.commit(100, r1, false, || true));
+        assert!(!c.contains(5));
+
+        let (r2, ev2) = c.reserve_for_prewarm(101, 2, false, job_ticket, false, &mut cursor).unwrap();
+        assert!(ev2);
+        assert!(c.commit(101, r2, false, || true));
+        assert!(!c.contains(6));
+
+        // 3rd eviction must take idle main (4)
+        let (r3, ev3) = c.reserve_for_prewarm(102, 2, false, job_ticket, false, &mut cursor).unwrap();
+        assert!(ev3);
+        assert!(c.commit(102, r3, false, || true));
+        assert!(!c.contains(4));
+
+        // Standard-priority pre-warm (allow_warm_evict = false) must NOT evict warm block 3, hot block 2, pinned 1, or current job (100..=102)
+        assert!(c.reserve_for_prewarm(103, 2, false, job_ticket, false, &mut cursor).is_none());
+        assert!(c.contains(3));
+
+        // High-priority pre-warm (allow_warm_evict = true) CAN evict mildly warm block 3
+        let (r4, ev4) = c.reserve_for_prewarm(104, 2, false, job_ticket, true, &mut cursor).unwrap();
+        assert!(ev4);
+        assert!(c.commit(104, r4, false, || true));
+        assert!(!c.contains(3));
+
+        // Now ONLY pinned (1), hot freq>=2 (2), and current-job blocks (100, 101, 102, 104) remain -> MUST return None!
+        assert!(c.reserve_for_prewarm(105, 2, true, job_ticket, true, &mut cursor).is_none());
+        for kept in [1, 2, 100, 101, 102, 104] {
+            assert!(c.contains(kept), "protected/current-job block {kept} must stay resident");
+        }
     }
 
     #[test]

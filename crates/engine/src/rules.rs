@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
@@ -308,12 +309,13 @@ impl RuleEngine {
         self.inner.read().pin.ranges()
     }
 
-    /// Extents `(start, len)` of all files below `folder` (for pre-warming).
-    pub fn folder_extents(&self, folder: &str) -> io::Result<Vec<(u64, u64)>> {
+    /// Validates `folder` immediately and returns either virtual extents or a validated real NTFS root
+    /// ready for background scanning, without performing the directory walk yet.
+    pub fn resolve_prewarm_source(&self, folder: &str) -> io::Result<PrewarmSource> {
         let g = self.inner.read();
         let trimmed = folder.trim();
         if let Some(v) = g.virtual_folders.get(trimmed) {
-            return Ok(v.clone());
+            return Ok(PrewarmSource::Virtual { extents: v.clone() });
         }
         let drive = extract_drive_letter(trimmed)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, PrewarmError::InvalidPath))?;
@@ -354,7 +356,11 @@ impl RuleEngine {
                 }
             }
             let cluster = cluster_size(path)?;
-            return Ok(walk_extents(path, *off, cluster, &|_| true));
+            return Ok(PrewarmSource::Real {
+                path: path.to_path_buf(),
+                part_offset: *off,
+                cluster_size: cluster,
+            });
         }
 
         if g.sandbox_mode {
@@ -371,6 +377,259 @@ impl RuleEngine {
             },
         ))
     }
+
+    /// Snapshots enabled path/extension rules so background scanners can filter files without
+    /// holding the `RuleEngine` lock.
+    pub fn path_rule_matcher(&self) -> PathRuleMatcher {
+        let g = self.inner.read();
+        PathRuleMatcher::from_rules(&g.rules)
+    }
+
+    /// Extents `(start, len)` of all files below `folder` (for pre-warming).
+    pub fn folder_extents(&self, folder: &str) -> io::Result<Vec<(u64, u64)>> {
+        match self.resolve_prewarm_source(folder)? {
+            PrewarmSource::Virtual { extents } => Ok(extents),
+            PrewarmSource::Real { path, part_offset, cluster_size } => {
+                Ok(walk_extents(&path, part_offset, cluster_size, &|_| true))
+            }
+        }
+    }
+}
+
+/// Validated target for pre-warming returned by [`RuleEngine::resolve_prewarm_source`].
+#[derive(Clone, Debug)]
+pub enum PrewarmSource {
+    Virtual { extents: Vec<(u64, u64)> },
+    Real { path: PathBuf, part_offset: u64, cluster_size: u64 },
+}
+
+/// Snapshot of enabled Exclude/Pin rules for lock-free path matching during folder scanning.
+#[derive(Clone, Debug, Default)]
+pub struct PathRuleMatcher {
+    exclude_exts: Vec<String>,
+    exclude_dirs: Vec<String>,
+    pin_dirs: Vec<String>,
+}
+
+fn normalize_win_path(p: &str) -> String {
+    let trimmed = p.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let mut s = stripped.replace('/', "\\").to_ascii_lowercase();
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+fn path_under_dir(norm_path: &str, norm_dir: &str) -> bool {
+    if norm_dir.is_empty() {
+        return false;
+    }
+    if norm_path == norm_dir {
+        return true;
+    }
+    if norm_dir.ends_with('\\') {
+        norm_path.starts_with(norm_dir)
+    } else {
+        norm_path.starts_with(norm_dir)
+            && norm_path.as_bytes().get(norm_dir.len()) == Some(&b'\\')
+    }
+}
+
+impl PathRuleMatcher {
+    pub fn from_rules(rules: &[CacheRule]) -> Self {
+        let mut m = PathRuleMatcher::default();
+        for r in rules.iter().filter(|r| r.enabled) {
+            match &r.kind {
+                CacheRuleKind::ExcludeExtension(ext) => {
+                    let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                    if !clean.is_empty() {
+                        m.exclude_exts.push(clean);
+                    }
+                }
+                CacheRuleKind::ExcludeFolder(dir) => {
+                    let norm = normalize_win_path(dir);
+                    if !norm.is_empty() {
+                        m.exclude_dirs.push(norm);
+                    }
+                }
+                CacheRuleKind::PinFolder(dir) => {
+                    let norm = normalize_win_path(dir);
+                    if !norm.is_empty() {
+                        m.pin_dirs.push(norm);
+                    }
+                }
+            }
+        }
+        m
+    }
+
+    pub fn is_dir_excluded(&self, path: &Path) -> bool {
+        if self.exclude_dirs.is_empty() {
+            return false;
+        }
+        let norm = normalize_win_path(&path.to_string_lossy());
+        self.exclude_dirs.iter().any(|d| path_under_dir(&norm, d))
+    }
+
+    pub fn is_file_excluded(&self, path: &Path) -> bool {
+        if !self.exclude_exts.is_empty() {
+            if let Some(ext) = path.extension() {
+                let ext_l = ext.to_string_lossy().to_ascii_lowercase();
+                if self.exclude_exts.iter().any(|e| e == &ext_l) {
+                    return true;
+                }
+            }
+        }
+        self.is_dir_excluded(path)
+    }
+
+    pub fn is_pinned(&self, path: &Path) -> bool {
+        if self.pin_dirs.is_empty() {
+            return false;
+        }
+        let norm = normalize_win_path(&path.to_string_lossy());
+        self.pin_dirs.iter().any(|d| path_under_dir(&norm, d))
+    }
+}
+
+/// A candidate file discovered during pre-warm scanning, ranked by HDD→SSD caching efficiency.
+#[derive(Clone, Debug)]
+pub struct PrewarmCandidateFile {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub pinned: bool,
+    /// Lower tier = higher HDD seek-avoidance value per byte of cache space (0 = highest).
+    pub tier: u8,
+}
+
+/// Result of scanning a folder for pre-warm candidates.
+#[derive(Clone, Debug, Default)]
+pub struct PrewarmScanResult {
+    pub files: Vec<PrewarmCandidateFile>,
+    pub files_scanned: u64,
+    pub files_excluded: u64,
+    pub total_candidate_bytes: u64,
+    pub cancelled: bool,
+}
+
+/// Classifies a file into an HDD→SSD efficiency tier (lower = higher speedup per cached byte):
+/// - `0`: Explicitly covered by a Pin folder rule.
+/// - `1`: High random-I/O value (executables, libraries, shaders, scripts, configs, databases,
+///        indices) or small non-streaming files (<= 4 MiB) where HDD seek overhead dominates.
+/// - `2`: Medium general data/assets (<= 256 MiB, non-streaming).
+/// - `3`: Streaming media, disk images, compressed archives, or huge monolithic files (> 256 MiB).
+pub fn classify_file_efficiency(path: &Path, size_bytes: u64, pinned: bool) -> u8 {
+    if pinned {
+        return 0;
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    const STREAMING_OR_ARCHIVE_EXTS: &[&str] = &[
+        "mkv", "mp4", "avi", "mov", "m4v", "webm", "wmv", "ts", "m2ts", "mpg", "mpeg", "flv",
+        "flac", "wav", "mp3", "ogg", "aac", "m4a", "opus",
+        "iso", "img", "vhd", "vhdx", "vmdk", "qcow2",
+        "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "bak",
+    ];
+    if STREAMING_OR_ARCHIVE_EXTS.contains(&ext.as_str()) {
+        return 3;
+    }
+
+    const HIGH_VALUE_EXTS: &[&str] = &[
+        "exe", "dll", "sys", "pyd", "so", "ocx", "cpl", "drv",
+        "ini", "cfg", "conf", "json", "xml", "yaml", "yml", "toml", "manifest",
+        "db", "sqlite", "sqlite3", "ldb", "idx", "toc", "cat", "dat", "bin",
+        "cso", "spv", "hlsl", "glsl", "fx", "shader", "pso", "ushaderbytecode",
+        "lua", "luac", "py", "pyc", "js", "ts", "cs", "rs", "h", "hpp", "c", "cpp",
+        "esm", "esp", "esl", "bsa", "ba2", "vpk", "pak", "ucas", "utoc",
+        "ttf", "otf", "woff", "woff2",
+    ];
+
+    const SMALL_FILE_THRESHOLD: u64 = 4 * 1024 * 1024; // 4 MiB
+    const LARGE_FILE_THRESHOLD: u64 = 256 * 1024 * 1024; // 256 MiB
+
+    if size_bytes <= SMALL_FILE_THRESHOLD {
+        return 1;
+    }
+    if size_bytes > LARGE_FILE_THRESHOLD {
+        return 3;
+    }
+    if HIGH_VALUE_EXTS.contains(&ext.as_str()) && size_bytes <= 64 * 1024 * 1024 {
+        return 1;
+    }
+    2
+}
+
+/// Recursively walks `dir`, skips excluded folders/files, classifies files by caching efficiency,
+/// and returns them sorted by `(tier, size_bytes)` (highest seek-avoidance value per byte first).
+pub fn scan_prewarm_candidates<F>(
+    dir: &Path,
+    matcher: &PathRuleMatcher,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> PrewarmScanResult
+where
+    F: FnMut(u64, u64),
+{
+    let mut res = PrewarmScanResult::default();
+    if matcher.is_dir_excluded(dir) {
+        return res;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    let mut since_report = 0u64;
+
+    while let Some(d) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            res.cancelled = true;
+            return res;
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for ent in rd.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                res.cancelled = true;
+                return res;
+            }
+            let Ok(ft) = ent.file_type() else { continue };
+            let p = ent.path();
+            if ft.is_dir() {
+                if !matcher.is_dir_excluded(&p) {
+                    stack.push(p);
+                }
+            } else if ft.is_file() {
+                res.files_scanned += 1;
+                since_report += 1;
+                if matcher.is_file_excluded(&p) {
+                    res.files_excluded += 1;
+                } else if let Ok(meta) = ent.metadata() {
+                    let size = meta.len();
+                    if size > 0 {
+                        let pinned = matcher.is_pinned(&p);
+                        let tier = classify_file_efficiency(&p, size, pinned);
+                        res.total_candidate_bytes = res.total_candidate_bytes.saturating_add(size);
+                        res.files.push(PrewarmCandidateFile {
+                            path: p,
+                            size_bytes: size,
+                            pinned,
+                            tier,
+                        });
+                    }
+                }
+                if since_report >= 64 {
+                    since_report = 0;
+                    on_progress(res.files_scanned, res.files_excluded);
+                }
+            }
+        }
+    }
+
+    on_progress(res.files_scanned, res.files_excluded);
+    // Prioritize highest-efficiency tiers, and smallest files first within each tier
+    // (maximizing HDD seeks eliminated per MiB of SSD cache space).
+    res.files.sort_unstable_by_key(|f| (f.tier, f.size_bytes));
+    res
 }
 
 fn resolve_rule(g: &Inner, kind: &CacheRuleKind) -> Vec<(u64, u64)> {
@@ -639,5 +898,49 @@ mod tests {
         std::fs::write(&file_path, b"hello").unwrap();
         let e = prod.folder_extents(&file_path.to_string_lossy()).unwrap_err();
         assert_eq!(e.get_ref().and_then(|x| x.downcast_ref::<PrewarmError>()), Some(&PrewarmError::NotADirectory));
+    }
+
+    #[test]
+    fn efficiency_ranking_and_path_rules_prioritize_seek_heavy_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub_excl = tmp.path().join("Excluded");
+        let sub_pin = tmp.path().join("Hot");
+        std::fs::create_dir_all(&sub_excl).unwrap();
+        std::fs::create_dir_all(&sub_pin).unwrap();
+
+        std::fs::write(sub_excl.join("skip.dll"), vec![0u8; 4096]).unwrap();
+        std::fs::write(sub_pin.join("pinned.pak"), vec![0u8; 32 * 1024]).unwrap();
+        std::fs::write(tmp.path().join("tiny.ini"), vec![0u8; 1024]).unwrap();
+        std::fs::write(tmp.path().join("game.exe"), vec![0u8; 16 * 1024]).unwrap();
+        std::fs::write(tmp.path().join("movie.mkv"), vec![0u8; 8192]).unwrap();
+        std::fs::write(tmp.path().join("ignored.tmp"), vec![0u8; 2048]).unwrap();
+
+        let rules = vec![
+            CacheRule { id: 1, kind: CacheRuleKind::ExcludeExtension("tmp".into()), enabled: true },
+            CacheRule {
+                id: 2,
+                kind: CacheRuleKind::ExcludeFolder(sub_excl.to_string_lossy().into()),
+                enabled: true,
+            },
+            CacheRule {
+                id: 3,
+                kind: CacheRuleKind::PinFolder(sub_pin.to_string_lossy().into()),
+                enabled: true,
+            },
+        ];
+        let matcher = PathRuleMatcher::from_rules(&rules);
+        let cancel = AtomicBool::new(false);
+        let scan = scan_prewarm_candidates(tmp.path(), &matcher, &cancel, |_, _| {});
+        assert!(!scan.cancelled);
+        assert_eq!(scan.files_excluded, 1); // ignored.tmp (Excluded dir was pruned before visiting)
+        let names: Vec<String> = scan
+            .files
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        // Order: Tier 0 (pinned.pak) -> Tier 1 smallest-first (tiny.ini, game.exe) -> Tier 3 (movie.mkv)
+        assert_eq!(names, vec!["pinned.pak", "tiny.ini", "game.exe", "movie.mkv"]);
+        assert!(scan.files[0].pinned);
+        assert!(!scan.files[1].pinned);
     }
 }

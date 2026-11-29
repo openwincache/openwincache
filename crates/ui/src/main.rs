@@ -11,9 +11,9 @@ use clap::Parser;
 use errors::FolderTarget;
 use openwincache_protocol::{
     pipe, CacheBackendKind, CacheMode, CacheRule, CacheRuleKind, DiskInfo, EnginePolicy,
-    IpcRequest, IpcResponse, PartitionInfo, ServiceMode, SetupConfig, SetupState,
-    TelemetrySnapshot, VolumeInfo, WorkloadProfile, DEFAULT_ISCSI_PORT, DEFAULT_PIPE_NAME,
-    SANDBOX_PIPE_NAME,
+    IpcRequest, IpcResponse, PartitionInfo, PrewarmPhase, PrewarmStatus, ServiceMode, SetupConfig,
+    SetupState, TelemetrySnapshot, VolumeInfo, WorkloadProfile, DEFAULT_ISCSI_PORT,
+    DEFAULT_PIPE_NAME, SANDBOX_PIPE_NAME,
 };
 use parking_lot::Mutex;
 use slint::{ModelRc, SharedString, VecModel};
@@ -21,8 +21,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 slint::include_modules!();
@@ -54,18 +53,47 @@ struct Args {
 enum UiCmd {
     Ipc(IpcRequest),
     LaunchSandbox,
-    Refresh,
+}
+
+/// Lightweight wake-up signal so background polling threads react immediately to user actions
+/// without busy-looping or blocking one another.
+struct Nudge {
+    flag: StdMutex<bool>,
+    cv: Condvar,
+}
+
+impl Nudge {
+    fn new() -> Self {
+        Nudge { flag: StdMutex::new(false), cv: Condvar::new() }
+    }
+    fn notify(&self) {
+        if let Ok(mut f) = self.flag.lock() {
+            *f = true;
+            self.cv.notify_all();
+        }
+    }
+    fn wait_timeout(&self, dur: Duration) {
+        if let Ok(mut f) = self.flag.lock() {
+            if !*f {
+                let (guard, _) = self.cv.wait_timeout(f, dur).unwrap_or_else(|e| e.into_inner());
+                f = guard;
+            }
+            *f = false;
+        }
+    }
 }
 
 enum PollMsg {
     Connected {
         setup: SetupState,
-        disks: Option<Vec<DiskInfo>>,
-        volumes: Option<Vec<VolumeInfo>>,
-        partitions: Option<Vec<PartitionInfo>>,
         telemetry: Option<TelemetrySnapshot>,
         policy: Option<(WorkloadProfile, EnginePolicy)>,
         rules: Vec<CacheRule>,
+    },
+    StorageSnapshot {
+        disks: Option<Vec<DiskInfo>>,
+        volumes: Option<Vec<VolumeInfo>>,
+        partitions: Option<Vec<PartitionInfo>>,
     },
     Disconnected {
         is_error: bool,
@@ -74,6 +102,7 @@ enum PollMsg {
     ActionResult {
         is_setup: bool,
         is_policy: bool,
+        silent_on_ok: bool,
         ok: bool,
         message: String,
     },
@@ -226,41 +255,135 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let picker_open = Arc::new(AtomicBool::new(false));
     let elevating = Arc::new(AtomicBool::new(false));
     let auto_elevate_attempted = Arc::new(AtomicBool::new(auto_elevate_done));
+    let ui_closing = Arc::new(AtomicBool::new(false));
+    let is_connected_bg = Arc::new(AtomicBool::new(false));
+    let telemetry_nudge = Arc::new(Nudge::new());
+    let storage_nudge = Arc::new(Nudge::new());
 
-    let pipe_bg = active_pipe.clone();
-    let sb_bg = managed_sandbox.clone();
-    let disks_bg = cached_disks.clone();
-    let cfg_bg = last_setup_cfg.clone();
-    std::thread::Builder::new().name("owc-ui-poller".into()).spawn(move || {
-        let mut last_poll = Instant::now() - Duration::from_secs(10);
-        let mut last_storage_poll = Instant::now() - Duration::from_secs(60);
-        let mut storage_dirty = true;
-        let mut was_connected_bg = false;
-        loop {
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    UiCmd::Refresh => {
-                        storage_dirty = true;
-                        last_poll = Instant::now() - Duration::from_secs(10);
+    // Thread 1: Fast live telemetry & setup-state poller.
+    // Runs strictly lightweight IPC calls so Hit Rate, Cache Used, I/O counters, and
+    // Pre-warm progress update automatically every 250-500ms without ever stalling on
+    // slow storage IOCTLs or mutating user actions.
+    {
+        let pipe_bg = active_pipe.clone();
+        let weak_tel = weak.clone();
+        let closing = ui_closing.clone();
+        let connected_flag = is_connected_bg.clone();
+        let tel_nudge = telemetry_nudge.clone();
+        let st_nudge = storage_nudge.clone();
+        std::thread::Builder::new().name("owc-ui-telemetry".into()).spawn(move || {
+            let mut was_connected = false;
+            loop {
+                if closing.load(Ordering::Relaxed) {
+                    break;
+                }
+                let msg = poll_telemetry_once(&pipe_bg, auto_discover);
+                let mut prewarm_active = false;
+                if let PollMsg::Connected { ref telemetry, .. } = msg {
+                    if let Some(ref t) = telemetry {
+                        prewarm_active = t.prewarm.phase.is_active();
                     }
+                    connected_flag.store(true, Ordering::Relaxed);
+                    if !was_connected {
+                        was_connected = true;
+                        st_nudge.notify();
+                    }
+                } else {
+                    connected_flag.store(false, Ordering::Relaxed);
+                    was_connected = false;
+                }
+                let w = weak_tel.clone();
+                if slint::invoke_from_event_loop(move || {
+                    if let Some(a) = w.upgrade() {
+                        apply_poll(&a, msg);
+                    }
+                })
+                .is_err()
+                {
+                    break;
+                }
+                // Poll faster while pre-warming so the live progress bar & cache usage climb smoothly.
+                let interval = if prewarm_active {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_millis(500)
+                };
+                tel_nudge.wait_timeout(interval);
+            }
+        })?;
+    }
+
+    // Thread 2: Background storage discovery (disks, volumes, partitions).
+    // Isolated from telemetry so Windows storage IOCTLs never pause live metric updates.
+    {
+        let pipe_bg = active_pipe.clone();
+        let weak_st = weak.clone();
+        let closing = ui_closing.clone();
+        let connected_flag = is_connected_bg.clone();
+        let st_nudge = storage_nudge.clone();
+        std::thread::Builder::new().name("owc-ui-storage".into()).spawn(move || {
+            loop {
+                if closing.load(Ordering::Relaxed) {
+                    break;
+                }
+                if connected_flag.load(Ordering::Relaxed) {
+                    let pipe_now = pipe_bg.lock().clone();
+                    let msg = poll_storage_once(&pipe_now);
+                    let w = weak_st.clone();
+                    if slint::invoke_from_event_loop(move || {
+                        if let Some(a) = w.upgrade() {
+                            apply_poll(&a, msg);
+                        }
+                    })
+                    .is_err()
+                    {
+                        break;
+                    }
+                    st_nudge.wait_timeout(Duration::from_secs(15));
+                } else {
+                    st_nudge.wait_timeout(Duration::from_secs(2));
+                }
+            }
+        })?;
+    }
+
+    // Thread 3: Action executor for mutating IPC requests and sandbox launching.
+    // Runs independently of telemetry polling so slow actions (Flush, Reset, Resize, Setup)
+    // never freeze live metrics on the dashboard.
+    {
+        let pipe_bg = active_pipe.clone();
+        let sb_bg = managed_sandbox.clone();
+        let disks_bg = cached_disks.clone();
+        let cfg_bg = last_setup_cfg.clone();
+        let weak_act = weak.clone();
+        let tel_nudge = telemetry_nudge.clone();
+        let st_nudge = storage_nudge.clone();
+        std::thread::Builder::new().name("owc-ui-actions".into()).spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
                     UiCmd::LaunchSandbox => {
                         let res = launch_sandbox_child(&sb_bg, &pipe_bg);
                         let (ok, message) = match res {
                             Ok(m) => (true, m),
                             Err(e) => (false, e),
                         };
-                        let w = weak.clone();
+                        let w = weak_act.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(a) = w.upgrade() {
                                 apply_poll(&a, PollMsg::SandboxLaunchDone { ok, message });
                             }
                         });
-                        storage_dirty = true;
-                        last_poll = Instant::now() - Duration::from_secs(10);
+                        tel_nudge.notify();
+                        st_nudge.notify();
                     }
                     UiCmd::Ipc(req) => {
                         let is_setup = matches!(req, IpcRequest::ApplySetup(_));
-                        let is_policy = matches!(req, IpcRequest::SetPolicy(_) | IpcRequest::SetProfile(_));
+                        let is_policy =
+                            matches!(req, IpcRequest::SetPolicy(_) | IpcRequest::SetProfile(_));
+                        let silent_on_ok = matches!(
+                            req,
+                            IpcRequest::TriggerPrewarm { .. } | IpcRequest::CancelPrewarm
+                        );
                         let is_slow = matches!(
                             req,
                             IpcRequest::ApplySetup(_)
@@ -269,7 +392,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 | IpcRequest::FlushDirty
                                 | IpcRequest::ResetCache
                                 | IpcRequest::ResizeCache { .. }
-                                | IpcRequest::TriggerPrewarm { .. }
                         );
                         let touches_storage = matches!(
                             req,
@@ -298,51 +420,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 (false, errors::translate_transport_error(&e))
                             }
                         };
-                        let w = weak.clone();
+                        let w = weak_act.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(a) = w.upgrade() {
-                                apply_poll(&a, PollMsg::ActionResult { is_setup, is_policy, ok, message });
+                                apply_poll(
+                                    &a,
+                                    PollMsg::ActionResult {
+                                        is_setup,
+                                        is_policy,
+                                        silent_on_ok,
+                                        ok,
+                                        message,
+                                    },
+                                );
                             }
                         });
+                        tel_nudge.notify();
                         if touches_storage {
-                            storage_dirty = true;
+                            st_nudge.notify();
                         }
-                        last_poll = Instant::now() - Duration::from_secs(10);
                     }
                 }
             }
-
-            if last_poll.elapsed() >= Duration::from_millis(500) {
-                last_poll = Instant::now();
-                // Query physical disk/volume/partition lists only on connect, Refresh, config change,
-                // or every 15s (instead of every 500ms) to avoid hammering disk IOCTLs and keeping HDDs awake.
-                let fetch_storage =
-                    storage_dirty || !was_connected_bg || last_storage_poll.elapsed() >= Duration::from_secs(15);
-                let msg = poll_once(&pipe_bg, auto_discover, fetch_storage);
-                if matches!(msg, PollMsg::Connected { .. }) {
-                    was_connected_bg = true;
-                    if fetch_storage {
-                        storage_dirty = false;
-                        last_storage_poll = Instant::now();
-                    }
-                } else {
-                    was_connected_bg = false;
-                    storage_dirty = true;
-                }
-                let w = weak.clone();
-                if slint::invoke_from_event_loop(move || {
-                    if let Some(a) = w.upgrade() {
-                        apply_poll(&a, msg);
-                    }
-                })
-                .is_err()
-                {
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    })?;
+        })?;
+    }
 
     // Store shared state on UI callbacks
     {
@@ -357,7 +458,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
-        let tx = cmd_tx.clone();
+        let tel_nudge = telemetry_nudge.clone();
+        let st_nudge = storage_nudge.clone();
         let w = app.as_weak();
         app.on_refresh_now(move || {
             if let Some(a) = w.upgrade() {
@@ -365,7 +467,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     clear_status(&a);
                 }
             }
-            let _ = tx.send(UiCmd::Refresh);
+            tel_nudge.notify();
+            st_nudge.notify();
         });
     }
     {
@@ -521,12 +624,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
-        let tx = cmd_tx.clone();
+        let st_nudge = storage_nudge.clone();
         let w = app.as_weak();
         let last_cfg = last_setup_cfg.clone();
         let vols = cached_volumes.clone();
         app.on_open_wizard(move || {
-            let _ = tx.send(UiCmd::Refresh);
+            st_nudge.notify();
             if let Some(a) = w.upgrade() {
                 if let Some(cfg) = last_cfg.lock().clone() {
                     prefill_wizard_from_config(&a, &cfg, &vols.lock());
@@ -704,7 +807,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match errors::validate_folder_for_cached_drive(&f, &allowed, FolderTarget::Prewarm) {
                 Ok(valid) => {
                     if let Some(a) = w.upgrade() {
-                        set_status(&a, "info", "Pre-warming folder…");
+                        a.set_prewarm_cancelling(false);
+                        if a.get_status_severity() == "critical" {
+                            clear_status(&a);
+                        }
                     }
                     let _ = tx.send(UiCmd::Ipc(IpcRequest::TriggerPrewarm { folder: valid }));
                 }
@@ -714,6 +820,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        });
+    }
+    {
+        let pipe_cancel = active_pipe.clone();
+        let tel_nudge = telemetry_nudge.clone();
+        let w = app.as_weak();
+        app.on_cancel_prewarm(move || {
+            if let Some(a) = w.upgrade() {
+                a.set_prewarm_cancelling(true);
+            }
+            // Dispatch CancelPrewarm on a dedicated one-shot thread so it never waits
+            // behind any other IPC command.
+            let pipe_now = pipe_cancel.lock().clone();
+            let nudge = tel_nudge.clone();
+            let _ = std::thread::Builder::new().name("owc-prewarm-cancel".into()).spawn(move || {
+                let _ = pipe::request(&pipe_now, &IpcRequest::CancelPrewarm, Duration::from_secs(5));
+                nudge.notify();
+            });
         });
     }
     {
@@ -866,7 +990,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     app.run()?;
 
-    // Ensure any UI-launched virtual sandbox child exits cleanly on window close
+    // Wake and stop background worker threads cleanly, and shut down any UI-launched sandbox child.
+    ui_closing.store(true, Ordering::SeqCst);
+    telemetry_nudge.notify();
+    storage_nudge.notify();
     managed_sandbox.lock().shutdown();
     Ok(())
 }
@@ -1113,7 +1240,7 @@ fn disconnected_poll_msg(res: std::io::Result<IpcResponse>) -> PollMsg {
     }
 }
 
-fn poll_once(active_pipe: &Arc<Mutex<String>>, auto_discover: bool, fetch_storage: bool) -> PollMsg {
+fn poll_telemetry_once(active_pipe: &Arc<Mutex<String>>, auto_discover: bool) -> PollMsg {
     let mut pipe_name = active_pipe.lock().clone();
     let setup = match pipe::request(&pipe_name, &IpcRequest::GetSetupState, Duration::from_secs(2))
     {
@@ -1140,24 +1267,6 @@ fn poll_once(active_pipe: &Arc<Mutex<String>>, auto_discover: bool, fetch_storag
         }
     };
 
-    let (disks, volumes, partitions) = if fetch_storage {
-        let d = match pipe::request(&pipe_name, &IpcRequest::ListDisks, Duration::from_secs(3)) {
-            Ok(IpcResponse::Disks(d)) => Some(d),
-            _ => None,
-        };
-        let v = match pipe::request(&pipe_name, &IpcRequest::ListVolumes, Duration::from_secs(3)) {
-            Ok(IpcResponse::Volumes(v)) => Some(v),
-            _ => None,
-        };
-        let p = match pipe::request(&pipe_name, &IpcRequest::ListPartitions, Duration::from_secs(3)) {
-            Ok(IpcResponse::Partitions(p)) => Some(p),
-            _ => None,
-        };
-        (d, v, p)
-    } else {
-        (None, None, None)
-    };
-
     let (telemetry, policy, rules) = if setup.running {
         let t = match pipe::request(&pipe_name, &IpcRequest::GetTelemetry, Duration::from_secs(2))
         {
@@ -1177,7 +1286,189 @@ fn poll_once(active_pipe: &Arc<Mutex<String>>, auto_discover: bool, fetch_storag
         (None, None, vec![])
     };
 
-    PollMsg::Connected { setup, disks, volumes, partitions, telemetry, policy, rules }
+    PollMsg::Connected { setup, telemetry, policy, rules }
+}
+
+fn poll_storage_once(pipe_name: &str) -> PollMsg {
+    let disks = match pipe::request(pipe_name, &IpcRequest::ListDisks, Duration::from_secs(3)) {
+        Ok(IpcResponse::Disks(d)) => Some(d),
+        _ => None,
+    };
+    let volumes = match pipe::request(pipe_name, &IpcRequest::ListVolumes, Duration::from_secs(3)) {
+        Ok(IpcResponse::Volumes(v)) => Some(v),
+        _ => None,
+    };
+    let partitions =
+        match pipe::request(pipe_name, &IpcRequest::ListPartitions, Duration::from_secs(3)) {
+            Ok(IpcResponse::Partitions(p)) => Some(p),
+            _ => None,
+        };
+    PollMsg::StorageSnapshot { disks, volumes, partitions }
+}
+
+fn sync_prewarm_to_ui(a: &AppWindow, p: &PrewarmStatus) {
+    let active = p.phase.is_active();
+    a.set_prewarm_active(active);
+    if !active {
+        a.set_prewarm_cancelling(false);
+    }
+    match p.phase {
+        PrewarmPhase::Idle => {
+            a.set_prewarm_phase("idle".into());
+            a.set_prewarm_progress(0.0);
+            a.set_prewarm_title("".into());
+            a.set_prewarm_detail("".into());
+            a.set_prewarm_badge("".into());
+            a.set_prewarm_badge_kind("neutral".into());
+        }
+        PrewarmPhase::Scanning => {
+            a.set_prewarm_phase("scanning".into());
+            a.set_prewarm_progress(0.0);
+            a.set_prewarm_title(format!("Scanning \"{}\"", p.folder).into());
+            a.set_prewarm_badge("Scanning".into());
+            a.set_prewarm_badge_kind("accent".into());
+            let detail = if p.files_scanned > 0 {
+                format!(
+                    "{} files inspected — ranking highest-impact files for available cache capacity…",
+                    p.files_scanned
+                )
+            } else {
+                "Inspecting folder contents and applying cache rules…".into()
+            };
+            a.set_prewarm_detail(detail.into());
+        }
+        PrewarmPhase::Warming => {
+            let ratio = if p.total_bytes == 0 {
+                1.0
+            } else {
+                (p.warmed_bytes as f32 / p.total_bytes as f32).clamp(0.0, 1.0)
+            };
+            let pct = (ratio * 100.0).round() as u32;
+            a.set_prewarm_phase("warming".into());
+            a.set_prewarm_progress(ratio);
+            a.set_prewarm_title(format!("Pre-warming \"{}\"", p.folder).into());
+            a.set_prewarm_badge(format!("{pct}%").into());
+            a.set_prewarm_badge_kind("accent".into());
+            let mut detail = format!(
+                "{} / {} warmed  ·  {} files selected",
+                fmt_mib(p.warmed_bytes),
+                fmt_mib(p.total_bytes),
+                p.files_selected
+            );
+            if p.replaced_bytes > 0 {
+                detail.push_str(&format!(
+                    "  ·  {} cold cache replaced",
+                    fmt_mib(p.replaced_bytes)
+                ));
+            }
+            if p.capped_by_capacity && p.files_skipped > 0 {
+                detail.push_str(&format!(
+                    "  ·  {} skipped to protect hot/pinned data",
+                    p.files_skipped
+                ));
+            } else if p.already_cached_bytes > 0 {
+                detail.push_str(&format!(
+                    "  ·  {} already cached",
+                    fmt_mib(p.already_cached_bytes)
+                ));
+            }
+            a.set_prewarm_detail(detail.into());
+        }
+        PrewarmPhase::Completed => {
+            a.set_prewarm_phase("completed".into());
+            a.set_prewarm_progress(1.0);
+            a.set_prewarm_title(format!("Finished pre-warming \"{}\"", p.folder).into());
+            if p.capped_by_capacity {
+                a.set_prewarm_badge("Smart-capped".into());
+                a.set_prewarm_badge_kind("caution".into());
+            } else {
+                a.set_prewarm_badge("Completed".into());
+                a.set_prewarm_badge_kind("success".into());
+            }
+            let detail = if p.warmed_bytes == 0 && p.already_cached_bytes > 0 {
+                format!(
+                    "All eligible files ({}) were already in the SSD cache. No disk reads were needed.",
+                    fmt_mib(p.already_cached_bytes)
+                )
+            } else if p.warmed_bytes == 0 {
+                "No eligible files needed pre-warming (folder is empty or excluded by rules).".into()
+            } else {
+                let mut parts = Vec::new();
+                if p.replaced_bytes > 0 {
+                    parts.push(format!("replaced {} of older cold cache", fmt_mib(p.replaced_bytes)));
+                }
+                if p.already_cached_bytes > 0 {
+                    parts.push(format!("{} already cached", fmt_mib(p.already_cached_bytes)));
+                }
+                if p.capped_by_capacity && p.files_skipped > 0 {
+                    parts.push(format!(
+                        "{} larger or lower-priority files skipped to protect hot/pinned cache",
+                        p.files_skipped
+                    ));
+                }
+                if parts.is_empty() {
+                    format!(
+                        "Warmed {} across {} files into your SSD cache.",
+                        fmt_mib(p.warmed_bytes),
+                        p.files_selected
+                    )
+                } else {
+                    format!(
+                        "Warmed {} across {} files ({}).",
+                        fmt_mib(p.warmed_bytes),
+                        p.files_selected,
+                        parts.join("; ")
+                    )
+                }
+            };
+            a.set_prewarm_detail(detail.into());
+        }
+        PrewarmPhase::Cancelled => {
+            let ratio = if p.total_bytes > 0 {
+                (p.warmed_bytes as f32 / p.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            a.set_prewarm_phase("cancelled".into());
+            a.set_prewarm_progress(ratio);
+            a.set_prewarm_title(format!("Pre-warm cancelled for \"{}\"", p.folder).into());
+            a.set_prewarm_badge("Cancelled".into());
+            a.set_prewarm_badge_kind("caution".into());
+            let detail = if p.warmed_bytes > 0 {
+                format!(
+                    "{} was warmed before cancelling and remains in your SSD cache.",
+                    fmt_mib(p.warmed_bytes)
+                )
+            } else {
+                "Stopped before any new data was cached.".into()
+            };
+            a.set_prewarm_detail(detail.into());
+        }
+        PrewarmPhase::CacheFull => {
+            a.set_prewarm_phase("cache_full".into());
+            a.set_prewarm_progress(0.0);
+            a.set_prewarm_title("Cache is full of protected data".into());
+            a.set_prewarm_badge("Protected".into());
+            a.set_prewarm_badge_kind("caution".into());
+            a.set_prewarm_detail(
+                "All cache space is currently held by pinned folders or actively hot files, so nothing was evicted. Clear the cache or increase its size in Storage to make room."
+                    .into(),
+            );
+        }
+        PrewarmPhase::Failed => {
+            a.set_prewarm_phase("failed".into());
+            a.set_prewarm_progress(0.0);
+            a.set_prewarm_title(format!("Pre-warm failed for \"{}\"", p.folder).into());
+            a.set_prewarm_badge("Failed".into());
+            a.set_prewarm_badge_kind("critical".into());
+            a.set_prewarm_detail(
+                p.error
+                    .clone()
+                    .unwrap_or_else(|| "An I/O error occurred while reading the folder.".into())
+                    .into(),
+            );
+        }
+    }
 }
 
 fn init_wizard_defaults(
@@ -1310,7 +1601,7 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 }
             }
         }
-        PollMsg::ActionResult { is_setup, is_policy, ok, message } => {
+        PollMsg::ActionResult { is_setup, is_policy, silent_on_ok, ok, message } => {
             if is_setup {
                 a.set_wizard_busy(false);
                 if ok {
@@ -1324,24 +1615,12 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
             if is_policy && ok {
                 a.set_policy_dirty(false);
             }
-            set_status(a, if ok { "success" } else { "critical" }, message);
-        }
-        PollMsg::Connected { setup, disks, volumes, partitions, telemetry, policy, rules } => {
-            let was_connected = a.get_connected();
-            a.set_connected(true);
-            if !was_connected && a.get_status_severity() == "info" {
-                clear_status(a);
+            if !ok || !silent_on_ok {
+                set_status(a, if ok { "success" } else { "critical" }, message);
             }
-            a.set_configured(setup.configured && setup.running);
-            a.set_mode_badge(
-                match setup.service_mode {
-                    ServiceMode::Sandbox => "SANDBOX",
-                    ServiceMode::Production => "PRODUCTION",
-                }
-                .into(),
-            );
-
-            let (cur_disks, cur_volumes, trigger_auto_elevate) = UI_SHARED.with(|cell| {
+        }
+        PollMsg::StorageSnapshot { disks, volumes, partitions } => {
+            let (cur_disks, cur_cfg) = UI_SHARED.with(|cell| {
                 if let Some(ref shared) = *cell.borrow() {
                     if let Some(ref v) = volumes {
                         *shared.cached_volumes.lock() = v.clone();
@@ -1349,51 +1628,22 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     if let Some(ref d) = disks {
                         *shared.cached_disks.lock() = d.clone();
                     }
-                    *shared.last_setup_cfg.lock() = setup.config.clone();
-
                     let d_snap = shared.cached_disks.lock().clone();
                     let v_snap = shared.cached_volumes.lock().clone();
                     let p_snap = partitions.as_deref().unwrap_or(&[]);
+                    let cfg_snap = shared.last_setup_cfg.lock().clone();
 
                     let mut init = shared.wizard_initialized.lock();
-                    if !setup.configured && !*init && (!d_snap.is_empty() || !v_snap.is_empty()) {
+                    if !a.get_configured() && !*init && (!d_snap.is_empty() || !v_snap.is_empty()) {
                         init_wizard_defaults(a, &d_snap, &v_snap, p_snap);
                         *init = true;
                     }
-                    let elev_arc = if setup.service_mode == ServiceMode::Production
-                        && !shared.is_elevated
-                        && !shared.auto_elevate_attempted.swap(true, Ordering::SeqCst)
-                    {
-                        Some(shared.elevating.clone())
-                    } else {
-                        None
-                    };
-                    (d_snap, v_snap, elev_arc)
+                    (d_snap, cfg_snap)
                 } else {
-                    (disks.clone().unwrap_or_default(), volumes.clone().unwrap_or_default(), None)
+                    (disks.clone().unwrap_or_default(), None)
                 }
             });
 
-            if let Some(elev_arc) = trigger_auto_elevate {
-                spawn_relaunch_as_admin(a.as_weak(), elev_arc);
-            }
-
-            let allowed_drives = errors::cached_drive_letters(&cur_disks, setup.config.as_ref());
-            a.set_cached_drive_hint(errors::format_drive_list(&allowed_drives).into());
-            a.set_cached_drive_example(
-                allowed_drives
-                    .first()
-                    .map_or_else(|| r"D:\Games\MyGame".into(), |d| format!(r"{d}\Games\MyGame"))
-                    .into(),
-            );
-
-            if let Some(ref err) = setup.last_error {
-                if !setup.running {
-                    a.set_wizard_error(errors::translate_last_setup_error(err).into());
-                }
-            }
-
-            // Populate storage models only when fresh snapshots were fetched
             if let Some(ref volumes) = volumes {
                 let vol_rows: Vec<VolumeRow> = volumes
                     .iter()
@@ -1477,6 +1727,76 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     .collect();
                 a.set_disks(ModelRc::from(Rc::new(VecModel::from(disk_rows))));
             }
+
+            let allowed_drives = errors::cached_drive_letters(&cur_disks, cur_cfg.as_ref());
+            a.set_cached_drive_hint(errors::format_drive_list(&allowed_drives).into());
+            a.set_cached_drive_example(
+                allowed_drives
+                    .first()
+                    .map_or_else(|| r"D:\Games\MyGame".into(), |d| format!(r"{d}\Games\MyGame"))
+                    .into(),
+            );
+        }
+        PollMsg::Connected { setup, telemetry, policy, rules } => {
+            let was_connected = a.get_connected();
+            a.set_connected(true);
+            if !was_connected && a.get_status_severity() == "info" {
+                clear_status(a);
+            }
+            a.set_configured(setup.configured && setup.running);
+            a.set_mode_badge(
+                match setup.service_mode {
+                    ServiceMode::Sandbox => "SANDBOX",
+                    ServiceMode::Production => "PRODUCTION",
+                }
+                .into(),
+            );
+
+            let (cur_disks, cur_volumes, trigger_auto_elevate) = UI_SHARED.with(|cell| {
+                if let Some(ref shared) = *cell.borrow() {
+                    *shared.last_setup_cfg.lock() = setup.config.clone();
+
+                    let d_snap = shared.cached_disks.lock().clone();
+                    let v_snap = shared.cached_volumes.lock().clone();
+
+                    let mut init = shared.wizard_initialized.lock();
+                    if !setup.configured && !*init && (!d_snap.is_empty() || !v_snap.is_empty()) {
+                        init_wizard_defaults(a, &d_snap, &v_snap, &[]);
+                        *init = true;
+                    }
+                    let elev_arc = if setup.service_mode == ServiceMode::Production
+                        && !shared.is_elevated
+                        && !shared.auto_elevate_attempted.swap(true, Ordering::SeqCst)
+                    {
+                        Some(shared.elevating.clone())
+                    } else {
+                        None
+                    };
+                    (d_snap, v_snap, elev_arc)
+                } else {
+                    (Vec::new(), Vec::new(), None)
+                }
+            });
+
+            if let Some(elev_arc) = trigger_auto_elevate {
+                spawn_relaunch_as_admin(a.as_weak(), elev_arc);
+            }
+
+            let allowed_drives = errors::cached_drive_letters(&cur_disks, setup.config.as_ref());
+            a.set_cached_drive_hint(errors::format_drive_list(&allowed_drives).into());
+            a.set_cached_drive_example(
+                allowed_drives
+                    .first()
+                    .map_or_else(|| r"D:\Games\MyGame".into(), |d| format!(r"{d}\Games\MyGame"))
+                    .into(),
+            );
+
+            if let Some(ref err) = setup.last_error {
+                if !setup.running {
+                    a.set_wizard_error(errors::translate_last_setup_error(err).into());
+                }
+            }
+
             let volumes = &cur_volumes;
 
             // Active config summary
@@ -1605,6 +1925,7 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     )
                     .into(),
                 );
+                sync_prewarm_to_ui(a, &t.prewarm);
             }
 
             if let Some((profile, pol)) = policy {

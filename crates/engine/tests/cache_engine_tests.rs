@@ -3,7 +3,7 @@ use openwincache_engine::backend::virtual_dev::{
 };
 use openwincache_engine::rules::RuleAction;
 use openwincache_engine::{BlockDevice, CacheEngine, EngineConfig};
-use openwincache_protocol::{CacheMode, EnginePolicy, WorkloadProfile};
+use openwincache_protocol::{CacheMode, EnginePolicy, PrewarmPhase, WorkloadProfile};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -272,4 +272,146 @@ fn hdd_fingerprint_mismatch_refuses_dirty_replay_but_allows_clean_reformat() {
     )
     .unwrap();
     eng_b.shutdown().unwrap();
+}
+
+#[test]
+fn prewarm_replaces_cold_cache_protects_hot_and_pinned_and_never_self_evicts() {
+    // Small 2 MiB cache store (~20-26 read slots of 64 KiB each) vs 8 MiB HDD (128 blocks).
+    let (hdd, ssd) = mk_devs(8, 2, 0, 0, 0);
+    for b in 0..128u64 {
+        hdd.write_at(b * 65536, &vec![(b as u8).wrapping_add(1); 65536]).unwrap();
+    }
+    let eng = CacheEngine::new(hdd.clone(), ssd, EngineConfig::default()).unwrap();
+    let cap_blocks = eng.telemetry().cache_capacity_bytes / 65536;
+    assert!(cap_blocks >= 8 && cap_blocks < 64, "unexpected cache slots: {cap_blocks}");
+
+    let mut buf = vec![0u8; 65536];
+    // Seed 3 actively HOT blocks (blocks 0..3): cold miss -> promote, then 2 warm hits (freq == 2).
+    for b in 0..3u64 {
+        eng.read(b * 65536, &mut buf).unwrap();
+    }
+    wait_for_promos();
+    for _ in 0..2 {
+        for b in 0..3u64 {
+            eng.read(b * 65536, &mut buf).unwrap();
+        }
+    }
+    // Seed 2 COLD one-hit blocks (blocks 3..5): promoted to probation with freq == 0.
+    for b in 3..5u64 {
+        eng.read(b * 65536, &mut buf).unwrap();
+    }
+    wait_for_promos();
+    assert_eq!(eng.telemetry().cache_used_bytes, 5 * 65536);
+
+    // Pre-warm a virtual folder larger than the entire cache (100 blocks = 6.25 MiB).
+    // Include an excluded block (block 10) to verify exclusions are respected too.
+    eng.rules().register_virtual_extent(10 * 65536, 65536, RuleAction::Exclude);
+    eng.rules().register_virtual_folder("V:\\HugeFolder", vec![(5 * 65536, 100 * 65536)]);
+
+    let started = eng.start_prewarm("V:\\HugeFolder").unwrap();
+    assert!(started.phase.is_active());
+
+    for _ in 0..200 {
+        if !eng.telemetry().prewarm.phase.is_active() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let final_t = eng.telemetry();
+    assert_eq!(final_t.prewarm.phase, PrewarmPhase::Completed);
+    assert!(final_t.prewarm.capped_by_capacity, "should report capacity cap");
+    assert_eq!(final_t.cache_used_bytes, final_t.cache_capacity_bytes);
+    // Must replace ONLY the 2 cold blocks (3..5), keep the 3 hot blocks (0..3), and NEVER self-evict!
+    assert_eq!(final_t.evictions, 2, "must evict only the 2 cold blocks, zero self-thrashing");
+    assert_eq!(final_t.prewarm.replaced_bytes, 2 * 65536);
+    assert_eq!(
+        final_t.prewarm.warmed_bytes,
+        (cap_blocks - 3) * 65536,
+        "should warm free slots + the 2 cold slots without touching the 3 hot blocks"
+    );
+
+    // All 3 actively hot blocks must still be warm SSD hits!
+    let hdd_before = hdd.stats().reads();
+    for b in 0..3u64 {
+        eng.read(b * 65536, &mut buf).unwrap();
+        assert_eq!(buf[0], (b as u8).wrapping_add(1));
+    }
+    assert_eq!(hdd.stats().reads(), hdd_before, "actively hot blocks must remain warm");
+
+    // Pre-warming a SECOND folder when the cache is 100% full (with idle blocks from the 1st pre-warm)
+    // SHOULD replace those idle blocks while still protecting the 3 hot blocks!
+    eng.rules().register_virtual_folder("V:\\SecondFolder", vec![(110 * 65536, 4 * 65536)]);
+    let st2 = eng.start_prewarm("V:\\SecondFolder").unwrap();
+    assert!(st2.phase.is_active());
+    for _ in 0..200 {
+        if !eng.telemetry().prewarm.phase.is_active() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let t2 = eng.telemetry();
+    assert_eq!(t2.prewarm.phase, PrewarmPhase::Completed);
+    assert_eq!(t2.prewarm.warmed_bytes, 4 * 65536);
+    assert_eq!(t2.prewarm.replaced_bytes, 4 * 65536);
+
+    // Now make EVERY resident block actively hot (pin all slots via reset + pinned pre-warm) -> CacheFull!
+    eng.reset_cache().unwrap();
+    eng.rules().clear_virtual_extents();
+    eng.rules().register_virtual_extent(0, cap_blocks * 65536, RuleAction::Pin);
+    eng.rules().register_virtual_folder("V:\\PinnedAll", vec![(0, cap_blocks * 65536)]);
+    assert_eq!(eng.prewarm_folder("V:\\PinnedAll").unwrap(), cap_blocks);
+
+    eng.rules().register_virtual_folder("V:\\BlockedByPins", vec![(100 * 65536, 4 * 65536)]);
+    let hdd_reads_full = hdd.stats().reads();
+    let evictions_before = eng.telemetry().evictions;
+    let full_status = eng.start_prewarm("V:\\BlockedByPins").unwrap();
+    assert_eq!(full_status.phase, PrewarmPhase::CacheFull);
+    assert_eq!(hdd.stats().reads(), hdd_reads_full, "must not read HDD when all slots are protected");
+    assert_eq!(eng.telemetry().evictions, evictions_before);
+
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn async_prewarm_cancel_stops_promptly_and_keeps_already_cached_blocks() {
+    // Use moderate seek latency (20ms per HDD read) so cancellation catches the job mid-flight.
+    let (hdd, ssd) = mk_devs(16, 8, 20_000, 0, 0);
+    for b in 0..160u64 {
+        hdd.write_at(b * 65536, &vec![0xCCu8; 65536]).unwrap();
+    }
+    let eng = CacheEngine::new(hdd.clone(), ssd, EngineConfig::default()).unwrap();
+
+    // Register 80 non-contiguous-ish / large-span blocks (5 batches of 16 blocks = ~100ms+ total).
+    eng.rules().register_virtual_folder("V:\\BigGame", vec![(0, 128 * 65536)]);
+    let started = eng.start_prewarm("V:\\BigGame").unwrap();
+    assert!(started.phase.is_active());
+
+    // Wait until at least one batch has warmed, then cancel!
+    for _ in 0..100 {
+        if eng.telemetry().prewarm.warmed_bytes > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(eng.cancel_prewarm(), "prewarm should still be running when cancelled");
+
+    for _ in 0..200 {
+        if !eng.telemetry().prewarm.phase.is_active() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let st = eng.telemetry().prewarm;
+    assert_eq!(st.phase, PrewarmPhase::Cancelled);
+    assert!(st.warmed_bytes > 0, "some blocks should have warmed before cancel");
+    assert!(st.warmed_bytes < st.total_bytes, "cancel should stop before warming entire folder");
+
+    // Block 0 was warmed before cancel and must stay resident in the SSD cache.
+    let hdd_before = hdd.stats().reads();
+    let mut buf = vec![0u8; 65536];
+    eng.read(0, &mut buf).unwrap();
+    assert_eq!(buf, [0xCCu8; 65536]);
+    assert_eq!(hdd.stats().reads(), hdd_before, "already-warmed data must remain cached after cancel");
+
+    eng.shutdown().unwrap();
 }

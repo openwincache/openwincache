@@ -1,7 +1,7 @@
-import { Button, ComboBox, LineEdit, ScrollView, Slider, Switch } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, ScrollView, Slider, Spinner, Switch } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
-    Card, CapacityBar, DiskRow, Divider, Icon, InfoBar, OptionCard, RuleRow,
+    Card, CapacityBar, DiskRow, Divider, FluentProgressBar, Icon, InfoBar, OptionCard, RuleRow,
     SectionHeader, SettingsCard, StatTile, StatusGlyph, StorageFlow, SubtleIconButton, Tag
 } from "types.slint";
 
@@ -136,7 +136,6 @@ export component OverviewPage inherits Page {
     callback flush-dirty();
     callback reset-cache();
     callback open-wizard();
-    callback refresh-now();
 
     // Hero: status + SSD → HDD flow
     Rectangle {
@@ -497,9 +496,18 @@ export component RulesPage inherits Page {
     in property <string> cached-drive-example: "D:\\Games\\MyGame";
     in-out property <string> rule-input-text: "";
     in-out property <string> prewarm-folder-path: "";
+    in property <bool> prewarm-active: false;
+    in property <string> prewarm-phase: "idle"; // idle | scanning | warming | completed | cancelled | cache_full | failed
+    in property <float> prewarm-progress: 0.0;
+    in property <string> prewarm-title: "";
+    in property <string> prewarm-detail: "";
+    in property <string> prewarm-badge: "";
+    in property <string> prewarm-badge-kind: "neutral";
+    in property <bool> prewarm-cancelling: false;
     callback add-rule(string, string);
     callback remove-rule(int);
     callback prewarm-folder(string);
+    callback cancel-prewarm();
     callback browse-rule-folder(string, string);
     callback browse-prewarm-folder(string);
 
@@ -597,8 +605,8 @@ export component RulesPage inherits Page {
                     }
                     Text {
                         text: root.cached-drive-hint != ""
-                            ? "Load a folder from your cached drive (" + root.cached-drive-hint + ") into the cache now, so it's fast the very first time you open it."
-                            : "Load a folder from your cached drive into the cache now, so it's fast the very first time you open it.";
+                            ? "Load a folder from your cached drive (" + root.cached-drive-hint + ") into the SSD cache. Uses free space first, replaces only lower-priority cold data, and protects pinned and actively hot files."
+                            : "Load a folder from your cached drive into the SSD cache. Uses free space first, replaces only lower-priority cold data, and protects pinned and actively hot files.";
                         font-size: Theme.type-caption;
                         color: Theme.text-secondary;
                         wrap: word-wrap;
@@ -610,10 +618,11 @@ export component RulesPage inherits Page {
                 spacing: Theme.inline-gap;
                 LineEdit {
                     horizontal-stretch: 1;
+                    enabled: !root.prewarm-active;
                     text <=> root.prewarm-folder-path;
                     placeholder-text: root.cached-drive-example;
                     accepted(t) => {
-                        if (t != "") {
+                        if (t != "" && !root.prewarm-active) {
                             root.prewarm-folder(t);
                         }
                     }
@@ -622,13 +631,80 @@ export component RulesPage inherits Page {
                     text: "Browse";
                     icon: @image-url("icons/folder.svg");
                     colorize-icon: true;
-                    enabled: !root.folder-picker-open;
+                    enabled: !root.folder-picker-open && !root.prewarm-active;
                     clicked => { root.browse-prewarm-folder(root.prewarm-folder-path); }
                 }
-                Button {
+                if !root.prewarm-active : Button {
                     text: "Pre-warm";
+                    primary: true;
                     enabled: root.prewarm-folder-path != "";
                     clicked => { root.prewarm-folder(root.prewarm-folder-path); }
+                }
+                if root.prewarm-active : Button {
+                    text: root.prewarm-cancelling ? "Cancelling…" : "Cancel";
+                    enabled: !root.prewarm-cancelling;
+                    clicked => { root.cancel-prewarm(); }
+                }
+            }
+
+            if root.prewarm-phase != "idle" : VerticalLayout {
+                spacing: 8px;
+                padding-top: 4px;
+
+                Divider { }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    if root.prewarm-active : VerticalLayout {
+                        alignment: center;
+                        Spinner {
+                            width: 16px;
+                            height: 16px;
+                            indeterminate: true;
+                        }
+                    }
+                    if !root.prewarm-active : VerticalLayout {
+                        alignment: center;
+                        StatusGlyph {
+                            severity: root.prewarm-phase == "completed" ? "success"
+                                : root.prewarm-phase == "failed" ? "critical"
+                                : "caution";
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.prewarm-title;
+                        font-size: Theme.type-body;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if root.prewarm-badge != "" : VerticalLayout {
+                        alignment: center;
+                        Tag {
+                            text: root.prewarm-badge;
+                            kind: root.prewarm-badge-kind;
+                        }
+                    }
+                }
+
+                if root.prewarm-phase == "warming" || root.prewarm-phase == "completed" || root.prewarm-phase == "cancelled" : FluentProgressBar {
+                    progress: root.prewarm-progress;
+                    fill: root.prewarm-phase == "completed" ? Theme.success
+                        : root.prewarm-phase == "cancelled" ? Theme.caution
+                        : Theme.accent;
+                }
+
+                if root.prewarm-detail != "" : Text {
+                    text: root.prewarm-detail;
+                    font-size: Theme.type-caption;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
                 }
             }
         }

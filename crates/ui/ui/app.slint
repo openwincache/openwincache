@@ -1,7 +1,7 @@
-import { Button } from "std-widgets.slint";
+import { Button, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
-    AppLogo, DiskRow, Icon, InfoBar, NavItem, PartitionRow, RuleRow, VolumeRow
+    AppLogo, DiskRow, FluentProgressBar, Icon, InfoBar, NavItem, PartitionRow, RuleRow, VolumeRow
 } from "types.slint";
 import { DisconnectedView, SetupWizard } from "wizard.slint";
 import { OverviewPage, PerformancePage, RulesPage, SettingsPage } from "dashboard.slint";
@@ -33,6 +33,14 @@ export component AppWindow inherits Window {
     in-out property <bool> elevating: false;
     in-out property <string> rule-input-text: "";
     in-out property <string> prewarm-folder-path: "";
+    in-out property <bool> prewarm-active: false;
+    in-out property <string> prewarm-phase: "idle";
+    in-out property <float> prewarm-progress: 0.0;
+    in-out property <string> prewarm-title: "";
+    in-out property <string> prewarm-detail: "";
+    in-out property <string> prewarm-badge: "";
+    in-out property <string> prewarm-badge-kind: "neutral";
+    in-out property <bool> prewarm-cancelling: false;
     in-out property <string> cached-drive-hint: "";
     in-out property <string> cached-drive-example: "D:\\Games\\MyGame";
 
@@ -118,6 +126,7 @@ export component AppWindow inherits Window {
     callback add-rule(string, string);
     callback remove-rule(int);
     callback prewarm-folder(string);
+    callback cancel-prewarm();
     callback browse-rule-folder(string, string);
     callback browse-prewarm-folder(string);
     callback apply-resize-gb(int);
@@ -271,6 +280,48 @@ export component AppWindow inherits Window {
 
                 Rectangle { vertical-stretch: 1; }
 
+                if root.prewarm-active : Rectangle {
+                    background: Theme.card;
+                    border-radius: Theme.radius-control;
+                    border-width: 1px;
+                    border-color: Theme.card-stroke;
+                    TouchArea {
+                        clicked => { root.active-nav = 2; }
+                    }
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Spinner {
+                                width: 14px;
+                                height: 14px;
+                                indeterminate: true;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.prewarm-phase == "scanning" ? "Scanning folder…" : "Pre-warming…";
+                                font-size: Theme.type-caption;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if root.prewarm-badge != "" : Text {
+                                text: root.prewarm-badge;
+                                font-size: Theme.type-caption;
+                                font-weight: 600;
+                                color: Theme.accent-text;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.prewarm-phase == "warming" : FluentProgressBar {
+                            progress: root.prewarm-progress;
+                            fill: Theme.accent;
+                        }
+                    }
+                }
+
                 NavItem {
                     icon: @image-url("icons/wizard.svg");
                     label: "Setup wizard";
@@ -300,15 +351,6 @@ export component AppWindow inherits Window {
                     color: Theme.text-primary;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Button {
-                        text: "Refresh";
-                        icon: @image-url("icons/refresh.svg");
-                        colorize-icon: true;
-                        clicked => { root.refresh-now(); }
-                    }
                 }
             }
 
@@ -367,7 +409,6 @@ export component AppWindow inherits Window {
                 flush-dirty => { root.flush-dirty(); }
                 reset-cache => { root.reset-cache(); }
                 open-wizard => { root.open-wizard(); }
-                refresh-now => { root.refresh-now(); }
             }
 
             if root.active-nav == 1 : PerformancePage {
@@ -395,9 +436,18 @@ export component AppWindow inherits Window {
                 cached-drive-example: root.cached-drive-example;
                 rule-input-text <=> root.rule-input-text;
                 prewarm-folder-path <=> root.prewarm-folder-path;
+                prewarm-active: root.prewarm-active;
+                prewarm-phase: root.prewarm-phase;
+                prewarm-progress: root.prewarm-progress;
+                prewarm-title: root.prewarm-title;
+                prewarm-detail: root.prewarm-detail;
+                prewarm-badge: root.prewarm-badge;
+                prewarm-badge-kind: root.prewarm-badge-kind;
+                prewarm-cancelling: root.prewarm-cancelling;
                 add-rule(k, v) => { root.add-rule(k, v); }
                 remove-rule(id) => { root.remove-rule(id); }
                 prewarm-folder(f) => { root.prewarm-folder(f); }
+                cancel-prewarm => { root.cancel-prewarm(); }
                 browse-rule-folder(k, cur) => { root.browse-rule-folder(k, cur); }
                 browse-prewarm-folder(cur) => { root.browse-prewarm-folder(cur); }
             }

@@ -252,6 +252,53 @@ pub struct SetupState {
     pub last_error: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PrewarmPhase {
+    #[default]
+    Idle,
+    Scanning,
+    Warming,
+    Completed,
+    Cancelled,
+    CacheFull,
+    Failed,
+}
+
+impl PrewarmPhase {
+    pub fn is_active(self) -> bool {
+        matches!(self, PrewarmPhase::Scanning | PrewarmPhase::Warming)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct PrewarmStatus {
+    /// Monotonically increasing job identifier (0 when no pre-warm has run).
+    pub job_id: u64,
+    pub phase: PrewarmPhase,
+    pub folder: String,
+    /// Number of files inspected during the folder scan.
+    pub files_scanned: u64,
+    /// Number of files selected to pre-warm.
+    pub files_selected: u64,
+    /// Number of files skipped (excluded or omitted to avoid evicting cached data).
+    pub files_skipped: u64,
+    /// Planned bytes to read and warm (capped to available free cache capacity).
+    pub total_bytes: u64,
+    /// Bytes actually promoted into the SSD cache so far.
+    pub warmed_bytes: u64,
+    /// Bytes of lower-priority/cold cached data replaced to make room for this pre-warm.
+    #[serde(default)]
+    pub replaced_bytes: u64,
+    /// Bytes from selected files that were already resident in the cache.
+    pub already_cached_bytes: u64,
+    /// Total candidate file bytes found in the folder (before capping to free space).
+    pub folder_candidate_bytes: u64,
+    /// True if pre-warming was capped to available free cache space without evicting existing data.
+    pub capped_by_capacity: bool,
+    /// Optional error detail when `phase == PrewarmPhase::Failed`.
+    pub error: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TelemetrySnapshot {
     pub service_mode: ServiceMode,
@@ -285,6 +332,8 @@ pub struct TelemetrySnapshot {
     pub hit_rate_pct: f64,
     pub uptime_secs: u64,
     pub clean_shutdown_state: bool,
+    #[serde(default)]
+    pub prewarm: PrewarmStatus,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -309,6 +358,7 @@ pub enum IpcRequest {
     AddRule(CacheRuleKind),
     RemoveRule(u64),
     TriggerPrewarm { folder: String },
+    CancelPrewarm,
     FlushDirty,
     ResetCache,
     ResizeCache { new_size_bytes: u64 },
