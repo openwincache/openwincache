@@ -3,6 +3,7 @@
 //! Connects over Named Pipe while open; exiting closes the window, frees all GPU resources,
 //! and cleanly terminates any UI-launched virtual sandbox child process.
 
+mod elevation;
 mod errors;
 mod folder_picker;
 
@@ -46,6 +47,8 @@ struct Args {
     snapshot_nav: Option<i32>,
     #[arg(long, hide = true)]
     snapshot_height: Option<u32>,
+    #[arg(long, hide = true)]
+    no_auto_elevate: bool,
 }
 
 enum UiCmd {
@@ -191,7 +194,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DEFAULT_PIPE_NAME.to_string()
     };
 
+    let is_elevated = elevation::is_elevated();
+    let allow_auto_elevate = !args.sandbox && !args.no_auto_elevate && args.dump_snapshot.is_none();
+    let mut auto_elevate_done = !allow_auto_elevate || is_elevated;
+    if !auto_elevate_done && elevation::production_service_is_running(&initial_pipe) {
+        auto_elevate_done = true;
+        match elevation::relaunch_as_admin(0) {
+            elevation::ElevateOutcome::Launched => return Ok(()),
+            elevation::ElevateOutcome::Cancelled => {}
+            elevation::ElevateOutcome::Failed(e) => {
+                eprintln!("[openwincache-ui] Pre-launch UAC elevation failed: {e}");
+            }
+        }
+    }
+
     let app = AppWindow::new()?;
+    app.set_is_elevated(is_elevated);
     let weak = app.as_weak();
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCmd>();
 
@@ -206,6 +224,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let last_policy = Arc::new(Mutex::new(None::<(WorkloadProfile, EnginePolicy)>));
     let wizard_initialized = Arc::new(Mutex::new(false));
     let picker_open = Arc::new(AtomicBool::new(false));
+    let elevating = Arc::new(AtomicBool::new(false));
+    let auto_elevate_attempted = Arc::new(AtomicBool::new(auto_elevate_done));
 
     let pipe_bg = active_pipe.clone();
     let sb_bg = managed_sandbox.clone();
@@ -789,6 +809,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }));
         });
     }
+    {
+        let w = app.as_weak();
+        let elev = elevating.clone();
+        app.on_restart_as_admin(move || {
+            spawn_relaunch_as_admin(w.clone(), elev.clone());
+        });
+    }
 
     // Intercept poll results to update Rust-side caches too
     // (we pass cached_volumes/last_setup_cfg/wizard_initialized via global/static or clean helper)
@@ -800,6 +827,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_setup_cfg,
             last_policy,
             wizard_initialized,
+            is_elevated,
+            elevating,
+            auto_elevate_attempted,
         });
     });
 
@@ -879,6 +909,48 @@ struct UiSharedState {
     last_setup_cfg: Arc<Mutex<Option<SetupConfig>>>,
     last_policy: Arc<Mutex<Option<(WorkloadProfile, EnginePolicy)>>>,
     wizard_initialized: Arc<Mutex<bool>>,
+    is_elevated: bool,
+    elevating: Arc<AtomicBool>,
+    auto_elevate_attempted: Arc<AtomicBool>,
+}
+
+fn spawn_relaunch_as_admin(weak: slint::Weak<AppWindow>, elevating: Arc<AtomicBool>) {
+    if elevating.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    if let Some(a) = weak.upgrade() {
+        a.set_elevating(true);
+    }
+    let owner_hwnd = folder_picker::current_owner_hwnd();
+    let elev_bg = elevating.clone();
+    let weak_bg = weak.clone();
+    let spawn_res = std::thread::Builder::new().name("owc-elevate".into()).spawn(move || {
+        let outcome = elevation::relaunch_as_admin(owner_hwnd);
+        elev_bg.store(false, Ordering::SeqCst);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(a) = weak_bg.upgrade() {
+                a.set_elevating(false);
+                match outcome {
+                    elevation::ElevateOutcome::Launched => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    elevation::ElevateOutcome::Cancelled => {}
+                    elevation::ElevateOutcome::Failed(e) => {
+                        eprintln!("[openwincache-ui] UAC elevation failed: {e}");
+                        set_status(&a, "critical", errors::friendly_elevation_error());
+                    }
+                }
+            }
+        });
+    });
+    if let Err(e) = spawn_res {
+        elevating.store(false, Ordering::SeqCst);
+        eprintln!("[openwincache-ui] Failed to spawn elevation thread: {e}");
+        if let Some(a) = weak.upgrade() {
+            a.set_elevating(false);
+            set_status(&a, "critical", errors::friendly_elevation_error());
+        }
+    }
 }
 
 fn apply_cache_file_path(a: &AppWindow, volumes: &[VolumeInfo], path: &str) {
@@ -1269,7 +1341,7 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 .into(),
             );
 
-            let (cur_disks, cur_volumes) = UI_SHARED.with(|cell| {
+            let (cur_disks, cur_volumes, trigger_auto_elevate) = UI_SHARED.with(|cell| {
                 if let Some(ref shared) = *cell.borrow() {
                     if let Some(ref v) = volumes {
                         *shared.cached_volumes.lock() = v.clone();
@@ -1288,11 +1360,23 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                         init_wizard_defaults(a, &d_snap, &v_snap, p_snap);
                         *init = true;
                     }
-                    (d_snap, v_snap)
+                    let elev_arc = if setup.service_mode == ServiceMode::Production
+                        && !shared.is_elevated
+                        && !shared.auto_elevate_attempted.swap(true, Ordering::SeqCst)
+                    {
+                        Some(shared.elevating.clone())
+                    } else {
+                        None
+                    };
+                    (d_snap, v_snap, elev_arc)
                 } else {
-                    (disks.clone().unwrap_or_default(), volumes.clone().unwrap_or_default())
+                    (disks.clone().unwrap_or_default(), volumes.clone().unwrap_or_default(), None)
                 }
             });
+
+            if let Some(elev_arc) = trigger_auto_elevate {
+                spawn_relaunch_as_admin(a.as_weak(), elev_arc);
+            }
 
             let allowed_drives = errors::cached_drive_letters(&cur_disks, setup.config.as_ref());
             a.set_cached_drive_hint(errors::format_drive_list(&allowed_drives).into());

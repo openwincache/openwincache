@@ -18,9 +18,11 @@ slint = { version = "1", default-features = false, features = ["std", "compat-1-
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_Registry",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # On MSVC Windows builds, enable Skia (software surface) so Slint uses native Windows DirectWrite text rendering

@@ -29,6 +29,8 @@ export component AppWindow inherits Window {
     in-out property <bool> status-visible: false;
     in-out property <bool> sandbox-launching: false;
     in-out property <bool> folder-picker-open: false;
+    in-out property <bool> is-elevated: true;
+    in-out property <bool> elevating: false;
     in-out property <string> rule-input-text: "";
     in-out property <string> prewarm-folder-path: "";
     in-out property <string> cached-drive-hint: "";
@@ -119,6 +121,9 @@ export component AppWindow inherits Window {
     callback browse-rule-folder(string, string);
     callback browse-prewarm-folder(string);
     callback apply-resize-gb(int);
+    callback restart-as-admin();
+
+    property <bool> needs-admin: root.connected && root.mode-badge == "PRODUCTION" && !root.is-elevated;
 
     // ── Notification (InfoBar) state ─────────────────────────────────
     property <bool> status-is-error: root.status-severity == "critical";
@@ -168,6 +173,8 @@ export component AppWindow inherits Window {
         wizard-error: root.wizard-error;
         wizard-busy: root.wizard-busy;
         folder-picker-open: root.folder-picker-open;
+        needs-admin: root.needs-admin;
+        elevating: root.elevating;
         volumes: root.volumes;
         partitions: root.partitions;
         disks: root.disks;
@@ -179,6 +186,7 @@ export component AppWindow inherits Window {
         browse-cache-folder => { root.browse-cache-folder(); }
         apply-setup => { root.apply-setup(); }
         cancel-wizard => { root.cancel-wizard(); }
+        restart-as-admin => { root.restart-as-admin(); }
     }
 
     // 3. Main window — Windows 11 Settings-style NavigationView
@@ -300,6 +308,24 @@ export component AppWindow inherits Window {
                         icon: @image-url("icons/refresh.svg");
                         colorize-icon: true;
                         clicked => { root.refresh-now(); }
+                    }
+                }
+            }
+
+            if root.needs-admin : HorizontalLayout {
+                padding-left: Theme.page-padding;
+                padding-right: Theme.page-padding;
+                padding-bottom: 16px;
+                InfoBar {
+                    horizontal-stretch: 1;
+                    severity: "caution";
+                    title: "Read-only mode";
+                    message: "Administrator permissions are required to change caching settings on this PC.";
+                    Button {
+                        text: root.elevating ? "Restarting…" : "Restart as administrator";
+                        primary: true;
+                        enabled: !root.elevating;
+                        clicked => { root.restart-as-admin(); }
                     }
                 }
             }

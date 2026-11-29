@@ -559,6 +559,11 @@ pub fn friendly_folder_picker_error() -> String {
     "Couldn't open the folder browser. You can still type or paste the folder path manually.".into()
 }
 
+pub fn friendly_elevation_error() -> String {
+    "Couldn't restart OpenWinCache as an administrator. Right-click OpenWinCache and choose Run as administrator."
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

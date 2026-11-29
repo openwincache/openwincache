@@ -65,7 +65,7 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\openwincache-ui.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\openwincache-ui.exe"; Description: "Launch {#AppName} Setup Wizard"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\openwincache-ui.exe"; Description: "Launch {#AppName} Setup Wizard"; Flags: nowait postinstall runascurrentuser skipifsilent
 
 [Code]
 const
