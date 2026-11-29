@@ -1,12 +1,12 @@
 ; OpenWinCache Windows Setup Script (Inno Setup 6)
-; Build via: cargo installer  (or: ISCC.exe /DAppVersion=0.1.0-beta.1 installer\openwincache.iss)
+; Build via: cargo installer  (or: ISCC.exe /DAppVersion=0.2.0-alpha.1 installer\openwincache.iss)
 ;
 ; Upgrade / uninstall never blocks the wizard: every wait happens inside a single Exec() of
 ; openwincache-cli.exe (Inno pumps window messages while Exec waits) behind a marquee progress
 ; page, instead of Sleep() polling loops that froze the window on "Preparing to install".
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 #define AppName "OpenWinCache"
