@@ -28,8 +28,13 @@ fn mk_devs(hdd_mb: u64, cache_mb: u64, seek_us: u64, smr_every: u64, smr_us: u64
     (hdd, ssd)
 }
 
-fn wait_for_promos() {
-    std::thread::sleep(Duration::from_millis(80));
+/// Waits for the engine's async promoter to drain instead of sleeping a fixed interval, so tests
+/// stay deterministic on slow or heavily loaded CI runners.
+fn wait_for_promos(eng: &CacheEngine) {
+    assert!(
+        eng.wait_promotions_idle(Duration::from_secs(10)),
+        "async promotions did not settle within 10s"
+    );
 }
 
 #[test]
@@ -44,7 +49,7 @@ fn write_through_caches_reads_and_invalidates_on_write() {
     // Cold read -> HDD miss -> async promotion
     eng.read(0, &mut buf).unwrap();
     assert_eq!(buf, pat);
-    wait_for_promos();
+    wait_for_promos(&eng);
 
     let hdd_reads_after_cold = hdd.stats().reads();
     // Warm read -> SSD hit (no additional HDD reads!)
@@ -73,7 +78,7 @@ fn clean_and_unclean_shutdown_behavior() {
         assert!(!eng.was_clean_start());
         let mut b = vec![0u8; 65536];
         eng.read(0, &mut b).unwrap();
-        wait_for_promos();
+        wait_for_promos(&eng);
         eng.shutdown().unwrap();
     }
 
@@ -85,7 +90,7 @@ fn clean_and_unclean_shutdown_behavior() {
         let mut b = vec![0u8; 65536];
         eng.read(0, &mut b).unwrap();
         assert_eq!(b, [1u8; 65536]);
-        wait_for_promos();
+        wait_for_promos(&eng);
         // Drop WITHOUT calling shutdown() -> simulates BSOD/crash
         drop(eng);
     }
@@ -116,7 +121,7 @@ fn workload_profiles_behave_as_designed() {
     let mut b = vec![0u8; 512 * 1024]; // 512 KiB sequential read >= 256 KiB threshold
     eng.read(0, &mut b).unwrap();
     eng.read(512 * 1024, &mut b).unwrap();
-    wait_for_promos();
+    wait_for_promos(&eng);
     assert!(eng.telemetry().sequential_bypasses > 0);
     assert_eq!(eng.telemetry().cache_used_bytes, 0);
     eng.shutdown().unwrap();
@@ -135,7 +140,7 @@ fn workload_profiles_behave_as_designed() {
     let mut b2 = vec![0u8; 64 * 1024];
     eng2.read(0, &mut b2).unwrap();
     eng2.read(64 * 1024, &mut b2).unwrap(); // sequential stream -> triggers read-ahead of 4 blocks
-    wait_for_promos();
+    wait_for_promos(&eng2);
     assert!(eng2.telemetry().promotions >= 4, "media profile should cache + read-ahead");
     eng2.shutdown().unwrap();
 }
@@ -163,7 +168,7 @@ fn rules_precedence_and_prewarm() {
     assert_eq!(hdd.stats().reads(), hdd_before, "prewarmed block must hit SSD");
 
     eng.read(64 * 1024, &mut b).unwrap();
-    wait_for_promos();
+    wait_for_promos(&eng);
     eng.read(64 * 1024, &mut b).unwrap();
     assert!(eng.telemetry().sequential_bypasses > 0);
     eng.shutdown().unwrap();
@@ -182,6 +187,9 @@ fn write_back_three_tier_flush_and_write_to_read_promotion() {
         },
     )
     .unwrap();
+    // Keep the background trickle flusher from flushing block 0 before the dirty read below;
+    // `flush_all_dirty()` still flushes explicitly while paused.
+    eng.pause_flusher(true);
 
     // Write block 0 (read after write -> promoted on flush) & block 2 (write-once -> NOT promoted)
     let d0 = vec![0x11u8; 65536];
@@ -197,7 +205,7 @@ fn write_back_three_tier_flush_and_write_to_read_promotion() {
 
     // Flush dirty blocks to HDD
     eng.flush_all_dirty().unwrap();
-    wait_for_promos();
+    wait_for_promos(&eng);
 
     let mut on_hdd = vec![0u8; 65536];
     hdd.read_at(0, &mut on_hdd).unwrap();
@@ -290,7 +298,7 @@ fn prewarm_replaces_cold_cache_protects_hot_and_pinned_and_never_self_evicts() {
     for b in 0..3u64 {
         eng.read(b * 65536, &mut buf).unwrap();
     }
-    wait_for_promos();
+    wait_for_promos(&eng);
     for _ in 0..2 {
         for b in 0..3u64 {
             eng.read(b * 65536, &mut buf).unwrap();
@@ -300,7 +308,7 @@ fn prewarm_replaces_cold_cache_protects_hot_and_pinned_and_never_self_evicts() {
     for b in 3..5u64 {
         eng.read(b * 65536, &mut buf).unwrap();
     }
-    wait_for_promos();
+    wait_for_promos(&eng);
     assert_eq!(eng.telemetry().cache_used_bytes, 5 * 65536);
 
     // Pre-warm a virtual folder larger than the entire cache (100 blocks = 6.25 MiB).
@@ -374,11 +382,22 @@ fn prewarm_replaces_cold_cache_protects_hot_and_pinned_and_never_self_evicts() {
 
 #[test]
 fn async_prewarm_cancel_stops_promptly_and_keeps_already_cached_blocks() {
-    // Use moderate seek latency (20ms per HDD read) so cancellation catches the job mid-flight.
-    let (hdd, ssd) = mk_devs(16, 8, 20_000, 0, 0);
-    for b in 0..160u64 {
-        hdd.write_at(b * 65536, &vec![0xCCu8; 65536]).unwrap();
-    }
+    // Pre-warm reads LBA-sorted 1 MiB batches back-to-back, which the virtual disk treats as
+    // sequential (no seek penalty). Throttle bandwidth so EVERY batch costs real time
+    // (~64 ms per 1 MiB at 16 MB/s, ~0.5 s for the whole folder); otherwise everything after
+    // the first batch completes instantly and a slow CI runner may miss the cancel window.
+    let (_, ssd) = mk_devs(16, 8, 0, 0, 0);
+    let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+        capacity_bytes: 16 * 1024 * 1024,
+        sector_size: 512,
+        backing: Backing::Memory,
+        seek_latency_us: 20_000,
+        bandwidth_mb_s: Some(16),
+        ..Default::default()
+    })
+    .unwrap();
+    // Only block 0's contents are checked below; skip filling the rest to keep setup fast.
+    hdd.write_at(0, &vec![0xCCu8; 65536]).unwrap();
     let eng = CacheEngine::new(hdd.clone(), ssd, EngineConfig::default()).unwrap();
 
     // Register 80 non-contiguous-ish / large-span blocks (5 batches of 16 blocks = ~100ms+ total).

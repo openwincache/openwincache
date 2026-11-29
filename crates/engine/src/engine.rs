@@ -170,6 +170,8 @@ pub struct CacheEngine {
     promo_tx: Arc<Mutex<Option<SyncSender<PromoTask>>>>,
     promo_thread: Mutex<Option<JoinHandle<()>>>,
     promo_inflight: Mutex<HashSet<u64>>,
+    /// Promotion tasks queued or executing, covering both read-path and post-flush promotions.
+    promo_pending: Arc<AtomicUsize>,
     prewarm: PrewarmController,
     telemetry: TelemetryCounters,
     started_at: Instant,
@@ -293,6 +295,8 @@ impl CacheEngine {
         let (promo_tx_raw, promo_rx) = mpsc::sync_channel::<PromoTask>(PROMO_QUEUE_CAP);
         let promo_tx: Arc<Mutex<Option<SyncSender<PromoTask>>>> = Arc::new(Mutex::new(Some(promo_tx_raw)));
         let promo_tx_shared = promo_tx.clone();
+        let promo_pending = Arc::new(AtomicUsize::new(0));
+        let promo_pending_flush = promo_pending.clone();
         let bv_for_flush = block_versions.clone();
         let flusher_ctx = Arc::new(FlusherContext {
             hdd: hdd.clone(),
@@ -315,7 +319,11 @@ impl CacheEngine {
             }),
             promote_after_flush: Box::new(move |b| {
                 if let Some(tx) = promo_tx_shared.lock().as_ref() {
-                    let _ = tx.try_send(PromoTask { block: b, pinned: false, freq_hint: 2 });
+                    // Count before sending so the promoter can never decrement first.
+                    promo_pending_flush.fetch_add(1, Ordering::SeqCst);
+                    if tx.try_send(PromoTask { block: b, pinned: false, freq_hint: 2 }).is_err() {
+                        promo_pending_flush.fetch_sub(1, Ordering::SeqCst);
+                    }
                 }
             }),
         });
@@ -347,6 +355,7 @@ impl CacheEngine {
             promo_tx,
             promo_thread: Mutex::new(None),
             promo_inflight: Mutex::new(HashSet::new()),
+            promo_pending,
             prewarm: PrewarmController::default(),
             telemetry: TelemetryCounters::default(),
             started_at: Instant::now(),
@@ -364,6 +373,7 @@ impl CacheEngine {
                     }
                     let _ = eng.promote_block(task.block, task.freq_hint, task.pinned);
                     eng.promo_inflight.lock().remove(&task.block);
+                    eng.promo_pending.fetch_sub(1, Ordering::SeqCst);
                 } else {
                     break;
                 }
@@ -384,6 +394,22 @@ impl CacheEngine {
     }
     pub fn was_clean_start(&self) -> bool {
         self.was_clean_start
+    }
+
+    /// Blocks until no asynchronous read-cache promotions are queued or in flight, or until
+    /// `timeout` elapses. Returns `true` once idle. Lets tests and tooling observe a settled cache
+    /// state deterministically instead of sleeping for a fixed interval.
+    pub fn wait_promotions_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.promo_pending.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     pub fn rules(&self) -> &Arc<RuleEngine> {
         &self.rules
@@ -422,9 +448,11 @@ impl CacheEngine {
         }
         let tx = self.promo_tx.lock();
         if let Some(s) = tx.as_ref() {
+            self.promo_pending.fetch_add(1, Ordering::SeqCst);
             if s.try_send(PromoTask { block, pinned, freq_hint }).is_ok() {
                 return;
             }
+            self.promo_pending.fetch_sub(1, Ordering::SeqCst);
         }
         self.promo_inflight.lock().remove(&block);
         self.telemetry.promotions_dropped.fetch_add(1, Ordering::Relaxed);
