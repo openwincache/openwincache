@@ -1,0 +1,643 @@
+import { Button, ScrollView, Spinner, Switch } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    AppLogo, Card, Divider, FluentProgressBar, HyperlinkButton, Icon, InfoBar, OptionCard,
+    ReleaseNoteBlock, SectionHeader, SettingsCard, StatusGlyph, SubtleIconButton, Tag
+} from "types.slint";
+import { Page } from "dashboard.slint";
+
+// ════════════════════════════════════════════════════════════════════
+//  Structured Markdown release-notes renderer
+// ════════════════════════════════════════════════════════════════════
+export component NoteBlockList inherits VerticalLayout {
+    in property <[ReleaseNoteBlock]> blocks: [];
+    spacing: 8px;
+
+    for b in root.blocks : VerticalLayout {
+        if b.kind == "h1" : VerticalLayout {
+            padding-top: 6px;
+            padding-bottom: 2px;
+            Text {
+                text: b.text;
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+        }
+
+        if b.kind == "h2" : VerticalLayout {
+            padding-top: 8px;
+            padding-bottom: 2px;
+            Text {
+                text: b.text;
+                font-size: Theme.type-body;
+                font-weight: 600;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+        }
+
+        if b.kind == "callout-warn" : InfoBar {
+            severity: "caution";
+            title: b.lead;
+            message: b.text;
+        }
+
+        if b.kind == "callout-info" : InfoBar {
+            severity: "info";
+            title: b.lead;
+            message: b.text;
+        }
+
+        if b.kind == "bullet" : HorizontalLayout {
+            spacing: 10px;
+            padding-left: 4px;
+            cross-axis-alignment: start;
+            VerticalLayout {
+                horizontal-stretch: 0;
+                padding-top: 7px;
+                Rectangle {
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 2.5px;
+                    background: Theme.accent;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                if b.lead != "" : Text {
+                    text: b.lead;
+                    font-size: Theme.type-body;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: b.text;
+                    font-size: Theme.type-body;
+                    color: b.lead != "" ? Theme.text-secondary : Theme.text-primary;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if b.kind == "code" : Rectangle {
+            background: Theme.card-inset;
+            border-radius: Theme.radius-control;
+            border-width: 1px;
+            border-color: Theme.card-stroke;
+            VerticalLayout {
+                padding: 10px;
+                Text {
+                    text: b.text;
+                    font-family: Theme.mono-font;
+                    font-size: Theme.type-caption;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if b.kind == "paragraph" : Text {
+            text: b.text;
+            font-size: Theme.type-body;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  Updates & About page
+// ════════════════════════════════════════════════════════════════════
+export component UpdatesPage inherits Page {
+    in property <string> app-version: "0.2.0";
+    in property <bool> app-is-prerelease: false;
+    in property <string> update-channel: "stable"; // stable | prerelease
+    in-out property <bool> auto-check-updates: true;
+
+    // idle | checking | up-to-date | available | downloading | verifying | ready | error
+    in property <string> update-phase: "idle";
+    in property <string> update-last-checked: "Never checked";
+    in property <string> update-error: "";
+
+    in property <string> available-version: "";
+    in property <string> available-title: "";
+    in property <string> available-date: "";
+    in property <bool> available-is-prerelease: false;
+    in property <string> available-size: "";
+    in property <bool> available-has-installer: false;
+    in property <[ReleaseNoteBlock]> available-notes: [];
+
+    in property <float> download-progress: 0.0;
+    in property <string> download-detail: "";
+
+    callback check-for-updates();
+    callback set-update-channel(string);
+    callback set-auto-check-updates(bool);
+    callback download-update();
+    callback cancel-download();
+    callback install-update();
+    callback open-available-release-url();
+    callback open-current-release-notes();
+    callback open-repo-url();
+
+    property <bool> has-update: root.update-phase == "available"
+        || root.update-phase == "downloading"
+        || root.update-phase == "verifying"
+        || root.update-phase == "ready";
+    property <bool> busy-downloading: root.update-phase == "downloading" || root.update-phase == "verifying";
+
+    // Hero update status card
+    Rectangle {
+        background: Theme.card;
+        border-radius: Theme.radius-overlay;
+        border-width: 1px;
+        border-color: root.has-update ? Theme.accent : Theme.card-stroke;
+
+        VerticalLayout {
+            padding: Theme.card-pad-lg;
+            spacing: Theme.leading-gap;
+
+            HorizontalLayout {
+                spacing: Theme.leading-gap;
+                cross-axis-alignment: center;
+
+                // Status leading glyph / spinner
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+
+                    if root.update-phase == "checking" || root.busy-downloading : Spinner {
+                        width: 28px;
+                        height: 28px;
+                        indeterminate: true;
+                    }
+                    if root.update-phase == "up-to-date" : StatusGlyph {
+                        severity: "success";
+                        width: 28px;
+                        height: 28px;
+                    }
+                    if root.update-phase == "error" : StatusGlyph {
+                        severity: "critical";
+                        width: 28px;
+                        height: 28px;
+                    }
+                    if root.update-phase == "available" || root.update-phase == "ready" : Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: Theme.radius-overlay;
+                        background: Theme.accent-soft;
+                        Icon {
+                            width: 20px;
+                            height: 20px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/download.svg");
+                            tint: Theme.accent-text;
+                        }
+                    }
+                    if root.update-phase == "idle" : Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: Theme.radius-overlay;
+                        background: Theme.neutral-bg;
+                        Icon {
+                            width: 20px;
+                            height: 20px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/nav-updates.svg");
+                            tint: Theme.text-primary;
+                        }
+                    }
+                }
+
+                // Headline & description
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        spacing: Theme.inline-gap;
+                        alignment: start;
+                        cross-axis-alignment: center;
+
+                        Text {
+                            text: root.update-phase == "checking" ? "Checking for updates…"
+                                : root.update-phase == "up-to-date" ? "You're up to date"
+                                : root.update-phase == "error" ? "Couldn't check for updates"
+                                : root.update-phase == "downloading" ? ("Downloading OpenWinCache " + root.available-version + "…")
+                                : root.update-phase == "verifying" ? "Verifying downloaded installer…"
+                                : root.update-phase == "ready" ? ("Ready to install OpenWinCache " + root.available-version)
+                                : root.update-phase == "available" ? ("Update available: " + root.available-version)
+                                : ("OpenWinCache " + root.app-version);
+                            font-size: Theme.type-subtitle;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            wrap: word-wrap;
+                        }
+
+                        if root.has-update && root.available-is-prerelease : Tag {
+                            text: "Pre-release";
+                            kind: "caution";
+                        }
+                        if root.has-update && !root.available-is-prerelease : Tag {
+                            text: "Stable";
+                            kind: "success";
+                        }
+                    }
+
+                    Text {
+                        text: root.update-phase == "checking"
+                                ? ("Looking for new releases on the " + (root.update-channel == "prerelease" ? "Pre-release" : "Stable") + " channel.")
+                            : root.update-phase == "up-to-date"
+                                ? ("OpenWinCache v" + root.app-version + " is the latest version on the " + (root.update-channel == "prerelease" ? "Pre-release" : "Stable") + " channel.")
+                            : root.update-phase == "error"
+                                ? root.update-error
+                            : root.update-phase == "downloading"
+                                ? root.download-detail
+                            : root.update-phase == "verifying"
+                                ? "Checking SHA-256 checksum against the release before launching Setup."
+                            : root.update-phase == "ready"
+                                ? "Installer verified. Setup will safely flush pending writes, update OpenWinCache, and preserve your settings."
+                            : root.update-phase == "available"
+                                ? ((root.available-date != "" ? ("Released " + root.available-date + "  ·  ") : "")
+                                    + (root.available-size != "" ? ("Installer size: " + root.available-size + "  ·  ") : "")
+                                    + "Your cache settings and data are preserved during upgrades.")
+                            : ("Installed version: v" + root.app-version + "  ·  " + root.update-last-checked);
+                        font-size: Theme.type-caption;
+                        color: root.update-phase == "error" ? Theme.critical : Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Trailing primary action when not in an active update flow
+                if !root.has-update : HorizontalLayout {
+                    horizontal-stretch: 0;
+                    alignment: end;
+                    cross-axis-alignment: center;
+                    Button {
+                        text: root.update-phase == "checking" ? "Checking…" : "Check for updates";
+                        primary: true;
+                        enabled: root.update-phase != "checking";
+                        clicked => { root.check-for-updates(); }
+                    }
+                }
+            }
+
+            if root.update-phase == "downloading" || root.update-phase == "verifying" || root.update-phase == "ready" : FluentProgressBar {
+                progress: root.update-phase == "downloading" ? root.download-progress : 1.0;
+                fill: root.update-phase == "ready" ? Theme.success : Theme.accent;
+            }
+
+            if root.has-update : VerticalLayout {
+                spacing: Theme.leading-gap;
+                Divider { }
+                HorizontalLayout {
+                    spacing: Theme.inline-gap;
+                    alignment: start;
+
+                    if root.update-phase == "available" && root.available-has-installer : Button {
+                        text: "Download & install";
+                        icon: @image-url("icons/download.svg");
+                        colorize-icon: true;
+                        primary: true;
+                        clicked => { root.download-update(); }
+                    }
+                    if root.update-phase == "available" && !root.available-has-installer : Button {
+                        text: "Download on GitHub";
+                        icon: @image-url("icons/external-link.svg");
+                        colorize-icon: true;
+                        primary: true;
+                        clicked => { root.open-available-release-url(); }
+                    }
+                    if root.update-phase == "downloading" : Button {
+                        text: "Cancel download";
+                        clicked => { root.cancel-download(); }
+                    }
+                    if root.update-phase == "ready" : Button {
+                        text: "Install now";
+                        icon: @image-url("icons/download.svg");
+                        colorize-icon: true;
+                        primary: true;
+                        clicked => { root.install-update(); }
+                    }
+                    if !root.busy-downloading : Button {
+                        text: "View on GitHub";
+                        icon: @image-url("icons/external-link.svg");
+                        colorize-icon: true;
+                        clicked => { root.open-available-release-url(); }
+                    }
+                    if root.update-phase == "available" : Button {
+                        text: "Check again";
+                        clicked => { root.check-for-updates(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+
+            if !root.has-update : HorizontalLayout {
+                spacing: Theme.inline-gap;
+                Text {
+                    text: "Installed: v" + root.app-version + "  ·  " + root.update-last-checked;
+                    font-size: Theme.type-caption;
+                    color: Theme.text-tertiary;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+    }
+
+    // Release notes preview for the incoming update
+    if root.has-update && root.available-notes.length > 0 : VerticalLayout {
+        spacing: Theme.card-gap;
+        SectionHeader { text: "What's new in " + root.available-version; }
+        Card {
+            VerticalLayout {
+                padding: Theme.card-pad-lg;
+                spacing: 8px;
+                NoteBlockList {
+                    blocks: root.available-notes;
+                }
+            }
+        }
+    }
+
+    SectionHeader { text: "Release channel"; }
+
+    Text {
+        text: "Choose which GitHub Releases OpenWinCache checks for updates.";
+        font-size: Theme.type-caption;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+    }
+
+    OptionCard {
+        icon: @image-url("icons/shield-check.svg");
+        title: "Stable";
+        tag: "Recommended";
+        tag-kind: "success";
+        description: "Official releases tested for everyday use. Skips alpha, beta, and release-candidate builds.";
+        selected: root.update-channel != "prerelease";
+        enabled: !root.busy-downloading;
+        clicked => {
+            if (root.update-channel != "stable") {
+                root.set-update-channel("stable");
+            }
+        }
+    }
+
+    OptionCard {
+        icon: @image-url("icons/flask.svg");
+        title: "Pre-release";
+        tag: "Early access";
+        tag-kind: "caution";
+        description: "Receive alpha, beta, and release-candidate builds as soon as they're published, plus stable releases.";
+        selected: root.update-channel == "prerelease";
+        enabled: !root.busy-downloading;
+        clicked => {
+            if (root.update-channel != "prerelease") {
+                root.set-update-channel("prerelease");
+            }
+        }
+    }
+
+    SectionHeader { text: "Preferences"; }
+
+    SettingsCard {
+        icon: @image-url("icons/clock.svg");
+        title: "Check for updates automatically";
+        description: "Checks GitHub Releases in the background when you open OpenWinCache and once per day.";
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: root.auto-check-updates ? "On" : "Off";
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    text: "";
+                    checked <=> root.auto-check-updates;
+                    toggled => { root.set-auto-check-updates(root.auto-check-updates); }
+                }
+            }
+        }
+    }
+
+    SectionHeader { text: "About"; }
+
+    SettingsCard {
+        icon: @image-url("icons/document.svg");
+        title: "OpenWinCache v" + root.app-version;
+        description: "User-mode block-level SSD cache for Windows · Licensed under GPL-3.0";
+        if root.app-is-prerelease : Tag {
+            text: "Pre-release";
+            kind: "caution";
+        }
+        Button {
+            text: "What's new";
+            clicked => { root.open-current-release-notes(); }
+        }
+        Button {
+            text: "GitHub";
+            icon: @image-url("icons/external-link.svg");
+            colorize-icon: true;
+            clicked => { root.open-repo-url(); }
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  "What's New" Release Notes Modal (WinUI 3 ContentDialog style)
+// ════════════════════════════════════════════════════════════════════
+export component ReleaseNotesModal inherits Rectangle {
+    in property <string> version-label: "";
+    in property <string> title-text: "What's new in OpenWinCache";
+    in property <string> date-text: "";
+    in property <bool> is-prerelease: false;
+    in property <bool> loading: false;
+    in property <string> error-text: "";
+    in property <[ReleaseNoteBlock]> blocks: [];
+
+    callback close();
+    callback open-github();
+
+    background: Theme.is-dark ? #0000008A : #00000052;
+
+    // Absorb background clicks and dismiss when clicking outside the dialog card
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    Rectangle {
+        property <length> dlg-w: Math.min(640px, root.width - 72px);
+        property <length> dlg-h: Math.min(580px, root.height - 72px);
+        width: dlg-w;
+        height: dlg-h;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: Theme.card;
+        border-radius: Theme.radius-overlay;
+        border-width: 1px;
+        border-color: Theme.divider;
+        drop-shadow-blur: 32px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.shadow;
+        clip: true;
+
+        // Prevent clicks inside the dialog from hitting the backdrop TouchArea
+        TouchArea { }
+
+        VerticalLayout {
+            // Dialog header
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 16px;
+                padding-top: 20px;
+                padding-bottom: 16px;
+                spacing: 14px;
+                cross-axis-alignment: center;
+
+                AppLogo { size: 40px; }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    alignment: center;
+
+                    HorizontalLayout {
+                        spacing: Theme.inline-gap;
+                        alignment: start;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: root.title-text;
+                            font-size: 18px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            overflow: elide;
+                        }
+                        if root.version-label != "" : Tag {
+                            text: root.version-label;
+                            kind: "accent";
+                        }
+                        if root.is-prerelease : Tag {
+                            text: "Pre-release";
+                            kind: "caution";
+                        }
+                    }
+
+                    Text {
+                        text: root.date-text != ""
+                            ? ("Released " + root.date-text + "  ·  Thanks for updating OpenWinCache")
+                            : "Release notes for your installed version of OpenWinCache";
+                        font-size: Theme.type-caption;
+                        color: Theme.text-secondary;
+                        overflow: elide;
+                    }
+                }
+
+                SubtleIconButton {
+                    icon: @image-url("icons/dismiss.svg");
+                    clicked => { root.close(); }
+                }
+            }
+
+            Divider { }
+
+            // Scrollable release notes body
+            ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+
+                VerticalLayout {
+                    width: parent.visible-width;
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-top: 18px;
+                    padding-bottom: 20px;
+                    spacing: 10px;
+
+                    if root.loading : VerticalLayout {
+                        padding-top: 48px;
+                        padding-bottom: 48px;
+                        spacing: 12px;
+                        alignment: center;
+                        HorizontalLayout {
+                            alignment: center;
+                            Spinner {
+                                width: 24px;
+                                height: 24px;
+                                indeterminate: true;
+                            }
+                        }
+                        Text {
+                            text: "Loading release notes from GitHub…";
+                            font-size: Theme.type-body;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    if !root.loading && root.blocks.length > 0 : NoteBlockList {
+                        blocks: root.blocks;
+                    }
+
+                    if !root.loading && root.blocks.length == 0 : VerticalLayout {
+                        padding-top: 24px;
+                        padding-bottom: 24px;
+                        spacing: 8px;
+                        Text {
+                            text: root.error-text != ""
+                                ? root.error-text
+                                : ("You're now running OpenWinCache " + root.version-label + ".");
+                            font-size: Theme.type-body;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "You can read the full changelog on GitHub using the link below.";
+                            font-size: Theme.type-caption;
+                            color: Theme.text-tertiary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            Divider { }
+
+            // Dialog footer
+            Rectangle {
+                background: Theme.footer;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 24px;
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    spacing: Theme.inline-gap;
+                    cross-axis-alignment: center;
+
+                    HyperlinkButton {
+                        text: "View full release on GitHub";
+                        clicked => { root.open-github(); }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Button {
+                        text: "Got it";
+                        primary: true;
+                        min-width: 96px;
+                        clicked => { root.close(); }
+                    }
+                }
+            }
+        }
+    }
+}

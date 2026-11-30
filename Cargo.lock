@@ -3150,8 +3150,11 @@ dependencies = [
  "clap",
  "openwincache-protocol",
  "parking_lot",
+ "serde",
+ "serde_json",
  "slint",
  "slint-build",
+ "tempfile",
  "windows 0.58.0",
 ]
 

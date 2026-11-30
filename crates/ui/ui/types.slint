@@ -53,6 +53,12 @@ export struct PartitionRow {
     eligible: bool,
 }
 
+export struct ReleaseNoteBlock {
+    kind: string, // h1 | h2 | bullet | callout-warn | callout-info | code | paragraph
+    lead: string,
+    text: string,
+}
+
 // ════════════════════════════════════════════════════════════════════
 //  Primitives
 // ════════════════════════════════════════════════════════════════════
@@ -465,6 +471,7 @@ export component NavItem inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> selected: false;
+    in property <bool> badge-dot: false;
     callback clicked();
 
     height: 36px;
@@ -509,6 +516,16 @@ export component NavItem inherits Rectangle {
             vertical-alignment: top;
             overflow: elide;
             horizontal-stretch: 1;
+        }
+        if root.badge-dot : VerticalLayout {
+            alignment: center;
+            height: Theme.line-box;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.accent;
+            }
         }
     }
 }

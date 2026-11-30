@@ -12,11 +12,14 @@ path = "src/main.rs"
 openwincache-protocol.workspace = true
 clap.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 slint = { version = "1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "software-renderer-path"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_System_Com",
     "Win32_System_Registry",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -24,6 +27,9 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 # On MSVC Windows builds, enable Skia (software surface) so Slint uses native Windows DirectWrite text rendering
 # without pulling in wgpu-30 (which conflicts with workspace windows = "0.58").

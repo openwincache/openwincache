@@ -424,16 +424,16 @@ fn main() -> Result<()> {
             println!("==> All tests & sandbox verifications PASSED cleanly.");
         }
         Cmd::Dist => {
-            build_dist(&root)?;
+            build_dist(&root, None)?;
         }
         Cmd::Installer { version, skip_build } => {
-            if !skip_build {
-                build_dist(&root)?;
-            }
             let ver = match version {
-                Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+                Some(v) if !v.trim().is_empty() => v.trim().trim_start_matches(['v', 'V']).to_string(),
                 _ => read_workspace_version(&root)?,
             };
+            if !skip_build {
+                build_dist(&root, Some(&ver))?;
+            }
             let iss = root.join("installer").join("openwincache.iss");
             if !iss.is_file() {
                 bail!("installer script not found at {}", iss.display());
@@ -477,14 +477,14 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn build_dist(root: &Path) -> Result<()> {
+fn build_dist(root: &Path, app_version: Option<&str>) -> Result<()> {
     println!("==> Building optimized release binaries...");
-    run_checked(
-        Command::new(cargo_exe())
-            .current_dir(root)
-            .args(["build", "--workspace", "--release"]),
-        "cargo build --release",
-    )?;
+    let mut cmd = Command::new(cargo_exe());
+    cmd.current_dir(root).args(["build", "--workspace", "--release"]);
+    if let Some(v) = app_version {
+        cmd.env("OPENWINCACHE_APP_VERSION", v);
+    }
+    run_checked(&mut cmd, "cargo build --release")?;
     for name in ["openwincache-svc", "openwincache-cli", "openwincache-ui", "openwincache-tray"] {
         let p = bin_path(root, true, name);
         let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
