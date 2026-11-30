@@ -139,7 +139,8 @@ App / Game reads D:
 |---|---|---|
 | **v0.1 Alpha** | Core cache engine, loopback iSCSI target, S3-FIFO + sketch, Write-Back journal, rules, pre-warming, setup wizard, installer | Released |
 | **v0.2 Alpha / Beta** | System tray icon, auto-starting service, persistent A/B read-cache index across restarts, fast read path, in-app GitHub updater & "What's new" dialog | Released |
-| **v0.4 Beta** | NCQ-pipelined batch HDD writes, 1 MiB journal records, lock-free coalesced journal reads, stall-free 4–32 MiB elevator sweeps, coalesced multi-block cold reads, fast clean shutdown/updates, calmed UI speed-up range | Current |
+| **v0.4 Beta** | NCQ-pipelined batch HDD writes, 1 MiB journal records, lock-free coalesced journal reads, stall-free 4–32 MiB elevator sweeps, coalesced multi-block cold reads, fast clean shutdown/updates, calmed UI speed-up range | Released |
+| **v0.5 Beta** | Configurable write-back defer-write delay across profiles/CLI/UI, warm read-cache preservation across in-place updates and restarts, reduced idle SSD/HDD wear, and two-step update download/install flow | Current |
 
 ### Mitigations Summary
 - **Dual-mount prevention:** Take physical HDD offline (`IOCTL_DISK_SET_DISK_ATTRIBUTES`), refuse OS/boot/pagefile disks, re-verify on startup.

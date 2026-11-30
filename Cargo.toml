@@ -6,7 +6,7 @@ default-members = ["crates/protocol", "crates/engine", "crates/service", "crates
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-or-later"
-version = "0.4.0"
+version = "0.5.0"
 repository = "https://github.com/openwincache/openwincache"
 homepage = "https://github.com/openwincache/openwincache"
 
