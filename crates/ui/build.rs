@@ -9,10 +9,48 @@ fn main() {
 
     println!("cargo:rerun-if-changed=assets/openwincache.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-env-changed=OPENWINCACHE_APP_VERSION");
+
+    let app_version = env::var("OPENWINCACHE_APP_VERSION")
+        .ok()
+        .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".into()));
+    println!("cargo:rustc-env=OPENWINCACHE_APP_VERSION={app_version}");
+
+    embed_release_notes(&app_version);
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_windows_resources();
+        embed_windows_resources(&app_version);
     }
+}
+
+fn embed_release_notes(app_version: &str) {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let notes_dir = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|root| root.join(".github").join("release-notes"));
+
+    let mut content = String::new();
+    if let Some(dir) = notes_dir {
+        if dir.is_dir() {
+            println!("cargo:rerun-if-changed={}", dir.display());
+            for name in [format!("v{app_version}.md"), format!("{app_version}.md")] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    println!("cargo:rerun-if-changed={}", candidate.display());
+                    if let Ok(raw) = fs::read_to_string(&candidate) {
+                        content = raw;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let dest = out_dir.join("embedded_release_notes.txt");
+    fs::write(&dest, content).expect("failed to write embedded_release_notes.txt");
 }
 
 fn find_windows_kit_rc() -> Option<PathBuf> {
@@ -33,7 +71,7 @@ fn find_windows_kit_rc() -> Option<PathBuf> {
     None
 }
 
-fn embed_windows_resources() {
+fn embed_windows_resources(ver: &str) {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let ico = manifest_dir.join("assets").join("openwincache.ico");
     if !ico.exists() {
@@ -41,7 +79,6 @@ fn embed_windows_resources() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".into());
     let mut nums = ver
         .split(['.', '-'])
         .filter_map(|p| p.parse::<u16>().ok())

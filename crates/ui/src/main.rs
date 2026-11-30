@@ -11,6 +11,7 @@
 mod elevation;
 mod errors;
 mod folder_picker;
+mod updater;
 
 use clap::Parser;
 use errors::FolderTarget;
@@ -56,6 +57,12 @@ struct Args {
     /// Don't launch the notification-area icon (used by dev tooling).
     #[arg(long, hide = true)]
     no_tray: bool,
+    /// Open the "What's new" release notes popup on startup (dev/testing).
+    #[arg(long, hide = true)]
+    show_release_notes: bool,
+    /// Populate a simulated update on the Updates page & banner (dev/testing).
+    #[arg(long, hide = true)]
+    simulate_update: bool,
 }
 
 enum UiCmd {
@@ -514,6 +521,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let telemetry_nudge = Arc::new(Nudge::new());
     let storage_nudge = Arc::new(Nudge::new());
+    let updater_nudge = Arc::new(Nudge::new());
+    let updater_manual_req = Arc::new(AtomicBool::new(false));
+    let updater_rt = Arc::new(Mutex::new(UpdaterRuntime::init(
+        manage_service && args.dump_snapshot.is_none() && !args.simulate_update,
+    )));
+
+    // Initialize version, channel, cached update state, and "What's new" popup on launch.
+    init_updater_ui(
+        &app,
+        &updater_rt,
+        args.simulate_update,
+        args.show_release_notes,
+        args.dump_snapshot.is_none(),
+    );
+
+    // Background updater thread: checks GitHub Releases on launch (in production when auto-check
+    // is enabled), every 24 hours while open, and immediately on manual "Check for updates".
+    if args.dump_snapshot.is_none() {
+        let rt_bg = updater_rt.clone();
+        let weak_upd = weak.clone();
+        let closing = ui_closing.clone();
+        let upd_nudge = updater_nudge.clone();
+        let manual_flag = updater_manual_req.clone();
+        let run_startup_auto = manage_service && !args.simulate_update;
+        std::thread::Builder::new().name("owc-ui-updater".into()).spawn(move || {
+            const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+            if run_startup_auto {
+                // Brief grace delay so the window paints and connects to the service first.
+                upd_nudge.wait_timeout(Duration::from_millis(1500));
+                if closing.load(Ordering::Relaxed) {
+                    return;
+                }
+                let manual = manual_flag.swap(false, Ordering::SeqCst);
+                let auto_on = rt_bg.lock().state.auto_check;
+                if manual || auto_on {
+                    run_update_check(&rt_bg, &weak_upd, manual);
+                }
+            }
+            loop {
+                if closing.load(Ordering::Relaxed) {
+                    break;
+                }
+                upd_nudge.wait_timeout(CHECK_INTERVAL);
+                if closing.load(Ordering::Relaxed) {
+                    break;
+                }
+                let manual = manual_flag.swap(false, Ordering::SeqCst);
+                let auto_on = rt_bg.lock().state.auto_check;
+                if manual || (run_startup_auto && auto_on) {
+                    run_update_check(&rt_bg, &weak_upd, manual);
+                }
+            }
+        })?;
+    }
 
     // Thread 1: Fast live telemetry & setup-state poller.
     // Runs strictly lightweight IPC calls so Hit Rate, Cache Used, I/O counters, and
@@ -1213,6 +1274,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             spawn_relaunch_as_admin(w.clone(), elev.clone());
         });
     }
+    wire_updater_callbacks(
+        &app,
+        updater_rt.clone(),
+        updater_nudge.clone(),
+        updater_manual_req.clone(),
+    );
 
     // Intercept poll results to update Rust-side caches too
     // (we pass cached_volumes/last_setup_cfg/wizard_initialized via global/static or clean helper)
@@ -1266,8 +1333,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Wake and stop background worker threads cleanly, and shut down any UI-launched sandbox child.
     ui_closing.store(true, Ordering::SeqCst);
+    updater_rt.lock().download_cancel.store(true, Ordering::SeqCst);
     telemetry_nudge.notify();
     storage_nudge.notify();
+    updater_nudge.notify();
     managed_sandbox.lock().shutdown();
     Ok(())
 }
@@ -2242,5 +2311,651 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 .collect();
             a.set_rules(ModelRc::from(Rc::new(VecModel::from(rule_rows))));
         }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+//  In-app updater & "What's new" release notes integration
+// ════════════════════════════════════════════════════════════════════
+
+struct UpdaterRuntime {
+    state_path: PathBuf,
+    state: updater::state::UiUpdateState,
+    current_version: updater::version::AppVersion,
+    available: Option<updater::version::AvailableUpdate>,
+    downloaded_installer: Option<(String, PathBuf)>,
+    release_notes_url: String,
+    checking: bool,
+    downloading: bool,
+    download_cancel: Arc<AtomicBool>,
+    persist: bool,
+}
+
+impl UpdaterRuntime {
+    fn init(persist: bool) -> Self {
+        let state_path = updater::state::default_state_path();
+        let current_version = updater::current_version();
+        let state = if persist {
+            updater::state::load_state(&state_path)
+        } else {
+            updater::state::UiUpdateState::default()
+        };
+        let release_notes_url = updater::release_tag_url(&current_version);
+        UpdaterRuntime {
+            state_path,
+            state,
+            current_version,
+            available: None,
+            downloaded_installer: None,
+            release_notes_url,
+            checking: false,
+            downloading: false,
+            download_cancel: Arc::new(AtomicBool::new(false)),
+            persist,
+        }
+    }
+
+    fn save(&self) {
+        if self.persist {
+            if let Err(e) = updater::state::save_state(&self.state_path, &self.state) {
+                eprintln!("[openwincache-ui] Failed to save ui-state.json: {e}");
+            }
+        }
+    }
+}
+
+fn note_blocks_to_model(md: &str) -> ModelRc<ReleaseNoteBlock> {
+    let rows: Vec<ReleaseNoteBlock> = updater::notes::parse_markdown_notes(md)
+        .into_iter()
+        .map(|b| ReleaseNoteBlock {
+            kind: b.kind.as_str().into(),
+            lead: b.lead.into(),
+            text: b.text.into(),
+        })
+        .collect();
+    ModelRc::from(Rc::new(VecModel::from(rows)))
+}
+
+fn apply_available_update_to_ui(
+    a: &AppWindow,
+    upd: Option<&updater::version::AvailableUpdate>,
+    state: &updater::state::UiUpdateState,
+    downloaded_installer: Option<&(String, PathBuf)>,
+    checked_now: bool,
+) {
+    a.set_update_last_checked(updater::fmt_last_checked(state.last_check_unix_secs).into());
+    a.set_update_error("".into());
+    if let Some(u) = upd {
+        let ver_str = u.version.to_string();
+        let ready = downloaded_installer
+            .is_some_and(|(v, p)| v == &ver_str && p.is_file());
+        a.set_available_version(ver_str.into());
+        a.set_available_title(u.title.clone().into());
+        a.set_available_date(updater::notes::format_release_date(&u.published_at).into());
+        a.set_available_is_prerelease(u.is_prerelease);
+        a.set_available_has_installer(u.installer.is_some());
+        a.set_available_size(
+            u.installer
+                .as_ref()
+                .filter(|i| i.size_bytes > 0)
+                .map(|i| updater::fmt_download_size(i.size_bytes))
+                .unwrap_or_default()
+                .into(),
+        );
+        a.set_available_notes(note_blocks_to_model(&u.body));
+        a.set_update_phase(if ready { "ready" } else { "available" }.into());
+        a.set_update_banner_visible(!state.is_banner_dismissed(&u.version));
+    } else {
+        a.set_available_version("".into());
+        a.set_available_title("".into());
+        a.set_available_date("".into());
+        a.set_available_is_prerelease(false);
+        a.set_available_has_installer(false);
+        a.set_available_size("".into());
+        a.set_available_notes(ModelRc::from(Rc::new(VecModel::<ReleaseNoteBlock>::default())));
+        a.set_update_banner_visible(false);
+        a.set_update_phase(if checked_now { "up-to-date" } else { "idle" }.into());
+    }
+}
+
+fn apply_release_notes_data_to_ui(a: &AppWindow, data: &updater::state::ReleaseNotesData) {
+    a.set_release_notes_version(format!("v{}", data.version).into());
+    let clean_title = data.title.trim();
+    let redundant = clean_title.is_empty()
+        || clean_title.eq_ignore_ascii_case(&format!("OpenWinCache {}", data.version))
+        || clean_title.eq_ignore_ascii_case(&format!("OpenWinCache v{}", data.version));
+    a.set_release_notes_title(
+        if redundant {
+            "What's new in OpenWinCache".into()
+        } else {
+            clean_title.into()
+        },
+    );
+    a.set_release_notes_date(updater::notes::format_release_date(&data.published_at).into());
+    a.set_release_notes_is_prerelease(data.is_prerelease);
+    a.set_release_notes_loading(false);
+    a.set_release_notes_error("".into());
+    a.set_release_notes_blocks(note_blocks_to_model(&data.body));
+}
+
+fn open_current_release_notes_modal(
+    a: &AppWindow,
+    rt: &Arc<Mutex<UpdaterRuntime>>,
+    allow_network: bool,
+    simulated: bool,
+) {
+    let (current, local, fallback_url) = {
+        let mut g = rt.lock();
+        let cur = g.current_version.clone();
+        let local = if simulated {
+            let sim = updater::simulated_update(&cur);
+            Some(updater::state::ReleaseNotesData {
+                version: cur.to_string(),
+                title: "What's new in OpenWinCache".into(),
+                published_at: sim.published_at,
+                body: sim.body.replace(&sim.version.to_string(), &cur.to_string()),
+                html_url: updater::release_tag_url(&cur),
+                is_prerelease: cur.is_prerelease(),
+            })
+        } else {
+            updater::resolve_local_release_notes(&g.state, &cur)
+        };
+        let url = local
+            .as_ref()
+            .map(|d| d.html_url.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| updater::release_tag_url(&cur));
+        g.release_notes_url = url.clone();
+        // Record version seen immediately so alt-F4 won't keep popping up the same dialog.
+        g.state.last_seen_version = Some(cur.to_string());
+        g.save();
+        (cur, local, url)
+    };
+
+    a.set_release_notes_open(true);
+    if let Some(data) = local {
+        apply_release_notes_data_to_ui(a, &data);
+        return;
+    }
+
+    a.set_release_notes_version(format!("v{current}").into());
+    a.set_release_notes_title("What's new in OpenWinCache".into());
+    a.set_release_notes_date("".into());
+    a.set_release_notes_is_prerelease(current.is_prerelease());
+    a.set_release_notes_blocks(ModelRc::from(Rc::new(VecModel::<ReleaseNoteBlock>::default())));
+    a.set_release_notes_error("".into());
+
+    if !allow_network {
+        a.set_release_notes_loading(false);
+        return;
+    }
+
+    a.set_release_notes_loading(true);
+    let weak = a.as_weak();
+    let rt_bg = rt.clone();
+    let _ = std::thread::Builder::new().name("owc-release-notes".into()).spawn(move || {
+        let res = updater::fetch_release_notes_for_version(&current);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = weak.upgrade() {
+                match res {
+                    Ok(data) => {
+                        {
+                            let mut g = rt_bg.lock();
+                            if !data.html_url.is_empty() {
+                                g.release_notes_url = data.html_url.clone();
+                            }
+                        }
+                        apply_release_notes_data_to_ui(&win, &data);
+                    }
+                    Err(err) => {
+                        {
+                            let mut g = rt_bg.lock();
+                            g.release_notes_url = fallback_url;
+                        }
+                        win.set_release_notes_loading(false);
+                        win.set_release_notes_error(err.into());
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn init_updater_ui(
+    a: &AppWindow,
+    rt: &Arc<Mutex<UpdaterRuntime>>,
+    simulate_update: bool,
+    force_show_notes: bool,
+    allow_network: bool,
+) {
+    let should_auto_show_notes = {
+        let mut g = rt.lock();
+        let cur = g.current_version.clone();
+        let channel = g.state.effective_channel(&cur);
+        a.set_app_version(cur.to_string().into());
+        a.set_app_is_prerelease(cur.is_prerelease());
+        a.set_update_channel(channel.as_code().into());
+        a.set_auto_check_updates(g.state.auto_check);
+        a.set_update_last_checked(updater::fmt_last_checked(g.state.last_check_unix_secs).into());
+
+        if simulate_update {
+            let sim = updater::simulated_update(&cur);
+            g.available = Some(sim.clone());
+            apply_available_update_to_ui(a, Some(&sim), &g.state, None, true);
+        } else if !g.state.cached_releases.is_empty() {
+            let upd = updater::version::select_update(&cur, channel, &g.state.cached_releases);
+            g.available = upd.clone();
+            apply_available_update_to_ui(
+                a,
+                upd.as_ref(),
+                &g.state,
+                g.downloaded_installer.as_ref(),
+                g.state.last_check_unix_secs.is_some(),
+            );
+        }
+
+        if force_show_notes {
+            true
+        } else if g.state.should_show_whats_new(&cur) {
+            true
+        } else {
+            if g.state.last_seen_version.is_none() {
+                g.state.mark_version_seen(&cur);
+                g.save();
+            }
+            false
+        }
+    };
+
+    if should_auto_show_notes {
+        open_current_release_notes_modal(a, rt, allow_network, simulate_update);
+    }
+}
+
+fn run_update_check(
+    rt: &Arc<Mutex<UpdaterRuntime>>,
+    weak: &slint::Weak<AppWindow>,
+    is_manual: bool,
+) {
+    let (mut state_snapshot, current) = {
+        let mut g = rt.lock();
+        if g.checking || g.downloading {
+            return;
+        }
+        g.checking = true;
+        (g.state.clone(), g.current_version.clone())
+    };
+
+    if is_manual {
+        let w = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(a) = w.upgrade() {
+                a.set_update_phase("checking".into());
+                a.set_update_error("".into());
+            }
+        });
+    }
+
+    let result = updater::check_for_updates(&mut state_snapshot, &current);
+
+    let (ok_update, saved_state, downloaded) = {
+        let mut g = rt.lock();
+        g.checking = false;
+        match &result {
+            Ok(upd) => {
+                // Preserve any user changes made while the network request was in flight.
+                g.state.cached_releases = state_snapshot.cached_releases;
+                g.state.github_etag = state_snapshot.github_etag;
+                g.state.last_check_unix_secs = state_snapshot.last_check_unix_secs;
+                let ch = g.state.effective_channel(&g.current_version);
+                let recomputed =
+                    updater::version::select_update(&g.current_version, ch, &g.state.cached_releases);
+                g.available = recomputed.clone().or_else(|| upd.clone());
+                g.save();
+                (Ok(g.available.clone()), g.state.clone(), g.downloaded_installer.clone())
+            }
+            Err(e) => (Err(e.clone()), g.state.clone(), g.downloaded_installer.clone()),
+        }
+    };
+
+    let w = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(a) = w.upgrade() {
+            match ok_update {
+                Ok(upd) => {
+                    apply_available_update_to_ui(
+                        &a,
+                        upd.as_ref(),
+                        &saved_state,
+                        downloaded.as_ref(),
+                        true,
+                    );
+                }
+                Err(err) => {
+                    if is_manual {
+                        a.set_update_phase("error".into());
+                        a.set_update_error(err.into());
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_open_url(url: String) {
+    let _ = std::thread::Builder::new().name("owc-open-url".into()).spawn(move || {
+        if let Err(e) = updater::http::open_url_in_browser(&url) {
+            eprintln!("[openwincache-ui] Failed to open URL {url}: {e}");
+        }
+    });
+}
+
+fn spawn_launch_installer(
+    rt: Arc<Mutex<UpdaterRuntime>>,
+    weak: slint::Weak<AppWindow>,
+    exe_path: PathBuf,
+) {
+    // Save pending release notes before launching Setup so the updated build shows them offline.
+    {
+        let mut g = rt.lock();
+        if let Some(ref u) = g.available {
+            g.state.pending_release_notes = Some(updater::state::ReleaseNotesData {
+                version: u.version.to_string(),
+                title: u.title.clone(),
+                published_at: u.published_at.clone(),
+                body: u.body.clone(),
+                html_url: u.html_url.clone(),
+                is_prerelease: u.is_prerelease,
+            });
+            g.save();
+        }
+    }
+
+    let _ = std::thread::Builder::new().name("owc-launch-setup".into()).spawn(move || {
+        let res = updater::http::launch_installer(&exe_path);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(a) = weak.upgrade() {
+                match res {
+                    Ok(updater::http::LaunchOutcome::Launched) => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    Ok(updater::http::LaunchOutcome::Cancelled) => {
+                        a.set_update_phase("ready".into());
+                        set_status(
+                            &a,
+                            "info",
+                            "Installer prompt was cancelled. Select Install now whenever you're ready.",
+                        );
+                    }
+                    Err(e) => {
+                        a.set_update_phase("ready".into());
+                        set_status(&a, "critical", e);
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWindow>) {
+    let (update, cancel_flag) = {
+        let mut g = rt.lock();
+        if g.downloading {
+            return;
+        }
+        let Some(u) = g.available.clone() else {
+            return;
+        };
+        g.downloading = true;
+        g.download_cancel.store(false, Ordering::SeqCst);
+        (u, g.download_cancel.clone())
+    };
+
+    if let Some(a) = weak.upgrade() {
+        a.set_update_phase("downloading".into());
+        a.set_download_progress(0.0);
+        a.set_download_detail("Connecting to GitHub…".into());
+        a.set_update_error("".into());
+    }
+
+    let _ = std::thread::Builder::new().name("owc-update-dl".into()).spawn(move || {
+        let mut last_ui_tick = Instant::now() - Duration::from_secs(1);
+        let res = updater::download_and_verify_update(&update, &cancel_flag, |stage| match stage {
+            updater::DownloadStage::Downloading { downloaded, total } => {
+                if last_ui_tick.elapsed() < Duration::from_millis(80) && downloaded < total {
+                    return;
+                }
+                last_ui_tick = Instant::now();
+                let ratio = if total > 0 {
+                    (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let detail = if total > 0 {
+                    let pct = (ratio * 100.0).round() as u32;
+                    format!(
+                        "{} / {}  ·  {}%",
+                        updater::fmt_download_size(downloaded),
+                        updater::fmt_download_size(total),
+                        pct
+                    )
+                } else {
+                    format!("Downloaded {}…", updater::fmt_download_size(downloaded))
+                };
+                let w = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(a) = w.upgrade() {
+                        a.set_update_phase("downloading".into());
+                        a.set_download_progress(ratio);
+                        a.set_download_detail(detail.into());
+                    }
+                });
+            }
+            updater::DownloadStage::Verifying => {
+                let w = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(a) = w.upgrade() {
+                        a.set_update_phase("verifying".into());
+                        a.set_download_progress(1.0);
+                    }
+                });
+            }
+        });
+
+        let cancelled = cancel_flag.load(Ordering::Relaxed);
+        {
+            let mut g = rt.lock();
+            g.downloading = false;
+            if let Ok(ref path) = res {
+                g.downloaded_installer = Some((update.version.to_string(), path.clone()));
+            }
+        }
+
+        let w = weak.clone();
+        let rt_launch = rt.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(a) = w.upgrade() {
+                match res {
+                    Ok(path) => {
+                        a.set_update_phase("ready".into());
+                        a.set_download_progress(1.0);
+                        spawn_launch_installer(rt_launch, a.as_weak(), path);
+                    }
+                    Err(e) if cancelled => {
+                        a.set_update_phase("available".into());
+                        a.set_download_progress(0.0);
+                        a.set_download_detail("".into());
+                        set_status(&a, "info", e);
+                    }
+                    Err(e) => {
+                        a.set_update_phase("available".into());
+                        a.set_download_progress(0.0);
+                        a.set_download_detail("".into());
+                        set_status(&a, "critical", e);
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn wire_updater_callbacks(
+    app: &AppWindow,
+    rt: Arc<Mutex<UpdaterRuntime>>,
+    nudge: Arc<Nudge>,
+    manual_flag: Arc<AtomicBool>,
+) {
+    {
+        let n = nudge.clone();
+        let mf = manual_flag.clone();
+        app.on_check_for_updates(move || {
+            mf.store(true, Ordering::SeqCst);
+            n.notify();
+        });
+    }
+    {
+        let w = app.as_weak();
+        let rt_ch = rt.clone();
+        let n = nudge.clone();
+        let mf = manual_flag.clone();
+        app.on_set_update_channel(move |code| {
+            let channel = updater::version::ReleaseChannel::from_code(code.as_str());
+            let (upd, state_snap, dl_snap, need_fetch) = {
+                let mut g = rt_ch.lock();
+                if g.downloading {
+                    return;
+                }
+                g.state.channel = Some(channel);
+                g.state.dismissed_version = None;
+                let upd = updater::version::select_update(
+                    &g.current_version,
+                    channel,
+                    &g.state.cached_releases,
+                );
+                g.available = upd.clone();
+                g.save();
+                let need_fetch = g.state.cached_releases.is_empty();
+                (upd, g.state.clone(), g.downloaded_installer.clone(), need_fetch)
+            };
+            if let Some(a) = w.upgrade() {
+                a.set_update_channel(channel.as_code().into());
+                apply_available_update_to_ui(
+                    &a,
+                    upd.as_ref(),
+                    &state_snap,
+                    dl_snap.as_ref(),
+                    !need_fetch,
+                );
+            }
+            if need_fetch {
+                mf.store(true, Ordering::SeqCst);
+                n.notify();
+            }
+        });
+    }
+    {
+        let rt_ac = rt.clone();
+        app.on_set_auto_check_updates(move |enabled| {
+            let mut g = rt_ac.lock();
+            g.state.auto_check = enabled;
+            g.save();
+        });
+    }
+    {
+        let w = app.as_weak();
+        let rt_dis = rt.clone();
+        app.on_dismiss_update_banner(move || {
+            {
+                let mut g = rt_dis.lock();
+                if let Some(ref u) = g.available {
+                    g.state.dismissed_version = Some(u.version.to_string());
+                    g.save();
+                }
+            }
+            if let Some(a) = w.upgrade() {
+                a.set_update_banner_visible(false);
+            }
+        });
+    }
+    {
+        let w = app.as_weak();
+        let rt_dl = rt.clone();
+        app.on_download_update(move || {
+            spawn_update_download(rt_dl.clone(), w.clone());
+        });
+    }
+    {
+        let rt_cancel = rt.clone();
+        app.on_cancel_download(move || {
+            rt_cancel.lock().download_cancel.store(true, Ordering::SeqCst);
+        });
+    }
+    {
+        let w = app.as_weak();
+        let rt_inst = rt.clone();
+        app.on_install_update(move || {
+            let path = {
+                let g = rt_inst.lock();
+                g.downloaded_installer
+                    .as_ref()
+                    .filter(|(_, p)| p.is_file())
+                    .map(|(_, p)| p.clone())
+            };
+            if let Some(exe_path) = path {
+                spawn_launch_installer(rt_inst.clone(), w.clone(), exe_path);
+            } else {
+                spawn_update_download(rt_inst.clone(), w.clone());
+            }
+        });
+    }
+    {
+        let rt_url = rt.clone();
+        app.on_open_available_release_url(move || {
+            let url = {
+                let g = rt_url.lock();
+                g.available
+                    .as_ref()
+                    .map(|u| u.html_url.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| updater::RELEASES_PAGE_URL.to_string())
+            };
+            spawn_open_url(url);
+        });
+    }
+    {
+        let w = app.as_weak();
+        let rt_rn = rt.clone();
+        app.on_open_current_release_notes(move || {
+            if let Some(a) = w.upgrade() {
+                open_current_release_notes_modal(&a, &rt_rn, true, false);
+            }
+        });
+    }
+    {
+        let w = app.as_weak();
+        let rt_close = rt.clone();
+        app.on_close_release_notes(move || {
+            {
+                let mut g = rt_close.lock();
+                let cur = g.current_version.clone();
+                g.state.mark_version_seen(&cur);
+                g.save();
+            }
+            if let Some(a) = w.upgrade() {
+                a.set_release_notes_open(false);
+            }
+        });
+    }
+    {
+        let rt_gh = rt.clone();
+        app.on_open_release_notes_github(move || {
+            let url = rt_gh.lock().release_notes_url.clone();
+            spawn_open_url(url);
+        });
+    }
+    {
+        app.on_open_repo_url(move || {
+            spawn_open_url(updater::REPO_URL.to_string());
+        });
     }
 }

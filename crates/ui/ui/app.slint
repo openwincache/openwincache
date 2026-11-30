@@ -1,12 +1,14 @@
 import { Button, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
-    AppLogo, DiskRow, FluentProgressBar, Icon, InfoBar, NavItem, PartitionRow, RuleRow, VolumeRow
+    AppLogo, DiskRow, FluentProgressBar, Icon, InfoBar, NavItem, PartitionRow, ReleaseNoteBlock,
+    RuleRow, VolumeRow
 } from "types.slint";
 import { DisconnectedView, SetupWizard } from "wizard.slint";
 import { OverviewPage, PerformancePage, RulesPage, SettingsPage } from "dashboard.slint";
+import { ReleaseNotesModal, UpdatesPage } from "updates.slint";
 
-export { RuleRow, DiskRow, VolumeRow, PartitionRow }
+export { RuleRow, DiskRow, VolumeRow, PartitionRow, ReleaseNoteBlock }
 
 export component AppWindow inherits Window {
     title: "OpenWinCache";
@@ -105,6 +107,34 @@ export component AppWindow inherits Window {
     in-out property <bool> write-to-read: true;
     in-out property <int> decay-gb: 64;
 
+    // Updates & release notes state
+    in-out property <string> app-version: "0.2.0";
+    in-out property <bool> app-is-prerelease: false;
+    in-out property <string> update-channel: "stable"; // stable | prerelease
+    in-out property <bool> auto-check-updates: true;
+    in-out property <string> update-phase: "idle"; // idle | checking | up-to-date | available | downloading | verifying | ready | error
+    in-out property <string> update-last-checked: "Never checked";
+    in-out property <string> update-error: "";
+    in-out property <bool> update-banner-visible: false;
+    in-out property <string> available-version: "";
+    in-out property <string> available-title: "";
+    in-out property <string> available-date: "";
+    in-out property <bool> available-is-prerelease: false;
+    in-out property <string> available-size: "";
+    in-out property <bool> available-has-installer: false;
+    in-out property <[ReleaseNoteBlock]> available-notes: [];
+    in-out property <float> download-progress: 0.0;
+    in-out property <string> download-detail: "";
+
+    in-out property <bool> release-notes-open: false;
+    in-out property <string> release-notes-version: "";
+    in-out property <string> release-notes-title: "What's new in OpenWinCache";
+    in-out property <string> release-notes-date: "";
+    in-out property <bool> release-notes-is-prerelease: false;
+    in-out property <bool> release-notes-loading: false;
+    in-out property <string> release-notes-error: "";
+    in-out property <[ReleaseNoteBlock]> release-notes-blocks: [];
+
     // Callbacks to Rust backend
     callback refresh-now();
     callback select-volume(string, int, int, int, int);
@@ -131,7 +161,25 @@ export component AppWindow inherits Window {
     callback apply-resize-gb(int);
     callback restart-as-admin();
 
+    // Update & release-notes callbacks
+    callback check-for-updates();
+    callback set-update-channel(string);
+    callback set-auto-check-updates(bool);
+    callback download-update();
+    callback cancel-download();
+    callback install-update();
+    callback dismiss-update-banner();
+    callback open-available-release-url();
+    callback open-current-release-notes();
+    callback close-release-notes();
+    callback open-release-notes-github();
+    callback open-repo-url();
+
     property <bool> needs-admin: root.connected && root.mode-badge == "PRODUCTION" && !root.is-elevated;
+    property <bool> update-available: root.update-phase == "available"
+        || root.update-phase == "downloading"
+        || root.update-phase == "verifying"
+        || root.update-phase == "ready";
 
     // ── Notification (InfoBar) state ─────────────────────────────────
     property <bool> status-is-error: root.status-severity == "critical";
@@ -275,6 +323,13 @@ export component AppWindow inherits Window {
                     selected: root.active-nav == 3;
                     clicked => { root.active-nav = 3; }
                 }
+                NavItem {
+                    icon: @image-url("icons/nav-updates.svg");
+                    label: "Updates";
+                    selected: root.active-nav == 4;
+                    badge-dot: root.update-available;
+                    clicked => { root.active-nav = 4; }
+                }
 
                 Rectangle { vertical-stretch: 1; }
 
@@ -343,12 +398,45 @@ export component AppWindow inherits Window {
                     text: root.active-nav == 0 ? "Home"
                         : root.active-nav == 1 ? "Performance"
                         : root.active-nav == 2 ? "Rules & pre-warm"
-                        : "Storage";
+                        : root.active-nav == 3 ? "Storage"
+                        : "Updates";
                     font-size: Theme.type-title;
                     font-weight: 600;
                     color: Theme.text-primary;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
+                }
+            }
+
+            if root.update-banner-visible && root.update-available && root.active-nav != 4 : HorizontalLayout {
+                padding-left: Theme.page-padding;
+                padding-right: Theme.page-padding;
+                padding-bottom: 16px;
+                InfoBar {
+                    horizontal-stretch: 1;
+                    severity: "info";
+                    title: "Update available: OpenWinCache " + root.available-version;
+                    message: root.available-is-prerelease
+                        ? "A new pre-release update is ready on your Pre-release channel."
+                        : "A new stable release of OpenWinCache is ready to install.";
+                    closable: true;
+                    closed => { root.dismiss-update-banner(); }
+                    Button {
+                        text: "View details";
+                        clicked => { root.active-nav = 4; }
+                    }
+                    if root.available-has-installer : Button {
+                        text: root.update-phase == "ready" ? "Install now" : "Download & install";
+                        primary: true;
+                        clicked => {
+                            root.active-nav = 4;
+                            if (root.update-phase == "ready") {
+                                root.install-update();
+                            } else {
+                                root.download-update();
+                            }
+                        }
+                    }
                 }
             }
 
@@ -468,6 +556,52 @@ export component AppWindow inherits Window {
                 set-cache-mode(wb) => { root.set-cache-mode(wb); }
                 apply-resize-gb(gb) => { root.apply-resize-gb(gb); }
             }
+
+            if root.active-nav == 4 : UpdatesPage {
+                vertical-stretch: 1;
+                app-version: root.app-version;
+                app-is-prerelease: root.app-is-prerelease;
+                update-channel: root.update-channel;
+                auto-check-updates <=> root.auto-check-updates;
+                update-phase: root.update-phase;
+                update-last-checked: root.update-last-checked;
+                update-error: root.update-error;
+                available-version: root.available-version;
+                available-title: root.available-title;
+                available-date: root.available-date;
+                available-is-prerelease: root.available-is-prerelease;
+                available-size: root.available-size;
+                available-has-installer: root.available-has-installer;
+                available-notes: root.available-notes;
+                download-progress: root.download-progress;
+                download-detail: root.download-detail;
+
+                check-for-updates => { root.check-for-updates(); }
+                set-update-channel(ch) => { root.set-update-channel(ch); }
+                set-auto-check-updates(on) => { root.set-auto-check-updates(on); }
+                download-update => { root.download-update(); }
+                cancel-download => { root.cancel-download(); }
+                install-update => { root.install-update(); }
+                open-available-release-url => { root.open-available-release-url(); }
+                open-current-release-notes => { root.open-current-release-notes(); }
+                open-repo-url => { root.open-repo-url(); }
+            }
         }
+    }
+
+    // 4. "What's new" release notes modal overlay (shown automatically after an update or on demand)
+    if root.release-notes-open : ReleaseNotesModal {
+        width: root.width;
+        height: root.height;
+        version-label: root.release-notes-version;
+        title-text: root.release-notes-title;
+        date-text: root.release-notes-date;
+        is-prerelease: root.release-notes-is-prerelease;
+        loading: root.release-notes-loading;
+        error-text: root.release-notes-error;
+        blocks: root.release-notes-blocks;
+
+        close => { root.close-release-notes(); }
+        open-github => { root.open-release-notes-github(); }
     }
 }
