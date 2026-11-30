@@ -1,6 +1,29 @@
 //! RFC 3720 iSCSI PDU (48-byte BHS + 4-byte padded data segment) framing.
 
 use std::io::{self, Read, Write};
+use std::net::TcpStream;
+
+/// Raises `SO_SNDBUF` and `SO_RCVBUF` to 1 MiB on Windows loopback iSCSI sockets so 256 KiB+
+/// PDUs transmit in a single burst without hitting Windows' default 64 KiB socket window stalls.
+pub fn tune_loopback_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const SOL_SOCKET: i32 = 0xFFFF;
+        const SO_SNDBUF: i32 = 0x1001;
+        const SO_RCVBUF: i32 = 0x1002;
+        extern "system" {
+            fn setsockopt(s: usize, level: i32, optname: i32, optval: *const i32, optlen: i32) -> i32;
+        }
+        let sock = stream.as_raw_socket() as usize;
+        let sz: i32 = 1024 * 1024;
+        unsafe {
+            let _ = setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sz, std::mem::size_of::<i32>() as i32);
+            let _ = setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &sz, std::mem::size_of::<i32>() as i32);
+        }
+    }
+}
 
 pub const BHS_LEN: usize = 48;
 pub const MAX_DATA_SEG: usize = 4 * 1024 * 1024;
@@ -125,20 +148,41 @@ impl Pdu {
     }
 
     pub fn write_to<W: Write>(&mut self, w: &mut W) -> io::Result<()> {
-        let dlen = self.data.len();
+        let data = std::mem::take(&mut self.data);
+        let res = self.write_with_data_to(&data, w);
+        self.data = data;
+        res
+    }
+
+    /// Stamps the BHS data-segment length and writes BHS + `data` + 4-byte zero padding in a
+    /// single contiguous `write_all` call (avoids Windows `TcpStream::write_vectored` splitting
+    /// header and payload into two packets under `TCP_NODELAY`).
+    pub fn write_with_data_to<W: Write>(&mut self, data: &[u8], w: &mut W) -> io::Result<()> {
+        let dlen = data.len();
         self.bhs[4] = 0; // no AHS
         self.bhs[5] = ((dlen >> 16) & 0xFF) as u8;
         self.bhs[6] = ((dlen >> 8) & 0xFF) as u8;
         self.bhs[7] = (dlen & 0xFF) as u8;
-        w.write_all(&self.bhs)?;
-        if dlen > 0 {
-            w.write_all(&self.data)?;
-            let pad = (4 - (dlen % 4)) % 4;
-            if pad > 0 {
-                w.write_all(&[0u8; 4][..pad])?;
-            }
+        if dlen == 0 {
+            return w.write_all(&self.bhs);
         }
-        Ok(())
+        let pad_len = (4 - (dlen % 4)) % 4;
+        let total = BHS_LEN + dlen + pad_len;
+        thread_local! {
+            static TX_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        TX_BUF.with(|cell| {
+            let mut tx = cell.borrow_mut();
+            if tx.len() < total {
+                tx.resize(total, 0);
+            }
+            tx[..BHS_LEN].copy_from_slice(&self.bhs);
+            tx[BHS_LEN..BHS_LEN + dlen].copy_from_slice(data);
+            if pad_len > 0 {
+                tx[BHS_LEN + dlen..total].fill(0);
+            }
+            w.write_all(&tx[..total])
+        })
     }
 }
 

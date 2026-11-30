@@ -1,7 +1,9 @@
 //! Sharded S3-FIFO read-cache index with probation (small) queue, main queue and ghost list.
 
+use crate::superblock::{INDEX_ENTRY_BYTES, INDEX_HEADER_BYTES};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 const SHARDS: usize = 64;
@@ -10,8 +12,47 @@ const Q_MAIN: u8 = 1;
 const PIN_CREDIT: u8 = 3;
 const FREQ_CAP: u8 = 3;
 
+const INDEX_MAGIC: &[u8; 8] = b"OWCI2\0\0\0";
+const INDEX_FORMAT_VER: u32 = 1;
+
+/// Ultra-fast 1-instruction integer hasher for trusted `u64` block numbers (eliminates SipHash overhead).
+#[derive(Default)]
+struct BlockHasher(u64);
+
+impl Hasher for BlockHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BlockBuildHasher;
+
+impl BuildHasher for BlockBuildHasher {
+    type Hasher = BlockHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        BlockHasher(0)
+    }
+}
+
+type BlockMap<V> = HashMap<u64, V, BlockBuildHasher>;
+type BlockSet = HashSet<u64, BlockBuildHasher>;
+
 struct Entry {
     slot: u32,
+    content_crc: u32,
     ticket: u64,
     queue: AtomicU8,
     freq: AtomicU8,
@@ -25,7 +66,7 @@ struct EvictState {
     small_count: usize,
     main_count: usize,
     ghost: VecDeque<u64>,
-    ghost_set: HashSet<u64>,
+    ghost_set: BlockSet,
     free: Vec<u32>,
     small_target: usize,
     ghost_cap: usize,
@@ -87,7 +128,7 @@ impl PrewarmEvictCursor {
 }
 
 pub struct S3FifoCache {
-    shards: Vec<RwLock<HashMap<u64, Entry>>>,
+    shards: Vec<RwLock<BlockMap<Entry>>>,
     state: Mutex<EvictState>,
     slot_gen: Vec<AtomicU32>,
     ticket: AtomicU64,
@@ -96,8 +137,9 @@ pub struct S3FifoCache {
     pub evictions: AtomicU64,
 }
 
+#[inline]
 fn shard_of(block: u64) -> usize {
-    (block.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % SHARDS
+    (block.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
 }
 
 fn small_target_for(slots: usize, pct: u8) -> usize {
@@ -108,14 +150,16 @@ impl S3FifoCache {
     pub fn new(total_slots: usize, probation_pct: u8) -> Self {
         let small_target = small_target_for(total_slots, probation_pct);
         S3FifoCache {
-            shards: (0..SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
+            shards: (0..SHARDS)
+                .map(|_| RwLock::new(HashMap::with_hasher(BlockBuildHasher)))
+                .collect(),
             state: Mutex::new(EvictState {
                 small: VecDeque::new(),
                 main: VecDeque::new(),
                 small_count: 0,
                 main_count: 0,
                 ghost: VecDeque::new(),
-                ghost_set: HashSet::new(),
+                ghost_set: HashSet::with_hasher(BlockBuildHasher),
                 free: (0..total_slots as u32).rev().collect(),
                 small_target,
                 ghost_cap: total_slots.saturating_sub(small_target).max(1),
@@ -415,8 +459,20 @@ impl S3FifoCache {
         self.state.lock().free.push(slot);
     }
 
-    /// Publishes the block. `still_valid` is evaluated under the shard lock (version check).
+    /// Publishes the block with an optional payload CRC32C. `still_valid` is evaluated under the shard lock.
     pub fn commit(&self, block: u64, res: Reservation, pinned: bool, still_valid: impl FnOnce() -> bool) -> bool {
+        self.commit_with_crc(block, res, pinned, 0, still_valid)
+    }
+
+    /// Publishes the block along with its 32-bit payload CRC32C for persistent index verification.
+    pub fn commit_with_crc(
+        &self,
+        block: u64,
+        res: Reservation,
+        pinned: bool,
+        content_crc: u32,
+        still_valid: impl FnOnce() -> bool,
+    ) -> bool {
         let mut st = self.state.lock();
         let mut shard = self.shards[shard_of(block)].write();
         if !still_valid() || shard.contains_key(&block) {
@@ -429,6 +485,7 @@ impl S3FifoCache {
             block,
             Entry {
                 slot: res.slot,
+                content_crc,
                 ticket,
                 queue: AtomicU8::new(q),
                 freq: AtomicU8::new(0),
@@ -445,6 +502,187 @@ impl S3FifoCache {
         }
         self.resident.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Serializes all resident entries in FIFO order (`small` then `main`) into a 4 KiB-aligned
+    /// buffer suitable for direct unbuffered SSD persistence.
+    ///
+    /// Returns `(aligned_bytes, crc32c, entry_count)`.
+    pub fn serialize_index(&self, generation: u64) -> (Vec<u8>, u32, usize) {
+        let st = self.state.lock();
+        let cap_entries = st.small_count.saturating_add(st.main_count).min(self.total_slots);
+        let mut raw = Vec::with_capacity(
+            INDEX_HEADER_BYTES as usize + cap_entries * INDEX_ENTRY_BYTES as usize,
+        );
+        raw.resize(INDEX_HEADER_BYTES as usize, 0);
+
+        let mut count = 0usize;
+        let mut small_written = 0usize;
+        let mut main_written = 0usize;
+
+        let mut emit = |q: &VecDeque<(u64, u64)>, q_id: u8, counter: &mut usize| {
+            for &(b, t) in q {
+                let g = self.shards[shard_of(b)].read();
+                let Some(e) = g.get(&b) else { continue };
+                if e.ticket != t || e.queue.load(Ordering::Relaxed) != q_id {
+                    continue;
+                }
+                let freq = e.freq.load(Ordering::Relaxed).min(FREQ_CAP) as u32;
+                let pin_cr = e.pin_credit.load(Ordering::Relaxed).min(PIN_CREDIT) as u32;
+                let meta: u32 = (q_id as u32 & 1)
+                    | ((e.pinned as u32) << 1)
+                    | ((freq & 0x3) << 2)
+                    | ((pin_cr & 0x3) << 4);
+                raw.extend_from_slice(&b.to_le_bytes());
+                raw.extend_from_slice(&e.slot.to_le_bytes());
+                raw.extend_from_slice(&e.content_crc.to_le_bytes());
+                raw.extend_from_slice(&meta.to_le_bytes());
+                count += 1;
+                *counter += 1;
+            }
+        };
+
+        emit(&st.small, Q_SMALL, &mut small_written);
+        emit(&st.main, Q_MAIN, &mut main_written);
+        drop(st);
+
+        // Fill 64-byte header (CRC at bytes 60..64 covers header[0..60] + all entry payloads).
+        raw[0..8].copy_from_slice(INDEX_MAGIC);
+        raw[8..12].copy_from_slice(&INDEX_FORMAT_VER.to_le_bytes());
+        raw[12..16].copy_from_slice(&(self.total_slots as u32).to_le_bytes());
+        raw[16..24].copy_from_slice(&generation.to_le_bytes());
+        raw[24..32].copy_from_slice(&(count as u64).to_le_bytes());
+        raw[32..40].copy_from_slice(&(small_written as u64).to_le_bytes());
+        raw[40..48].copy_from_slice(&(main_written as u64).to_le_bytes());
+
+        let mut crc = crc32c::crc32c(&raw[0..60]);
+        crc = crc32c::crc32c_append(crc, &raw[INDEX_HEADER_BYTES as usize..]);
+        raw[60..64].copy_from_slice(&crc.to_le_bytes());
+
+        let aligned_len = raw.len().div_ceil(4096) * 4096;
+        raw.resize(aligned_len, 0);
+        (raw, crc, count)
+    }
+
+    /// Reconstructs an `S3FifoCache` from a previously serialized index buffer.
+    /// Returns `None` if magic, version, generation, slot bounds, CRC32C, or uniqueness fail.
+    pub fn restore_from_index(
+        total_slots: usize,
+        probation_pct: u8,
+        raw: &[u8],
+        expected_gen: u64,
+        expected_crc: u32,
+    ) -> Option<Self> {
+        if raw.len() < INDEX_HEADER_BYTES as usize || &raw[0..8] != INDEX_MAGIC {
+            return None;
+        }
+        let ver = u32::from_le_bytes(raw[8..12].try_into().ok()?);
+        let saved_slots = u32::from_le_bytes(raw[12..16].try_into().ok()?) as usize;
+        let gen = u64::from_le_bytes(raw[16..24].try_into().ok()?);
+        let count = u64::from_le_bytes(raw[24..32].try_into().ok()?) as usize;
+        let saved_crc = u32::from_le_bytes(raw[60..64].try_into().ok()?);
+
+        if ver != INDEX_FORMAT_VER
+            || saved_slots != total_slots
+            || gen != expected_gen
+            || saved_crc != expected_crc
+            || count > total_slots
+        {
+            return None;
+        }
+        let payload_end = INDEX_HEADER_BYTES as usize + count.checked_mul(INDEX_ENTRY_BYTES as usize)?;
+        if payload_end > raw.len() {
+            return None;
+        }
+        let mut calc = crc32c::crc32c(&raw[0..60]);
+        calc = crc32c::crc32c_append(calc, &raw[INDEX_HEADER_BYTES as usize..payload_end]);
+        if calc != expected_crc {
+            return None;
+        }
+
+        let small_target = small_target_for(total_slots, probation_pct);
+        let per_shard_cap = (count / SHARDS).saturating_add(4);
+        let mut shard_maps: Vec<BlockMap<Entry>> = (0..SHARDS)
+            .map(|_| HashMap::with_capacity_and_hasher(per_shard_cap, BlockBuildHasher))
+            .collect();
+        let mut used_slots = vec![false; total_slots];
+        let mut small = VecDeque::new();
+        let mut main = VecDeque::new();
+        let mut small_count = 0usize;
+        let mut main_count = 0usize;
+        let mut next_ticket = 1u64;
+
+        let mut off = INDEX_HEADER_BYTES as usize;
+        for _ in 0..count {
+            let block = u64::from_le_bytes(raw[off..off + 8].try_into().ok()?);
+            let slot = u32::from_le_bytes(raw[off + 8..off + 12].try_into().ok()?);
+            let content_crc = u32::from_le_bytes(raw[off + 12..off + 16].try_into().ok()?);
+            let meta = u32::from_le_bytes(raw[off + 16..off + 20].try_into().ok()?);
+            off += INDEX_ENTRY_BYTES as usize;
+
+            if (slot as usize) >= total_slots || used_slots[slot as usize] {
+                return None;
+            }
+            used_slots[slot as usize] = true;
+
+            let q_id = (meta & 1) as u8;
+            let pinned = ((meta >> 1) & 1) != 0;
+            let freq = ((meta >> 2) & 0x3) as u8;
+            let pin_credit = ((meta >> 4) & 0x3) as u8;
+            let ticket = next_ticket;
+            next_ticket += 1;
+
+            let shard = &mut shard_maps[shard_of(block)];
+            if shard.contains_key(&block) {
+                return None;
+            }
+            shard.insert(
+                block,
+                Entry {
+                    slot,
+                    content_crc,
+                    ticket,
+                    queue: AtomicU8::new(q_id),
+                    freq: AtomicU8::new(freq),
+                    pinned,
+                    pin_credit: AtomicU8::new(pin_credit),
+                },
+            );
+            if q_id == Q_MAIN {
+                main.push_back((block, ticket));
+                main_count += 1;
+            } else {
+                small.push_back((block, ticket));
+                small_count += 1;
+            }
+        }
+
+        let mut free = Vec::with_capacity(total_slots - count);
+        for slot in (0..total_slots as u32).rev() {
+            if !used_slots[slot as usize] {
+                free.push(slot);
+            }
+        }
+
+        Some(S3FifoCache {
+            shards: shard_maps.into_iter().map(RwLock::new).collect(),
+            state: Mutex::new(EvictState {
+                small,
+                main,
+                small_count,
+                main_count,
+                ghost: VecDeque::new(),
+                ghost_set: HashSet::with_hasher(BlockBuildHasher),
+                free,
+                small_target,
+                ghost_cap: total_slots.saturating_sub(small_target).max(1),
+            }),
+            slot_gen: (0..total_slots).map(|_| AtomicU32::new(0)).collect(),
+            ticket: AtomicU64::new(next_ticket),
+            total_slots,
+            resident: AtomicUsize::new(count),
+            evictions: AtomicU64::new(0),
+        })
     }
 
     /// Removes a block from the index (write-through invalidation, flush, reset).
@@ -843,5 +1081,48 @@ mod tests {
             h.join().unwrap();
         }
         assert!(c.resident_blocks() <= 32);
+    }
+
+    #[test]
+    fn index_serialize_restore_and_corruption_rejected() {
+        let c = S3FifoCache::new(32, 25);
+        // Populate mix of small, main, pinned, and hot entries
+        for b in 0..8u64 {
+            let r = c.reserve(b, 0, false).unwrap();
+            assert!(c.commit_with_crc(b, r, false, (b as u32) * 17 + 1, || true));
+        }
+        for b in 10..20u64 {
+            let pinned = b % 2 == 0;
+            let r = c.reserve(b, 2, pinned).unwrap();
+            assert!(c.commit_with_crc(b, r, pinned, (b as u32) * 31 + 3, || true));
+            if b == 11 {
+                c.lookup_hit(b);
+                c.lookup_hit(b);
+            }
+        }
+        let orig_slots: Vec<(u64, u32)> = (0..8)
+            .chain(10..20)
+            .map(|b| (b, c.lookup_hit(b).unwrap().0))
+            .collect();
+
+        let (mut bytes, crc, count) = c.serialize_index(7);
+        assert_eq!(count, 18);
+        assert_eq!(bytes.len() % 4096, 0);
+
+        let restored = S3FifoCache::restore_from_index(32, 25, &bytes, 7, crc).expect("restore ok");
+        assert_eq!(restored.resident_blocks(), 18);
+        assert_eq!(restored.free_slots(), 14);
+        for (b, slot) in orig_slots {
+            let (rslot, _) = restored.lookup_hit(b).expect("block present after restore");
+            assert_eq!(rslot, slot);
+        }
+        assert!(restored.is_pinned(10));
+        assert!(!restored.is_pinned(11));
+
+        // Wrong generation or wrong CRC or corrupted byte must be rejected
+        assert!(S3FifoCache::restore_from_index(32, 25, &bytes, 8, crc).is_none());
+        assert!(S3FifoCache::restore_from_index(32, 25, &bytes, 7, crc ^ 1).is_none());
+        bytes[INDEX_HEADER_BYTES as usize + 5] ^= 0xFF;
+        assert!(S3FifoCache::restore_from_index(32, 25, &bytes, 7, crc).is_none());
     }
 }

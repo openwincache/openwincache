@@ -151,6 +151,8 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = BenchWorkload::Gaming)]
         workload: BenchWorkload,
     },
+    /// Self-contained zero-touch performance & restart-persistence benchmark (engine, IOCP temp file, iSCSI)
+    PerfBench,
     /// Ephemeral crash-injection integrity fuzz harness (0 corruption gate, zero OS touch)
     CrashFuzz {
         #[arg(long, default_value_t = 200)]
@@ -513,6 +515,7 @@ fn main() -> Result<()> {
         Cmd::Service { action, timeout } => run_service_action(action, Duration::from_secs(timeout))?,
         Cmd::IscsiTest { addr } => run_iscsi_test(addr)?,
         Cmd::Bench { addr, workload } => run_bench(addr, workload)?,
+        Cmd::PerfBench => run_perf_bench()?,
         Cmd::CrashFuzz { iterations, hdd_mb, cache_mb } => run_crash_fuzz(iterations, hdd_mb, cache_mb)?,
         Cmd::Sandbox { hdd_mb, cache_mb, hdd_latency_ms, port, write_back } => {
             run_inline_sandbox(hdd_mb, cache_mb, hdd_latency_ms, port, write_back)?;
@@ -726,6 +729,7 @@ fn run_crash_fuzz(iterations: usize, hdd_mb: u64, cache_mb: u64) -> Result<()> {
                 policy: EnginePolicy::default(),
                 iscsi_endpoint: "127.0.0.1:0".into(),
                 fg_idle_gap: Duration::from_millis(0),
+                ..Default::default()
             },
         )?;
 
@@ -791,6 +795,7 @@ fn run_crash_fuzz(iterations: usize, hdd_mb: u64, cache_mb: u64) -> Result<()> {
             policy: EnginePolicy::default(),
             iscsi_endpoint: "127.0.0.1:0".into(),
             fg_idle_gap: Duration::from_millis(0),
+            ..Default::default()
         },
     )?;
     eng.flush_all_dirty()?;
@@ -843,6 +848,7 @@ fn run_inline_sandbox(
             policy: EnginePolicy::default(),
             iscsi_endpoint: format!("127.0.0.1:{port}"),
             fg_idle_gap: Duration::from_millis(15),
+            ..Default::default()
         },
     )?;
     let target = IscsiTargetServer::start(
@@ -912,5 +918,264 @@ fn run_inline_sandbox(
     target.shutdown();
     engine.shutdown()?;
     println!("Sandbox exited cleanly.");
+    Ok(())
+}
+
+fn run_perf_bench() -> Result<()> {
+    println!("=== OpenWinCache Sandbox Performance & Persistence Benchmark ===");
+
+    // 1. Pure engine lookup & hit overhead (0 us virtual memory HDD/SSD)
+    {
+        let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+            capacity_bytes: 32 * 1024 * 1024,
+            sector_size: 512,
+            backing: Backing::Memory,
+            ..Default::default()
+        })?;
+        for b in 0..256u64 {
+            hdd.write_at(b * 65536, &vec![(b as u8).wrapping_mul(31); 65536])?;
+        }
+        let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+            capacity_bytes: 32 * 1024 * 1024,
+            backing: Backing::Memory,
+            latency_us: 0,
+            ..Default::default()
+        })?;
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig {
+                service_mode: ServiceMode::Sandbox,
+                cache_mode: CacheMode::WriteThrough,
+                policy: EnginePolicy::default(),
+                iscsi_endpoint: "127.0.0.1:0".into(),
+                fg_idle_gap: Duration::from_millis(0),
+                ..Default::default()
+            },
+        )?;
+        // Warm 256 blocks (16 MiB)
+        let mut warm_buf = vec![0u8; 65536];
+        for b in 0..256u64 {
+            eng.read(b * 65536, &mut warm_buf)?;
+        }
+        assert!(eng.wait_promotions_idle(Duration::from_secs(10)));
+
+        // 1a. QD1 4 KiB random hits (100,000 ops)
+        let qd1_ops = 100_000usize;
+        let mut rng = StdRng::seed_from_u64(0x1111);
+        let offsets: Vec<u64> = (0..qd1_ops)
+            .map(|_| (rng.gen_range(0..256u64) * 65536) + (rng.gen_range(0..16u64) * 4096))
+            .collect();
+        let mut buf4k = vec![0u8; 4096];
+        let hdd_before = hdd.stats().reads();
+        let t0 = Instant::now();
+        for &off in &offsets {
+            eng.read(off, &mut buf4k)?;
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let hdd_after = hdd.stats().reads();
+        println!(
+            "[1a] Engine 4K random hit (QD1, {qd1_ops} ops): {:.0} IOPS | {:.2} us/op | HDD misses={}",
+            qd1_ops as f64 / dt,
+            dt * 1e6 / qd1_ops as f64,
+            hdd_after - hdd_before,
+        );
+
+        // 1b. QD8 4 KiB random hits (8 threads x 50,000 = 400,000 ops)
+        let threads = 8usize;
+        let per_thread = 50_000usize;
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for tid in 0..threads {
+                let eng_ref = &eng;
+                s.spawn(move || {
+                    let mut rng = StdRng::seed_from_u64(0x2222 + tid as u64);
+                    let mut b = vec![0u8; 4096];
+                    for _ in 0..per_thread {
+                        let off = rng.gen_range(0..256u64) * 65536 + rng.gen_range(0..16u64) * 4096;
+                        eng_ref.read(off, &mut b).unwrap();
+                    }
+                });
+            }
+        });
+        let dt = t0.elapsed().as_secs_f64();
+        let total_qd8 = threads * per_thread;
+        println!(
+            "[1b] Engine 4K random hit (QD8, {total_qd8} ops): {:.0} IOPS | {:.2} us/op",
+            total_qd8 as f64 / dt,
+            dt * 1e6 / total_qd8 as f64,
+        );
+
+        // 1c. 256 KiB contiguous multi-block hits (10,000 ops = 2.5 GiB)
+        let seq_ops = 10_000usize;
+        let mut buf256k = vec![0u8; 256 * 1024];
+        let ssd_reads_before = ssd.stats().reads();
+        let t0 = Instant::now();
+        for i in 0..seq_ops {
+            let off = ((i as u64 * 4) % 252) * 65536;
+            eng.read(off, &mut buf256k)?;
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let ssd_reads = ssd.stats().reads() - ssd_reads_before;
+        let mib = (seq_ops * 256) as f64 / 1024.0;
+        println!(
+            "[1c] Engine 256K multi-block hit ({seq_ops} ops): {:.1} MiB/s | {:.2} us/op | SSD read calls={ssd_reads}",
+            mib / dt,
+            dt * 1e6 / seq_ops as f64,
+        );
+
+        // 1d. Restart persistence check (shutdown + reopen over same VirtualCacheStore)
+        let used_before = eng.telemetry().cache_used_bytes;
+        eng.shutdown()?;
+        let t_reload = Instant::now();
+        let eng2 = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig {
+                service_mode: ServiceMode::Sandbox,
+                cache_mode: CacheMode::WriteThrough,
+                policy: EnginePolicy::default(),
+                iscsi_endpoint: "127.0.0.1:0".into(),
+                fg_idle_gap: Duration::from_millis(0),
+                ..Default::default()
+            },
+        )?;
+        let reload_ms = t_reload.elapsed().as_secs_f64() * 1000.0;
+        let used_after = eng2.telemetry().cache_used_bytes;
+        let hdd_before_re = hdd.stats().reads();
+        for b in 0..256u64 {
+            eng2.read(b * 65536, &mut warm_buf)?;
+            assert_eq!(warm_buf[0], (b as u8).wrapping_mul(31));
+        }
+        let hdd_reads_after_restart = hdd.stats().reads() - hdd_before_re;
+        println!(
+            "[1d] Restart persistence (256 blocks = {:.1} MiB): reload={reload_ms:.2} ms | used_after={:.1} MiB | post-restart HDD reads={hdd_reads_after_restart}/256",
+            used_before as f64 / 1_048_576.0,
+            used_after as f64 / 1_048_576.0,
+        );
+        eng2.shutdown()?;
+    }
+
+    // 2. Real unbuffered Windows IOCP CacheFileStore on delete-on-close temp file (zero physical disk touch)
+    {
+        let dir = tempfile::tempdir()?;
+        let cache_path = dir.path().join("bench_cache.owc");
+        let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+            capacity_bytes: 32 * 1024 * 1024,
+            sector_size: 512,
+            backing: Backing::Memory,
+            ..Default::default()
+        })?;
+        for b in 0..256u64 {
+            hdd.write_at(b * 65536, &vec![(b as u8).wrapping_add(7); 65536])?;
+        }
+        let store: Arc<dyn CacheStore> = Arc::new(CacheFileStore::open(&cache_path, 32 * 1024 * 1024, 0, true)?);
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            store,
+            EngineConfig {
+                service_mode: ServiceMode::Sandbox,
+                cache_mode: CacheMode::WriteThrough,
+                policy: EnginePolicy::default(),
+                iscsi_endpoint: "127.0.0.1:0".into(),
+                fg_idle_gap: Duration::from_millis(0),
+                ..Default::default()
+            },
+        )?;
+        let mut buf64k = vec![0u8; 65536];
+        for b in 0..256u64 {
+            eng.read(b * 65536, &mut buf64k)?;
+        }
+        assert!(eng.wait_promotions_idle(Duration::from_secs(10)));
+
+        let ops64 = 2000usize;
+        let t0 = Instant::now();
+        for i in 0..ops64 {
+            eng.read(((i as u64) % 256) * 65536, &mut buf64k)?;
+        }
+        let dt64 = t0.elapsed().as_secs_f64();
+
+        let ops256 = 500usize;
+        let mut buf256k = vec![0u8; 256 * 1024];
+        let t1 = Instant::now();
+        for i in 0..ops256 {
+            eng.read((((i as u64) * 4) % 252) * 65536, &mut buf256k)?;
+        }
+        let dt256 = t1.elapsed().as_secs_f64();
+        println!(
+            "[2 ] Real IOCP CacheFileStore hits: 64K={:.1} MiB/s ({:.1} us/op) | 256K={:.1} MiB/s ({:.1} us/op)",
+            (ops64 * 64) as f64 / 1024.0 / dt64,
+            dt64 * 1e6 / ops64 as f64,
+            (ops256 * 256) as f64 / 1024.0 / dt256,
+            dt256 * 1e6 / ops256 as f64,
+        );
+        eng.shutdown()?;
+    }
+
+    // 3. Full RFC 3720 Loopback iSCSI warm throughput (0 us virtual SSD)
+    {
+        let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+            capacity_bytes: 32 * 1024 * 1024,
+            sector_size: 512,
+            backing: Backing::Memory,
+            ..Default::default()
+        })?;
+        let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+            capacity_bytes: 32 * 1024 * 1024,
+            backing: Backing::Memory,
+            latency_us: 0,
+            ..Default::default()
+        })?;
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd,
+            EngineConfig {
+                service_mode: ServiceMode::Sandbox,
+                cache_mode: CacheMode::WriteThrough,
+                policy: EnginePolicy::default(),
+                iscsi_endpoint: "127.0.0.1:0".into(),
+                fg_idle_gap: Duration::from_millis(0),
+                ..Default::default()
+            },
+        )?;
+        let mut wbuf = vec![0u8; 65536];
+        for b in 0..256u64 {
+            eng.read(b * 65536, &mut wbuf)?;
+        }
+        assert!(eng.wait_promotions_idle(Duration::from_secs(10)));
+
+        let srv = IscsiTargetServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            DEFAULT_TARGET_IQN,
+            eng.clone(),
+        )?;
+        let mut client = IscsiInitiatorClient::connect(srv.local_addr(), DEFAULT_TARGET_IQN)?;
+        let ops64 = 2000usize;
+        let t0 = Instant::now();
+        for i in 0..ops64 {
+            let lba = ((i as u64) % 256) * 128;
+            let _ = client.read_blocks(lba, 128, 512)?;
+        }
+        let dt64 = t0.elapsed().as_secs_f64();
+
+        let ops256 = 500usize;
+        let t1 = Instant::now();
+        for i in 0..ops256 {
+            let lba = (((i as u64) * 4) % 252) * 128;
+            let _ = client.read_blocks(lba, 512, 512)?;
+        }
+        let dt256 = t1.elapsed().as_secs_f64();
+        client.logout()?;
+        srv.shutdown();
+        eng.shutdown()?;
+        println!(
+            "[3 ] Loopback iSCSI warm hits:      64K={:.1} MiB/s ({:.1} us/op) | 256K={:.1} MiB/s ({:.1} us/op)",
+            (ops64 * 64) as f64 / 1024.0 / dt64,
+            dt64 * 1e6 / ops64 as f64,
+            (ops256 * 256) as f64 / 1024.0 / dt256,
+            dt256 * 1e6 / ops256 as f64,
+        );
+    }
+
     Ok(())
 }

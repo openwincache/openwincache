@@ -149,6 +149,8 @@ impl Inner {
 
 pub struct RuleEngine {
     inner: RwLock<Inner>,
+    /// Lock-free mirror of whether any active Exclude/Pin intervals exist (fast-paths `action_for`).
+    has_active_intervals: AtomicBool,
 }
 
 impl Default for RuleEngine {
@@ -159,7 +161,15 @@ impl Default for RuleEngine {
 
 impl RuleEngine {
     pub fn new() -> Self {
-        RuleEngine { inner: RwLock::new(Inner { next_id: 1, ..Default::default() }) }
+        RuleEngine {
+            inner: RwLock::new(Inner { next_id: 1, ..Default::default() }),
+            has_active_intervals: AtomicBool::new(false),
+        }
+    }
+
+    fn sync_active_flag(&self, g: &Inner) {
+        self.has_active_intervals
+            .store(!g.exclude.is_empty() || !g.pin.is_empty(), Ordering::Release);
     }
 
     /// Marks whether this rule engine belongs to a sandbox (virtual-only) cache instance.
@@ -236,6 +246,7 @@ impl RuleEngine {
         g.rule_extents.insert(id, extents);
         g.rules.push(rule.clone());
         g.rebuild();
+        self.sync_active_flag(&g);
         rule
     }
 
@@ -245,6 +256,7 @@ impl RuleEngine {
         g.rules.retain(|r| r.id != id);
         g.rule_extents.remove(&id);
         g.rebuild();
+        self.sync_active_flag(&g);
         g.rules.len() != before
     }
 
@@ -256,6 +268,7 @@ impl RuleEngine {
             found = true;
         }
         g.rebuild();
+        self.sync_active_flag(&g);
         found
     }
 
@@ -272,6 +285,7 @@ impl RuleEngine {
             g.rule_extents.insert(id, e);
         }
         g.rebuild();
+        self.sync_active_flag(&g);
     }
 
     /// Sandbox / unit-test helper: pretend a file occupies `[start, start+len)`.
@@ -279,6 +293,7 @@ impl RuleEngine {
         let mut g = self.inner.write();
         g.virtual_extents.push((start, len, action));
         g.rebuild();
+        self.sync_active_flag(&g);
     }
 
     pub fn clear_virtual_extents(&self) {
@@ -286,6 +301,7 @@ impl RuleEngine {
         g.virtual_extents.clear();
         g.virtual_folders.clear();
         g.rebuild();
+        self.sync_active_flag(&g);
     }
 
     pub fn register_virtual_folder(&self, folder: &str, extents: Vec<(u64, u64)>) {
@@ -294,6 +310,9 @@ impl RuleEngine {
 
     /// Strongest action affecting `[start, start+len)`: Exclude > Pin > None.
     pub fn action_for(&self, start: u64, len: u64) -> RuleAction {
+        if !self.has_active_intervals.load(Ordering::Acquire) {
+            return RuleAction::None;
+        }
         let g = self.inner.read();
         let e = start + len;
         if g.exclude.overlaps(start, e) {

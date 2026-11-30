@@ -1,24 +1,28 @@
 //! Top-level CacheEngine coordinating read cache, write-back journal, flusher, sketch, and rules.
 
-use crate::aligned::{AlignedBuffer, AlignedBufferPool};
+use crate::aligned::{with_tls_aligned_buf, AlignedBuffer, AlignedBufferPool};
 use crate::eviction::{PrewarmEvictCursor, S3FifoCache};
-use crate::flusher::{FlusherContext, TrickleFlusher};
+use crate::flusher::{coalesce_batch, FlusherContext, TrickleFlusher};
 use crate::journal::WriteBackJournal;
 use crate::rules::{
     query_file_extents, scan_prewarm_candidates, PrewarmSource, RuleAction, RuleEngine,
 };
 use crate::seq_detect::{readahead_blocks, should_cache_read, SequentialDetector};
 use crate::sketch::FrequencySketch;
-use crate::superblock::{Superblock, SuperblockManager, FLAG_CLEAN_SHUTDOWN, FLAG_WRITE_BACK};
+use crate::superblock::{
+    Superblock, SuperblockManager, FLAG_CLEAN_SHUTDOWN, FLAG_WRITE_BACK, IDX_FLAG_CRASH_SAFE,
+    IDX_FLAG_VALID, IDX_SLOT_NONE, INDEX_ENTRY_BYTES, INDEX_HEADER_BYTES, SB_VERSION,
+    SB_VERSION_V1,
+};
 use crate::traits::{BlockDevice, CacheStore};
 use openwincache_protocol::{
     CacheMode, CacheRule, CacheRuleKind, EnginePolicy, PrewarmPhase, PrewarmStatus, ServiceMode,
     TelemetrySnapshot, WorkloadProfile,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -86,6 +90,53 @@ pub fn store_has_dirty_journal(ssd: Arc<dyn CacheStore>) -> io::Result<bool> {
     Ok(j.has_dirty())
 }
 
+/// Computes a fast, deterministic 64-bit state hash of key metadata regions on `hdd`
+/// (MBR/protective MBR, GPT header, standard 1 MiB partition VBR, and backup GPT header).
+///
+/// Used alongside `hdd_fingerprint` and optional OS-level NTFS USN tokens to detect out-of-band
+/// disk modifications across restarts in <2 ms.
+pub fn compute_hdd_state_hash(hdd: &dyn BlockDevice) -> io::Result<u64> {
+    let cap = hdd.capacity_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |hash: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(&mut h, &cap.to_le_bytes());
+
+    let mut sample_offsets: [Option<u64>; 4] = [None; 4];
+    let mut n = 0usize;
+    if cap >= 4096 {
+        sample_offsets[n] = Some(0);
+        n += 1;
+    }
+    if cap >= 8192 {
+        sample_offsets[n] = Some(4096);
+        n += 1;
+    }
+    if cap >= 2 * 1024 * 1024 {
+        sample_offsets[n] = Some(1024 * 1024);
+        n += 1;
+    }
+    if cap >= 16 * 1024 {
+        let tail = (cap / 4096).saturating_sub(1) * 4096;
+        if sample_offsets[..n].iter().all(|&o| o != Some(tail)) {
+            sample_offsets[n] = Some(tail);
+            n += 1;
+        }
+    }
+
+    let mut buf = AlignedBuffer::new(4096);
+    for off in sample_offsets[..n].iter().flatten() {
+        hdd.read_at(*off, &mut buf)?;
+        feed(&mut h, &off.to_le_bytes());
+        feed(&mut h, &buf);
+    }
+    Ok(h.max(1))
+}
+
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub service_mode: ServiceMode,
@@ -93,6 +144,11 @@ pub struct EngineConfig {
     pub policy: EnginePolicy,
     pub iscsi_endpoint: String,
     pub fg_idle_gap: Duration,
+    /// Optional OS-level external volume state token (e.g. NTFS USN journal hash) captured before
+    /// offlining the HDD. Must match the token persisted on shutdown to reload the read-cache index.
+    pub external_state_token: u64,
+    /// Interval between background read-cache index checkpoints (`Duration::ZERO` disables).
+    pub checkpoint_interval: Duration,
 }
 
 impl Default for EngineConfig {
@@ -103,6 +159,8 @@ impl Default for EngineConfig {
             policy: EnginePolicy::default(),
             iscsi_endpoint: "127.0.0.1:3260".into(),
             fg_idle_gap: Duration::from_millis(15),
+            external_state_token: 0,
+            checkpoint_interval: Duration::from_secs(300),
         }
     }
 }
@@ -173,9 +231,20 @@ pub struct CacheEngine {
     /// Promotion tasks queued or executing, covering both read-path and post-flush promotions.
     promo_pending: Arc<AtomicUsize>,
     prewarm: PrewarmController,
+    ckpt_wake: Arc<(Mutex<bool>, Condvar)>,
+    ckpt_thread: Mutex<Option<JoinHandle<()>>>,
+    ckpt_lock: Mutex<()>,
+    index_dirty: AtomicBool,
+    writes_since_checkpoint: AtomicBool,
+    write_epoch: AtomicU64,
+    external_state_token: AtomicU64,
+    /// Lock-free mirrors of frequently read policy fields so cache hits avoid `policy.read().clone()`.
+    policy_decay_gb: AtomicU64,
+    policy_readahead: AtomicU32,
     telemetry: TelemetryCounters,
     started_at: Instant,
     was_clean_start: bool,
+    was_index_reloaded: bool,
     shut_down: AtomicBool,
     pub iscsi_sessions: AtomicUsize,
 }
@@ -235,9 +304,46 @@ impl CacheEngine {
             None => None,
         };
 
-        let (mut sb, was_clean_start, journal, sketch) = match loaded {
+        let cur_hdd_state = compute_hdd_state_hash(hdd.as_ref())?;
+
+        // Upgrade legacy v1 superblocks safely: drain any dirty v1 write-back journal to HDD
+        // before reformatting to v2 (which adds the persistent A/B read-cache index region).
+        let loaded = match loaded {
+            Some(old) if old.version == SB_VERSION_V1 => {
+                if old.journal_size > 0 && old.block_size >= 4096 {
+                    let v1_journal = WriteBackJournal::recover(
+                        ssd.clone(),
+                        old.journal_offset,
+                        old.journal_size,
+                        old.block_size as u64,
+                        old.journal_head,
+                        old.flushed_seq,
+                    )?;
+                    if v1_journal.has_dirty() {
+                        while let Some(batch) = v1_journal.peek_batch(1024 * 1024)? {
+                            let runs = coalesce_batch(&batch.items);
+                            for (off, data) in &runs {
+                                hdd.write_at(*off, data)?;
+                            }
+                            hdd.flush()?;
+                            let comp = v1_journal.plan_completion(&batch);
+                            let mut sb_tmp = old.clone();
+                            sb_tmp.flushed_seq = comp.flushed_seq;
+                            sb_tmp.journal_head = comp.head_l;
+                            sb_mgr.write(&mut sb_tmp)?;
+                            let _ = v1_journal.complete(&batch, &comp);
+                        }
+                    }
+                }
+                None
+            }
+            other => other,
+        };
+
+        let (mut sb, was_clean_start, journal, sketch, read_cache, was_index_reloaded) = match loaded {
             Some(old)
-                if old.block_size as u64 == block_size
+                if old.version == SB_VERSION
+                    && old.block_size as u64 == block_size
                     && old.store_capacity == ssd_cap =>
             {
                 let clean = (old.flags & FLAG_CLEAN_SHUTDOWN) != 0;
@@ -257,7 +363,62 @@ impl CacheEngine {
                     old.journal_head,
                     old.flushed_seq,
                 )?;
-                (old, clean, journal, sketch)
+
+                // Attempt fast persistent read-cache reload if all integrity & HDD-unchanged guards pass.
+                let index_valid = (old.index_flags & IDX_FLAG_VALID) != 0;
+                let crash_or_clean_ok = clean || (old.index_flags & IDX_FLAG_CRASH_SAFE) != 0;
+                let hdd_unchanged = old.hdd_state_hash != 0 && old.hdd_state_hash == cur_hdd_state;
+                let ext_token_ok = cfg.external_state_token == old.external_state_token;
+                let can_reload = index_valid
+                    && crash_or_clean_ok
+                    && hdd_unchanged
+                    && ext_token_ok
+                    && !journal.has_dirty()
+                    && old.index_entries > 0
+                    && old.index_active_slot <= 1
+                    && old.index_size >= 8192;
+
+                let restored = if can_reload {
+                    let need = (INDEX_HEADER_BYTES
+                        .saturating_add(old.index_entries.saturating_mul(INDEX_ENTRY_BYTES)))
+                    .div_ceil(4096)
+                        * 4096;
+                    if need <= old.index_half_size() {
+                        let mut raw = AlignedBuffer::new(need as usize);
+                        let off = old.index_slot_offset(old.index_active_slot);
+                        if ssd.read_at(off, &mut raw).is_ok() {
+                            S3FifoCache::restore_from_index(
+                                old.total_read_slots as usize,
+                                cfg.policy.probation_ratio_pct,
+                                &raw,
+                                old.index_generation,
+                                old.index_crc as u32,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                match restored {
+                    Some(rc) => (old, clean, journal, sketch, Arc::new(rc), true),
+                    None => {
+                        let mut sb_cold = old;
+                        sb_cold.index_flags = 0;
+                        sb_cold.index_active_slot = IDX_SLOT_NONE;
+                        sb_cold.index_entries = 0;
+                        sb_cold.index_crc = 0;
+                        let rc = Arc::new(S3FifoCache::new(
+                            sb_cold.total_read_slots as usize,
+                            cfg.policy.probation_ratio_pct,
+                        ));
+                        (sb_cold, clean, journal, sketch, rc, false)
+                    }
+                }
             }
             _ => {
                 let fresh = Superblock::layout(ssd_cap, block_size as u32, 12, sketch_bytes)
@@ -272,22 +433,26 @@ impl CacheEngine {
                     0,
                     0,
                 );
-                (fresh, false, journal, template_sketch)
+                let rc = Arc::new(S3FifoCache::new(
+                    fresh.total_read_slots as usize,
+                    cfg.policy.probation_ratio_pct,
+                ));
+                (fresh, false, journal, template_sketch, rc, false)
             }
         };
 
-        // Mark unclean while running (read index always starts cold on startup) and stamp HDD identity.
+        // Mark unclean while running (preserving valid crash-safe read index until the first write)
+        // and stamp HDD identity + state hash.
         sb.flags = if cfg.cache_mode == CacheMode::WriteBack { FLAG_WRITE_BACK } else { 0 };
         if hdd_fp != 0 {
             sb.hdd_fingerprint = hdd_fp;
         }
         sb.hdd_capacity = hdd_cap;
+        if !was_index_reloaded {
+            sb.hdd_state_hash = cur_hdd_state;
+            sb.external_state_token = cfg.external_state_token;
+        }
         sb_mgr.write(&mut sb)?;
-
-        let read_cache = Arc::new(S3FifoCache::new(
-            sb.total_read_slots as usize,
-            cfg.policy.probation_ratio_pct,
-        ));
         let journal = Arc::new(journal);
         let block_versions: Arc<Vec<AtomicU64>> =
             Arc::new((0..VERSION_STRIPES).map(|_| AtomicU64::new(0)).collect());
@@ -330,6 +495,7 @@ impl CacheEngine {
 
         let flusher = TrickleFlusher::start(flusher_ctx.clone(), cfg.fg_idle_gap)?;
 
+        let ckpt_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let engine = Arc::new(CacheEngine {
             hdd,
             ssd,
@@ -357,9 +523,19 @@ impl CacheEngine {
             promo_inflight: Mutex::new(HashSet::new()),
             promo_pending,
             prewarm: PrewarmController::default(),
+            ckpt_wake: ckpt_wake.clone(),
+            ckpt_thread: Mutex::new(None),
+            ckpt_lock: Mutex::new(()),
+            index_dirty: AtomicBool::new(false),
+            writes_since_checkpoint: AtomicBool::new(!was_index_reloaded),
+            write_epoch: AtomicU64::new(0),
+            external_state_token: AtomicU64::new(cfg.external_state_token),
+            policy_decay_gb: AtomicU64::new(cfg.policy.decay_interval_gb),
+            policy_readahead: AtomicU32::new(cfg.policy.readahead_blocks),
             telemetry: TelemetryCounters::default(),
             started_at: Instant::now(),
             was_clean_start,
+            was_index_reloaded,
             shut_down: AtomicBool::new(false),
             iscsi_sessions: AtomicUsize::new(0),
         });
@@ -380,6 +556,37 @@ impl CacheEngine {
             }
         })?;
         *engine.promo_thread.lock() = Some(pt);
+
+        if !cfg.checkpoint_interval.is_zero() {
+            let eng_ckpt = Arc::downgrade(&engine);
+            let interval = cfg.checkpoint_interval;
+            let ct = std::thread::Builder::new().name("owc-ckpt".into()).spawn(move || {
+                loop {
+                    {
+                        let mut stop = ckpt_wake.0.lock();
+                        if *stop {
+                            break;
+                        }
+                        ckpt_wake.1.wait_for(&mut stop, interval);
+                        if *stop {
+                            break;
+                        }
+                    }
+                    let Some(eng) = eng_ckpt.upgrade() else { break };
+                    if eng.shut_down.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if eng.index_dirty.load(Ordering::Relaxed)
+                        && !eng.journal.has_dirty()
+                        && eng.flusher_ctx.fg_reads_in_flight.load(Ordering::Relaxed) == 0
+                    {
+                        let _ = eng.checkpoint_read_index();
+                    }
+                }
+            })?;
+            *engine.ckpt_thread.lock() = Some(ct);
+        }
+
         Ok(engine)
     }
 
@@ -394,6 +601,81 @@ impl CacheEngine {
     }
     pub fn was_clean_start(&self) -> bool {
         self.was_clean_start
+    }
+    /// Returns `true` if the warm read-cache index was restored from the persistent `CacheStore` on startup.
+    pub fn was_index_reloaded(&self) -> bool {
+        self.was_index_reloaded
+    }
+    /// Sets the OS-level volume state token (e.g., NTFS USN journal hash) to persist on the next
+    /// checkpoint or clean shutdown.
+    pub fn set_external_state_token(&self, token: u64) {
+        self.external_state_token.store(token, Ordering::SeqCst);
+    }
+
+    /// Clears `IDX_FLAG_CRASH_SAFE` in the superblock before the very first write/unmap after a
+    /// checkpoint so a sudden crash mid-interval can never reload pre-write cached blocks.
+    /// Fast path is a single Acquire load (`O(1)`, zero locks, zero I/O on subsequent writes).
+    fn fence_persisted_index_for_write(&self) -> io::Result<()> {
+        self.write_epoch.fetch_add(1, Ordering::SeqCst);
+        self.index_dirty.store(true, Ordering::Relaxed);
+        if self.writes_since_checkpoint.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut sb = self.flusher_ctx.sb_state.lock();
+        if (sb.index_flags & IDX_FLAG_CRASH_SAFE) != 0 {
+            sb.index_flags &= !IDX_FLAG_CRASH_SAFE;
+            self.flusher_ctx.sb_mgr.write(&mut sb)?;
+        }
+        self.writes_since_checkpoint.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Persists the current `S3FifoCache` index to the inactive A/B index half and updates the
+    /// superblock atomically. Returns `Ok(true)` if a new crash-safe checkpoint was committed.
+    pub fn checkpoint_read_index(&self) -> io::Result<bool> {
+        let _cg = self.ckpt_lock.lock();
+        if self.journal.has_dirty() {
+            return Ok(false);
+        }
+        let w_before = self.write_epoch.load(Ordering::SeqCst);
+        let (next_slot, next_gen, half_size, index_offset) = {
+            let sb = self.flusher_ctx.sb_state.lock();
+            if sb.version < SB_VERSION || sb.index_size < 8192 {
+                return Ok(false);
+            }
+            let ns = if sb.index_active_slot == 0 { 1 } else { 0 };
+            (ns, sb.index_generation.saturating_add(1), sb.index_half_size(), sb.index_slot_offset(ns))
+        };
+
+        let (raw, crc, count) = self.read_cache.serialize_index(next_gen);
+        if count == 0 || raw.len() as u64 > half_size {
+            return Ok(false);
+        }
+
+        // Write to the inactive A/B index half and flush BEFORE updating the superblock pointer.
+        self.ssd.write_at(index_offset, &raw)?;
+        self.ssd.flush()?;
+
+        let hdd_state = compute_hdd_state_hash(self.hdd.as_ref())?;
+        let ext_token = self.external_state_token.load(Ordering::SeqCst);
+
+        let mut sb = self.flusher_ctx.sb_state.lock();
+        if self.write_epoch.load(Ordering::SeqCst) != w_before || self.journal.has_dirty() {
+            // A write raced while we were serializing; discard this inactive half safely.
+            return Ok(false);
+        }
+        sb.index_active_slot = next_slot;
+        sb.index_generation = next_gen;
+        sb.index_crc = crc as u64;
+        sb.index_entries = count as u64;
+        sb.hdd_state_hash = hdd_state;
+        sb.external_state_token = ext_token;
+        sb.index_flags = IDX_FLAG_VALID | IDX_FLAG_CRASH_SAFE;
+        self.flusher_ctx.sb_mgr.write(&mut sb)?;
+
+        self.writes_since_checkpoint.store(false, Ordering::Release);
+        self.index_dirty.store(false, Ordering::Relaxed);
+        Ok(true)
     }
 
     /// Blocks until no asynchronous read-cache promotions are queued or in flight, or until
@@ -492,11 +774,13 @@ impl CacheEngine {
         self.telemetry.record_ssd_latency(t0.elapsed().as_micros() as u64);
         self.telemetry.bytes_written_to_ssd.fetch_add(self.block_size, Ordering::Relaxed);
 
-        let committed = self.read_cache.commit(block, res, pinned, || {
+        let crc = crc32c::crc32c(&buf);
+        let committed = self.read_cache.commit_with_crc(block, res, pinned, crc, || {
             self.version_of(block) == ver_before
                 && self.journal.snapshot_overlays(off, valid_len as u64).map_or(false, |v| v.is_empty())
         });
         if committed {
+            self.index_dirty.store(true, Ordering::Relaxed);
             self.telemetry.promotions.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
@@ -508,34 +792,46 @@ impl CacheEngine {
         if buf.is_empty() {
             return Ok(());
         }
-        if offset.checked_add(buf.len() as u64).map_or(true, |e| e > self.hdd.capacity_bytes()) {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read overflow"))?;
+        if end > self.hdd.capacity_bytes() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "read beyond disk capacity"));
         }
         struct FgGuard<'a>(&'a FlusherContext);
         impl Drop for FgGuard<'_> {
             fn drop(&mut self) {
-                self.0.last_fg_read_ns.store(now_unix_ns(), Ordering::Relaxed);
+                if self.0.journal.has_dirty() {
+                    self.0.last_fg_read_ns.store(now_unix_ns(), Ordering::Relaxed);
+                }
                 self.0.fg_reads_in_flight.fetch_sub(1, Ordering::Relaxed);
             }
         }
         self.flusher_ctx.fg_reads_in_flight.fetch_add(1, Ordering::Relaxed);
         let _fg_guard = FgGuard(&self.flusher_ctx);
 
-        let stream = self.seq_detect.observe(offset, buf.len() as u64);
-        let policy = self.flusher_ctx.policy.read().clone();
-        let rule = self.rules.action_for(offset, buf.len() as u64);
-
-        let total_read = self.telemetry.bytes_read_from_ssd.load(Ordering::Relaxed)
-            + self.telemetry.bytes_read_from_hdd.load(Ordering::Relaxed);
-        if self.sketch.should_decay(total_read, policy.decay_interval_gb) {
-            self.sketch.halve();
+        let decay_gb = self.policy_decay_gb.load(Ordering::Relaxed);
+        if decay_gb > 0 {
+            let total_read = self.telemetry.bytes_read_from_ssd.load(Ordering::Relaxed)
+                + self.telemetry.bytes_read_from_hdd.load(Ordering::Relaxed);
+            if self.sketch.should_decay(total_read, decay_gb) {
+                self.sketch.halve();
+            }
         }
 
-        // 1. Snapshot journal overlays FIRST (strict 3-tier consistency).
-        let overlays = self.journal.snapshot_overlays(offset, buf.len() as u64)?;
-        let full_dirty_cover = if overlays.is_empty() {
-            false
+        // Only observe sequential detector eagerly when read-ahead is enabled; otherwise observe
+        // lazily on the first cache miss so pure cache hits avoid the global detector mutex.
+        let ra_enabled = self.policy_readahead.load(Ordering::Relaxed) > 0;
+        let mut stream_opt = if ra_enabled {
+            Some(self.seq_detect.observe(offset, buf.len() as u64))
         } else {
+            None
+        };
+        let mut policy_opt: Option<EnginePolicy> = None;
+
+        // 1. Snapshot journal overlays FIRST (strict 3-tier consistency; lock-free fast path when clean).
+        let overlays = self.journal.snapshot_overlays(offset, buf.len() as u64)?;
+        if !overlays.is_empty() {
             let mut spans: Vec<(u64, u64)> = overlays
                 .iter()
                 .map(|(os, od)| (*os, *os + od.len() as u64))
@@ -549,65 +845,155 @@ impl CacheEngine {
                     break;
                 }
             }
-            covered >= offset + buf.len() as u64
-        };
-
-        if full_dirty_cover {
-            self.telemetry.dirty_hits.fetch_add(1, Ordering::Relaxed);
-            self.telemetry.read_hits.fetch_add(1, Ordering::Relaxed);
-            self.telemetry.bytes_read_from_ssd.fetch_add(buf.len() as u64, Ordering::Relaxed);
-            for (os, od) in overlays {
-                let s = (os - offset) as usize;
-                let e = (s + od.len()).min(buf.len());
-                buf[s..e].copy_from_slice(&od[..e - s]);
+            if covered >= end {
+                self.telemetry.dirty_hits.fetch_add(1, Ordering::Relaxed);
+                self.telemetry.read_hits.fetch_add(1, Ordering::Relaxed);
+                self.telemetry.bytes_read_from_ssd.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                for (os, od) in overlays {
+                    let s = (os - offset) as usize;
+                    let e = (s + od.len()).min(buf.len());
+                    buf[s..e].copy_from_slice(&od[..e - s]);
+                }
+                return Ok(());
             }
-            return Ok(());
         }
 
-        // 2 & 3. Read base blocks from SSD read cache or HDD.
+        // 2 & 3. Read base blocks from SSD read cache (4 KiB sub-block slicing + contiguous
+        // multi-block coalescing) or fall back to HDD on miss.
+        const MAX_COALESCE_BLOCKS: usize = 16;
         let bs = self.block_size;
         let first_block = offset / bs;
-        let last_block = (offset + buf.len() as u64 - 1) / bs;
-        let mut scratch = self.pool.acquire();
+        let last_block = (end - 1) / bs;
 
-        for b in first_block..=last_block {
-            let block_start = b * bs;
-            let copy_start = offset.max(block_start);
-            let copy_end = (offset + buf.len() as u64).min(block_start + bs);
-            let dst_off = (copy_start - offset) as usize;
-            let in_block = (copy_start - block_start) as usize;
-            let n = (copy_end - copy_start) as usize;
-
+        if first_block == last_block {
+            // Ultra-fast single-block path (handles all 4 KiB..64 KiB aligned reads without loop overhead).
+            let b = first_block;
             let freq = self.sketch.increment(b);
             let mut hit_ok = false;
-
             if let Some((slot, gen)) = self.read_cache.lookup_hit(b) {
+                let in_block = (offset - b * bs) as usize;
+                let n = buf.len();
+                let sub_start = (in_block / 4096) * 4096;
+                let sub_end = (in_block + n).div_ceil(4096) * 4096;
+                let sub_len = sub_end - sub_start;
+                let ssd_off = self.slot_offset(slot) + sub_start as u64;
                 let t0 = Instant::now();
-                if self.ssd.read_at(self.slot_offset(slot), &mut scratch).is_ok()
-                    && self.read_cache.gen_matches(slot, gen)
-                {
+                hit_ok = with_tls_aligned_buf(sub_len, |scratch| {
+                    if self.ssd.read_at(ssd_off, scratch).is_ok()
+                        && self.read_cache.gen_matches(slot, gen)
+                    {
+                        let so = in_block - sub_start;
+                        buf.copy_from_slice(&scratch[so..so + n]);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if hit_ok {
                     self.telemetry.record_ssd_latency(t0.elapsed().as_micros() as u64);
-                    buf[dst_off..dst_off + n].copy_from_slice(&scratch[in_block..in_block + n]);
                     self.telemetry.read_hits.fetch_add(1, Ordering::Relaxed);
                     self.telemetry.bytes_read_from_ssd.fetch_add(n as u64, Ordering::Relaxed);
-                    hit_ok = true;
                 }
             }
-
             if !hit_ok {
-                self.telemetry.read_misses.fetch_add(1, Ordering::Relaxed);
-                let io_t = Instant::now();
-                self.hdd.read_at(copy_start, &mut buf[dst_off..dst_off + n])?;
-                self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
-                self.telemetry.bytes_read_from_hdd.fetch_add(n as u64, Ordering::Relaxed);
-
-                let block_rule = self.rules.action_for(block_start, bs);
-                if should_cache_read(stream, freq, &policy, block_rule) {
-                    self.enqueue_promo(b, freq, block_rule == RuleAction::Pin);
-                } else {
-                    self.telemetry.sequential_bypasses.fetch_add(1, Ordering::Relaxed);
-                }
+                let stream = *stream_opt
+                    .get_or_insert_with(|| self.seq_detect.observe(offset, buf.len() as u64));
+                let policy = policy_opt
+                    .get_or_insert_with(|| self.flusher_ctx.policy.read().clone());
+                self.read_miss_block(b, freq, offset, end, buf, stream, policy)?;
             }
+        } else {
+            let max_scratch = ((last_block - first_block + 1).min(MAX_COALESCE_BLOCKS as u64) * bs) as usize;
+            with_tls_aligned_buf(max_scratch, |tls_buf| -> io::Result<()> {
+                let mut b = first_block;
+                let mut carry: Option<(u64, u8, Option<(u32, u32)>)> = None;
+
+                while b <= last_block {
+                    let (freq, hit_first) = match carry.take() {
+                        Some((cb, cfreq, chit)) if cb == b => (cfreq, chit),
+                        _ => (self.sketch.increment(b), self.read_cache.lookup_hit(b)),
+                    };
+
+                    if let Some((first_slot, first_gen)) = hit_first {
+                        let mut gens = [0u32; MAX_COALESCE_BLOCKS];
+                        gens[0] = first_gen;
+                        let mut run_len = 1usize;
+
+                        while run_len < MAX_COALESCE_BLOCKS && b + (run_len as u64) <= last_block {
+                            let nb = b + run_len as u64;
+                            let nfreq = self.sketch.increment(nb);
+                            let nhit = self.read_cache.lookup_hit(nb);
+                            match nhit {
+                                Some((nslot, ngen)) if nslot == first_slot + run_len as u32 => {
+                                    gens[run_len] = ngen;
+                                    run_len += 1;
+                                }
+                                _ => {
+                                    carry = Some((nb, nfreq, nhit));
+                                    break;
+                                }
+                            }
+                        }
+
+                        let run_start = b * bs;
+                        let copy_start = offset.max(run_start);
+                        let copy_end = end.min((b + run_len as u64) * bs);
+                        let dst_off = (copy_start - offset) as usize;
+                        let in_run = (copy_start - run_start) as usize;
+                        let n = (copy_end - copy_start) as usize;
+
+                        let sub_start = (in_run / 4096) * 4096;
+                        let sub_end = (in_run + n).div_ceil(4096) * 4096;
+                        let sub_len = sub_end - sub_start;
+                        let ssd_off = self.slot_offset(first_slot) + sub_start as u64;
+
+                        let t0 = Instant::now();
+                        let scratch = &mut tls_buf[..sub_len];
+                        let mut batch_ok = self.ssd.read_at(ssd_off, scratch).is_ok();
+                        if batch_ok {
+                            for k in 0..run_len {
+                                if !self.read_cache.gen_matches(first_slot + k as u32, gens[k]) {
+                                    batch_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if batch_ok {
+                            let slice_off = in_run - sub_start;
+                            buf[dst_off..dst_off + n]
+                                .copy_from_slice(&scratch[slice_off..slice_off + n]);
+                            self.telemetry.record_ssd_latency(t0.elapsed().as_micros() as u64);
+                            self.telemetry.read_hits.fetch_add(run_len as u64, Ordering::Relaxed);
+                            self.telemetry.bytes_read_from_ssd.fetch_add(n as u64, Ordering::Relaxed);
+                            b += run_len as u64;
+                            continue;
+                        }
+
+                        // Rare fallback if a slot in the batch was evicted/invalidated concurrently.
+                        let stream = *stream_opt
+                            .get_or_insert_with(|| self.seq_detect.observe(offset, buf.len() as u64));
+                        let policy = policy_opt
+                            .get_or_insert_with(|| self.flusher_ctx.policy.read().clone());
+                        for k in 0..run_len {
+                            let fb = b + k as u64;
+                            let ffreq = if k == 0 { freq } else { self.sketch.estimate(fb) };
+                            self.read_miss_block(fb, ffreq, offset, end, buf, stream, policy)?;
+                        }
+                        b += run_len as u64;
+                        continue;
+                    }
+
+                    // Cache miss on block `b`.
+                    let stream = *stream_opt
+                        .get_or_insert_with(|| self.seq_detect.observe(offset, buf.len() as u64));
+                    let policy = policy_opt
+                        .get_or_insert_with(|| self.flusher_ctx.policy.read().clone());
+                    self.read_miss_block(b, freq, offset, end, buf, stream, policy)?;
+                    b += 1;
+                }
+                Ok(())
+            })?;
         }
 
         // Apply any partial dirty overlays on top of the base blocks.
@@ -621,23 +1007,60 @@ impl CacheEngine {
         }
 
         // Optional sequential read-ahead (async, dropped under pressure).
-        let ra = readahead_blocks(stream, &policy, rule);
-        if ra > 0 {
-            let max_block = self.hdd.capacity_bytes() / bs;
-            for i in 1..=ra as u64 {
-                let nb = last_block + i;
-                if nb >= max_block {
-                    break;
-                }
-                if !self.read_cache.contains(nb) {
-                    let br = self.rules.action_for(nb * bs, bs);
-                    if br != RuleAction::Exclude {
-                        self.enqueue_promo(nb, 2, br == RuleAction::Pin);
+        if ra_enabled {
+            let stream = stream_opt.unwrap();
+            let policy = policy_opt.get_or_insert_with(|| self.flusher_ctx.policy.read().clone());
+            let rule = self.rules.action_for(offset, buf.len() as u64);
+            let ra = readahead_blocks(stream, policy, rule);
+            if ra > 0 {
+                let max_block = self.hdd.capacity_bytes() / bs;
+                for i in 1..=ra as u64 {
+                    let nb = last_block + i;
+                    if nb >= max_block {
+                        break;
+                    }
+                    if !self.read_cache.contains(nb) {
+                        let br = self.rules.action_for(nb * bs, bs);
+                        if br != RuleAction::Exclude {
+                            self.enqueue_promo(nb, 2, br == RuleAction::Pin);
+                        }
                     }
                 }
             }
         }
 
+        Ok(())
+    }
+
+    fn read_miss_block(
+        &self,
+        b: u64,
+        freq: u8,
+        offset: u64,
+        end: u64,
+        buf: &mut [u8],
+        stream: crate::seq_detect::StreamInfo,
+        policy: &EnginePolicy,
+    ) -> io::Result<()> {
+        let bs = self.block_size;
+        let block_start = b * bs;
+        let copy_start = offset.max(block_start);
+        let copy_end = end.min(block_start + bs);
+        let dst_off = (copy_start - offset) as usize;
+        let n = (copy_end - copy_start) as usize;
+
+        self.telemetry.read_misses.fetch_add(1, Ordering::Relaxed);
+        let io_t = Instant::now();
+        self.hdd.read_at(copy_start, &mut buf[dst_off..dst_off + n])?;
+        self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
+        self.telemetry.bytes_read_from_hdd.fetch_add(n as u64, Ordering::Relaxed);
+
+        let block_rule = self.rules.action_for(block_start, bs);
+        if should_cache_read(stream, freq, policy, block_rule) {
+            self.enqueue_promo(b, freq, block_rule == RuleAction::Pin);
+        } else {
+            self.telemetry.sequential_bypasses.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -648,6 +1071,7 @@ impl CacheEngine {
         if offset.checked_add(data.len() as u64).map_or(true, |e| e > self.hdd.capacity_bytes()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "write beyond disk capacity"));
         }
+        self.fence_persisted_index_for_write()?;
         let b0 = offset / self.block_size;
         let b1 = (offset + data.len() as u64 - 1) / self.block_size;
 
@@ -743,6 +1167,7 @@ impl CacheEngine {
         if valid.is_empty() {
             return Ok(0);
         }
+        self.fence_persisted_index_for_write()?;
 
         // Discard pending dirty journal overlays first so the flusher skips writing freed blocks.
         let discarded = self.journal.discard_ranges(&valid);
@@ -795,6 +1220,8 @@ impl CacheEngine {
     pub fn set_policy(&self, mut policy: EnginePolicy) -> WorkloadProfile {
         policy.block_size_kb = (self.block_size / 1024) as u32;
         self.read_cache.set_probation_pct(policy.probation_ratio_pct);
+        self.policy_decay_gb.store(policy.decay_interval_gb, Ordering::Relaxed);
+        self.policy_readahead.store(policy.readahead_blocks, Ordering::Relaxed);
         let p = policy.detect_profile();
         *self.flusher_ctx.policy.write() = policy;
         p
@@ -804,6 +1231,8 @@ impl CacheEngine {
         let mut pol = EnginePolicy::for_profile(profile);
         pol.block_size_kb = (self.block_size / 1024) as u32;
         self.read_cache.set_probation_pct(pol.probation_ratio_pct);
+        self.policy_decay_gb.store(pol.decay_interval_gb, Ordering::Relaxed);
+        self.policy_readahead.store(pol.readahead_blocks, Ordering::Relaxed);
         *self.flusher_ctx.policy.write() = pol.clone();
         pol
     }
@@ -841,8 +1270,14 @@ impl CacheEngine {
         self.flush_all_dirty()?;
         self.read_cache.clear();
         self.journal.reset_empty();
+        self.index_dirty.store(false, Ordering::Relaxed);
+        self.writes_since_checkpoint.store(true, Ordering::Release);
         let mut sb = self.flusher_ctx.sb_state.lock();
         sb.journal_head = self.journal.head_l();
+        sb.index_flags = 0;
+        sb.index_active_slot = IDX_SLOT_NONE;
+        sb.index_entries = 0;
+        sb.index_crc = 0;
         self.flusher_ctx.sb_mgr.write(&mut sb)
     }
 
@@ -1359,11 +1794,13 @@ impl CacheEngine {
                 self.telemetry.bytes_written_to_ssd.fetch_add(bs, Ordering::Relaxed);
 
                 let ver_before = ver_buf[k];
-                let committed = self.read_cache.commit(b, res, pinned, || {
+                let block_crc = crc32c::crc32c(&run_buf[slice_start..slice_end]);
+                let committed = self.read_cache.commit_with_crc(b, res, pinned, block_crc, || {
                     self.version_of(b) == ver_before
                         && self.journal.snapshot_overlays(off, block_valid).map_or(false, |v| v.is_empty())
                 });
                 if committed {
+                    self.index_dirty.store(true, Ordering::Relaxed);
                     self.telemetry.promotions.fetch_add(1, Ordering::Relaxed);
                     blocks_warmed += 1;
                     if evicted {
@@ -1457,11 +1894,19 @@ impl CacheEngine {
         }
     }
 
-    /// Clean shutdown: stops background threads, flushes all dirty data, persists sketch, and sets
-    /// `FLAG_CLEAN_SHUTDOWN` in the superblock.
+    /// Clean shutdown: stops background threads, flushes all dirty data, persists sketch and
+    /// read-cache index, and sets `FLAG_CLEAN_SHUTDOWN` in the superblock.
     pub fn shutdown(&self) -> io::Result<()> {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return Ok(());
+        }
+        {
+            let mut stop = self.ckpt_wake.0.lock();
+            *stop = true;
+            self.ckpt_wake.1.notify_all();
+        }
+        if let Some(t) = self.ckpt_thread.lock().take() {
+            let _ = t.join();
         }
         self.prewarm.cancel.store(true, Ordering::SeqCst);
         if let Some(t) = self.prewarm.worker.lock().take() {
@@ -1486,8 +1931,50 @@ impl CacheEngine {
             self.ssd.flush()?;
         }
 
+        // Persist read-cache index to the inactive A/B half before committing FLAG_CLEAN_SHUTDOWN.
+        let (next_slot, next_gen, half_size, index_offset, has_v2_index) = {
+            let sb = self.flusher_ctx.sb_state.lock();
+            let ns = if sb.index_active_slot == 0 { 1 } else { 0 };
+            (
+                ns,
+                sb.index_generation.saturating_add(1),
+                sb.index_half_size(),
+                sb.index_slot_offset(ns),
+                sb.version >= SB_VERSION && sb.index_size >= 8192,
+            )
+        };
+        let persisted_idx = if has_v2_index && self.read_cache.resident_blocks() > 0 {
+            let (raw, crc, count) = self.read_cache.serialize_index(next_gen);
+            if count > 0 && raw.len() as u64 <= half_size {
+                self.ssd.write_at(index_offset, &raw)?;
+                self.ssd.flush()?;
+                Some((next_slot, next_gen, crc, count))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let hdd_state = compute_hdd_state_hash(self.hdd.as_ref())?;
+        let ext_token = self.external_state_token.load(Ordering::SeqCst);
+
         let mut sb = self.flusher_ctx.sb_state.lock();
         sb.flags |= FLAG_CLEAN_SHUTDOWN;
+        sb.hdd_state_hash = hdd_state;
+        sb.external_state_token = ext_token;
+        if let Some((slot, gen, crc, count)) = persisted_idx {
+            sb.index_active_slot = slot;
+            sb.index_generation = gen;
+            sb.index_crc = crc as u64;
+            sb.index_entries = count as u64;
+            sb.index_flags = IDX_FLAG_VALID | IDX_FLAG_CRASH_SAFE;
+        } else {
+            sb.index_active_slot = IDX_SLOT_NONE;
+            sb.index_entries = 0;
+            sb.index_crc = 0;
+            sb.index_flags = 0;
+        }
         self.flusher_ctx.sb_mgr.write(&mut sb)?;
         Ok(())
     }
@@ -1496,6 +1983,15 @@ impl CacheEngine {
 impl Drop for CacheEngine {
     fn drop(&mut self) {
         if !self.shut_down.load(Ordering::SeqCst) {
+            self.shut_down.store(true, Ordering::SeqCst);
+            {
+                let mut stop = self.ckpt_wake.0.lock();
+                *stop = true;
+                self.ckpt_wake.1.notify_all();
+            }
+            if let Some(t) = self.ckpt_thread.lock().take() {
+                let _ = t.join();
+            }
             self.prewarm.cancel.store(true, Ordering::SeqCst);
             if let Some(t) = self.prewarm.worker.lock().take() {
                 let _ = t.join();

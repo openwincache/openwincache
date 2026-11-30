@@ -3092,6 +3092,7 @@ dependencies = [
  "openwincache-protocol",
  "rand",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

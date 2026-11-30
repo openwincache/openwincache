@@ -35,6 +35,7 @@ fn loopback_iscsi_full_protocol_and_cache_speedup() {
             policy: EnginePolicy::default(),
             iscsi_endpoint: "127.0.0.1:0".into(),
             fg_idle_gap: Duration::from_millis(10),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -272,6 +273,7 @@ fn loopback_iscsi_unmap_cancels_pending_writeback_without_hdd_writes() {
             policy: EnginePolicy::default(),
             iscsi_endpoint: "127.0.0.1:0".into(),
             fg_idle_gap: Duration::from_millis(10),
+            ..Default::default()
         },
     )
     .unwrap();

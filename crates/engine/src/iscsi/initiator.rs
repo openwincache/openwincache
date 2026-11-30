@@ -63,7 +63,7 @@ impl IscsiInitiatorClient {
 
     fn login(addr: SocketAddr, session_type: &str, target: Option<&str>) -> io::Result<Self> {
         let stream = TcpStream::connect(addr)?;
-        let _ = stream.set_nodelay(true);
+        tune_loopback_socket(&stream);
         let mut c = IscsiInitiatorClient { stream, cmd_sn: 1, exp_stat_sn: 0, itt_gen: 100 };
 
         let mut req = Pdu::new(OP_LOGIN_REQ);
@@ -142,7 +142,7 @@ impl IscsiInitiatorClient {
         }
         cmd.write_to(&mut self.stream)?;
 
-        let mut received = Vec::new();
+        let mut received: Option<Vec<u8>> = None;
         loop {
             let p = Pdu::read_from(&mut self.stream)?;
             match p.opcode() {
@@ -161,20 +161,28 @@ impl IscsiInitiatorClient {
                         dout.set_u32_at(28, self.exp_stat_sn);
                         dout.set_u32_at(36, dsn);
                         dout.set_u32_at(40, (off + sent) as u32);
-                        dout.data = write_data[off + sent..off + sent + chunk].to_vec();
-                        dout.write_to(&mut self.stream)?;
+                        dout.write_with_data_to(&write_data[off + sent..off + sent + chunk], &mut self.stream)?;
                         sent += chunk;
                         dsn += 1;
                     }
                 }
                 OP_DATA_IN => {
-                    received.extend_from_slice(&p.data);
-                    if (p.flags() & 0x01) != 0 {
+                    let is_final_status = (p.flags() & 0x01) != 0;
+                    if received.is_none() && is_final_status {
                         self.exp_stat_sn = p.u32_at(24) + 1;
                         if p.bhs[3] != STATUS_GOOD {
                             return Err(io::Error::other(format!("SCSI status {}", p.bhs[3])));
                         }
-                        return Ok(received);
+                        return Ok(p.data);
+                    }
+                    let buf = received.get_or_insert_with(|| Vec::with_capacity(read_len as usize));
+                    buf.extend_from_slice(&p.data);
+                    if is_final_status {
+                        self.exp_stat_sn = p.u32_at(24) + 1;
+                        if p.bhs[3] != STATUS_GOOD {
+                            return Err(io::Error::other(format!("SCSI status {}", p.bhs[3])));
+                        }
+                        return Ok(received.unwrap_or_default());
                     }
                 }
                 OP_SCSI_RESP => {
@@ -182,7 +190,7 @@ impl IscsiInitiatorClient {
                     if p.bhs[3] != STATUS_GOOD {
                         return Err(io::Error::other(format!("SCSI check condition status={}", p.bhs[3])));
                     }
-                    return Ok(received);
+                    return Ok(received.unwrap_or_default());
                 }
                 op => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected opcode {op:#x}"))),
             }

@@ -110,6 +110,24 @@ impl Drop for PooledBuffer {
     }
 }
 
+thread_local! {
+    static TLS_SCRATCH: std::cell::RefCell<Option<AlignedBuffer>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with a lock-free, thread-local 4 KiB-aligned scratch buffer of at least `min_len` bytes.
+/// Eliminates global pool mutex contention and heap allocation on concurrent read-hit paths.
+pub fn with_tls_aligned_buf<R>(min_len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    TLS_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_alloc = slot.as_ref().map_or(true, |b| b.len() < min_len);
+        if needs_alloc {
+            *slot = Some(AlignedBuffer::new(min_len));
+        }
+        let buf = slot.as_mut().unwrap();
+        f(&mut buf[..min_len])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

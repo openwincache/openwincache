@@ -67,6 +67,7 @@ fn write_back_crash_fuzz_220_runs_zero_corruption() {
                 policy: EnginePolicy::default(),
                 iscsi_endpoint: "127.0.0.1:0".into(),
                 fg_idle_gap: Duration::from_millis(0),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -134,6 +135,7 @@ fn write_back_crash_fuzz_220_runs_zero_corruption() {
             policy: EnginePolicy::default(),
             iscsi_endpoint: "127.0.0.1:0".into(),
             fg_idle_gap: Duration::from_millis(0),
+            ..Default::default()
         },
     )
     .unwrap();
