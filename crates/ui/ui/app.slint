@@ -112,7 +112,7 @@ export component AppWindow inherits Window {
     in-out property <bool> app-is-prerelease: false;
     in-out property <string> update-channel: "stable"; // stable | prerelease
     in-out property <bool> auto-check-updates: true;
-    in-out property <string> update-phase: "idle"; // idle | checking | up-to-date | available | downloading | verifying | ready | error
+    in-out property <string> update-phase: "idle"; // idle | checking | up-to-date | available | downloading | verifying | ready | launching | error
     in-out property <string> update-last-checked: "Never checked";
     in-out property <string> update-error: "";
     in-out property <bool> update-banner-visible: false;
@@ -179,7 +179,8 @@ export component AppWindow inherits Window {
     property <bool> update-available: root.update-phase == "available"
         || root.update-phase == "downloading"
         || root.update-phase == "verifying"
-        || root.update-phase == "ready";
+        || root.update-phase == "ready"
+        || root.update-phase == "launching";
 
     // ── Notification (InfoBar) state ─────────────────────────────────
     property <bool> status-is-error: root.status-severity == "critical";
@@ -414,27 +415,49 @@ export component AppWindow inherits Window {
                 padding-bottom: 16px;
                 InfoBar {
                     horizontal-stretch: 1;
-                    severity: "info";
-                    title: "Update available: OpenWinCache " + root.available-version;
-                    message: root.available-is-prerelease
-                        ? "A new pre-release update is ready on your Pre-release channel."
-                        : "A new stable release of OpenWinCache is ready to install.";
-                    closable: true;
+                    severity: root.update-phase == "ready" ? "success" : "info";
+                    title: root.update-phase == "ready"
+                            ? ("Ready to install: OpenWinCache " + root.available-version)
+                        : root.update-phase == "downloading"
+                            ? ("Downloading OpenWinCache " + root.available-version + "…")
+                        : root.update-phase == "verifying"
+                            ? ("Verifying OpenWinCache " + root.available-version + "…")
+                        : root.update-phase == "launching"
+                            ? ("Launching OpenWinCache " + root.available-version + " Setup…")
+                        : ("Update available: OpenWinCache " + root.available-version);
+                    message: root.update-phase == "ready"
+                            ? "The installer has been downloaded and verified. Install whenever you're ready."
+                        : root.update-phase == "downloading"
+                            ? (root.download-detail != "" ? root.download-detail : "Downloading installer from GitHub…")
+                        : root.update-phase == "verifying"
+                            ? "Checking SHA-256 checksum against the release."
+                        : root.update-phase == "launching"
+                            ? "Approve the Windows prompt if asked. OpenWinCache will close while Setup runs."
+                        : root.available-is-prerelease
+                            ? "A new pre-release update is available on your Pre-release channel."
+                            : "A new stable release of OpenWinCache is available to download.";
+                    closable: root.update-phase == "available" || root.update-phase == "ready";
                     closed => { root.dismiss-update-banner(); }
                     Button {
-                        text: "View details";
+                        text: (root.update-phase == "downloading" || root.update-phase == "verifying")
+                            ? "View progress"
+                            : "View details";
                         clicked => { root.active-nav = 4; }
                     }
-                    if root.available-has-installer : Button {
-                        text: root.update-phase == "ready" ? "Install now" : "Download & install";
+                    if root.available-has-installer && root.update-phase == "available" : Button {
+                        text: "Download update";
                         primary: true;
                         clicked => {
                             root.active-nav = 4;
-                            if (root.update-phase == "ready") {
-                                root.install-update();
-                            } else {
-                                root.download-update();
-                            }
+                            root.download-update();
+                        }
+                    }
+                    if root.available-has-installer && root.update-phase == "ready" : Button {
+                        text: "Install now";
+                        primary: true;
+                        clicked => {
+                            root.active-nav = 4;
+                            root.install-update();
                         }
                     }
                 }

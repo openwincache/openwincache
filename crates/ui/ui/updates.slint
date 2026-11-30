@@ -118,7 +118,7 @@ export component UpdatesPage inherits Page {
     in property <string> update-channel: "stable"; // stable | prerelease
     in-out property <bool> auto-check-updates: true;
 
-    // idle | checking | up-to-date | available | downloading | verifying | ready | error
+    // idle | checking | up-to-date | available | downloading | verifying | ready | launching | error
     in property <string> update-phase: "idle";
     in property <string> update-last-checked: "Never checked";
     in property <string> update-error: "";
@@ -147,15 +147,20 @@ export component UpdatesPage inherits Page {
     property <bool> has-update: root.update-phase == "available"
         || root.update-phase == "downloading"
         || root.update-phase == "verifying"
-        || root.update-phase == "ready";
-    property <bool> busy-downloading: root.update-phase == "downloading" || root.update-phase == "verifying";
+        || root.update-phase == "ready"
+        || root.update-phase == "launching";
+    property <bool> busy-updating: root.update-phase == "downloading"
+        || root.update-phase == "verifying"
+        || root.update-phase == "launching";
 
     // Hero update status card
     Rectangle {
         background: Theme.card;
         border-radius: Theme.radius-overlay;
         border-width: 1px;
-        border-color: root.has-update ? Theme.accent : Theme.card-stroke;
+        border-color: (root.update-phase == "ready" || root.update-phase == "launching")
+            ? Theme.success
+            : root.has-update ? Theme.accent : Theme.card-stroke;
 
         VerticalLayout {
             padding: Theme.card-pad-lg;
@@ -170,7 +175,7 @@ export component UpdatesPage inherits Page {
                     horizontal-stretch: 0;
                     alignment: center;
 
-                    if root.update-phase == "checking" || root.busy-downloading : Spinner {
+                    if root.update-phase == "checking" || root.busy-updating : Spinner {
                         width: 28px;
                         height: 28px;
                         indeterminate: true;
@@ -185,7 +190,7 @@ export component UpdatesPage inherits Page {
                         width: 28px;
                         height: 28px;
                     }
-                    if root.update-phase == "available" || root.update-phase == "ready" : Rectangle {
+                    if root.update-phase == "available" : Rectangle {
                         width: 40px;
                         height: 40px;
                         border-radius: Theme.radius-overlay;
@@ -197,6 +202,20 @@ export component UpdatesPage inherits Page {
                             y: (parent.height - self.height) / 2;
                             source: @image-url("icons/download.svg");
                             tint: Theme.accent-text;
+                        }
+                    }
+                    if root.update-phase == "ready" : Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: Theme.radius-overlay;
+                        background: Theme.success-bg;
+                        Icon {
+                            width: 20px;
+                            height: 20px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/check.svg");
+                            tint: Theme.success;
                         }
                     }
                     if root.update-phase == "idle" : Rectangle {
@@ -233,6 +252,7 @@ export component UpdatesPage inherits Page {
                                 : root.update-phase == "downloading" ? ("Downloading OpenWinCache " + root.available-version + "…")
                                 : root.update-phase == "verifying" ? "Verifying downloaded installer…"
                                 : root.update-phase == "ready" ? ("Ready to install OpenWinCache " + root.available-version)
+                                : root.update-phase == "launching" ? ("Launching OpenWinCache " + root.available-version + " Setup…")
                                 : root.update-phase == "available" ? ("Update available: " + root.available-version)
                                 : ("OpenWinCache " + root.app-version);
                             font-size: Theme.type-subtitle;
@@ -261,9 +281,11 @@ export component UpdatesPage inherits Page {
                             : root.update-phase == "downloading"
                                 ? root.download-detail
                             : root.update-phase == "verifying"
-                                ? "Checking SHA-256 checksum against the release before launching Setup."
+                                ? "Checking SHA-256 checksum against the release."
                             : root.update-phase == "ready"
-                                ? "Installer verified. Setup will safely flush pending writes, update OpenWinCache, and preserve your settings."
+                                ? "Installer downloaded and verified. Select Install now to run Setup — pending writes will be safely flushed and your settings preserved."
+                            : root.update-phase == "launching"
+                                ? "Approve the Windows prompt if asked. OpenWinCache will close while Setup updates your installation."
                             : root.update-phase == "available"
                                 ? ((root.available-date != "" ? ("Released " + root.available-date + "  ·  ") : "")
                                     + (root.available-size != "" ? ("Installer size: " + root.available-size + "  ·  ") : "")
@@ -289,9 +311,9 @@ export component UpdatesPage inherits Page {
                 }
             }
 
-            if root.update-phase == "downloading" || root.update-phase == "verifying" || root.update-phase == "ready" : FluentProgressBar {
+            if root.update-phase == "downloading" || root.update-phase == "verifying" || root.update-phase == "ready" || root.update-phase == "launching" : FluentProgressBar {
                 progress: root.update-phase == "downloading" ? root.download-progress : 1.0;
-                fill: root.update-phase == "ready" ? Theme.success : Theme.accent;
+                fill: (root.update-phase == "ready" || root.update-phase == "launching") ? Theme.success : Theme.accent;
             }
 
             if root.has-update : VerticalLayout {
@@ -302,7 +324,7 @@ export component UpdatesPage inherits Page {
                     alignment: start;
 
                     if root.update-phase == "available" && root.available-has-installer : Button {
-                        text: "Download & install";
+                        text: "Download update";
                         icon: @image-url("icons/download.svg");
                         colorize-icon: true;
                         primary: true;
@@ -321,12 +343,17 @@ export component UpdatesPage inherits Page {
                     }
                     if root.update-phase == "ready" : Button {
                         text: "Install now";
-                        icon: @image-url("icons/download.svg");
+                        icon: @image-url("icons/arrow-right.svg");
                         colorize-icon: true;
                         primary: true;
                         clicked => { root.install-update(); }
                     }
-                    if !root.busy-downloading : Button {
+                    if root.update-phase == "launching" : Button {
+                        text: "Launching Setup…";
+                        primary: true;
+                        enabled: false;
+                    }
+                    if !root.busy-updating : Button {
                         text: "View on GitHub";
                         icon: @image-url("icons/external-link.svg");
                         colorize-icon: true;
@@ -383,7 +410,7 @@ export component UpdatesPage inherits Page {
         tag-kind: "success";
         description: "Official releases tested for everyday use. Skips alpha, beta, and release-candidate builds.";
         selected: root.update-channel != "prerelease";
-        enabled: !root.busy-downloading;
+        enabled: !root.busy-updating;
         clicked => {
             if (root.update-channel != "stable") {
                 root.set-update-channel("stable");
@@ -398,7 +425,7 @@ export component UpdatesPage inherits Page {
         tag-kind: "caution";
         description: "Receive alpha, beta, and release-candidate builds as soon as they're published, plus stable releases.";
         selected: root.update-channel == "prerelease";
-        enabled: !root.busy-downloading;
+        enabled: !root.busy-updating;
         clicked => {
             if (root.update-channel != "prerelease") {
                 root.set-update-channel("prerelease");

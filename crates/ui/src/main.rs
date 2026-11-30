@@ -2421,6 +2421,7 @@ struct UpdaterRuntime {
     release_notes_url: String,
     checking: bool,
     downloading: bool,
+    launching: bool,
     download_cancel: Arc<AtomicBool>,
     persist: bool,
 }
@@ -2444,6 +2445,7 @@ impl UpdaterRuntime {
             release_notes_url,
             checking: false,
             downloading: false,
+            launching: false,
             download_cancel: Arc::new(AtomicBool::new(false)),
             persist,
         }
@@ -2673,7 +2675,7 @@ fn run_update_check(
 ) {
     let (mut state_snapshot, current) = {
         let mut g = rt.lock();
-        if g.checking || g.downloading {
+        if g.checking || g.downloading || g.launching {
             return;
         }
         g.checking = true;
@@ -2692,9 +2694,10 @@ fn run_update_check(
 
     let result = updater::check_for_updates(&mut state_snapshot, &current);
 
-    let (ok_update, saved_state, downloaded) = {
+    let (ok_update, saved_state, downloaded, skip_ui_update) = {
         let mut g = rt.lock();
         g.checking = false;
+        let busy = g.downloading || g.launching;
         match &result {
             Ok(upd) => {
                 // Preserve any user changes made while the network request was in flight.
@@ -2706,11 +2709,15 @@ fn run_update_check(
                     updater::version::select_update(&g.current_version, ch, &g.state.cached_releases);
                 g.available = recomputed.clone().or_else(|| upd.clone());
                 g.save();
-                (Ok(g.available.clone()), g.state.clone(), g.downloaded_installer.clone())
+                (Ok(g.available.clone()), g.state.clone(), g.downloaded_installer.clone(), busy)
             }
-            Err(e) => (Err(e.clone()), g.state.clone(), g.downloaded_installer.clone()),
+            Err(e) => (Err(e.clone()), g.state.clone(), g.downloaded_installer.clone(), busy),
         }
     };
+
+    if skip_ui_update {
+        return;
+    }
 
     let w = weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
@@ -2749,9 +2756,14 @@ fn spawn_launch_installer(
     weak: slint::Weak<AppWindow>,
     exe_path: PathBuf,
 ) {
-    // Save pending release notes before launching Setup so the updated build shows them offline.
+    // Guard against double-clicks while Setup is launching, and save pending release notes before
+    // launching Setup so the updated build shows them offline.
     {
         let mut g = rt.lock();
+        if g.launching {
+            return;
+        }
+        g.launching = true;
         if let Some(ref u) = g.available {
             g.state.pending_release_notes = Some(updater::state::ReleaseNotesData {
                 version: u.version.to_string(),
@@ -2765,8 +2777,16 @@ fn spawn_launch_installer(
         }
     }
 
+    if let Some(a) = weak.upgrade() {
+        a.set_update_phase("launching".into());
+    }
+
+    let rt_done = rt.clone();
     let _ = std::thread::Builder::new().name("owc-launch-setup".into()).spawn(move || {
         let res = updater::http::launch_installer(&exe_path);
+        if !matches!(res, Ok(updater::http::LaunchOutcome::Launched)) {
+            rt_done.lock().launching = false;
+        }
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(a) = weak.upgrade() {
                 match res {
@@ -2778,7 +2798,7 @@ fn spawn_launch_installer(
                         set_status(
                             &a,
                             "info",
-                            "Installer prompt was cancelled. Select Install now whenever you're ready.",
+                            "Setup prompt was cancelled. Select Install now whenever you're ready.",
                         );
                     }
                     Err(e) => {
@@ -2794,7 +2814,7 @@ fn spawn_launch_installer(
 fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWindow>) {
     let (update, cancel_flag) = {
         let mut g = rt.lock();
-        if g.downloading {
+        if g.downloading || g.launching {
             return;
         }
         let Some(u) = g.available.clone() else {
@@ -2866,14 +2886,13 @@ fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWi
         }
 
         let w = weak.clone();
-        let rt_launch = rt.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(a) = w.upgrade() {
                 match res {
-                    Ok(path) => {
+                    Ok(_path) => {
                         a.set_update_phase("ready".into());
                         a.set_download_progress(1.0);
-                        spawn_launch_installer(rt_launch, a.as_weak(), path);
+                        a.set_download_detail("".into());
                     }
                     Err(e) if cancelled => {
                         a.set_update_phase("available".into());
@@ -2916,7 +2935,7 @@ fn wire_updater_callbacks(
             let channel = updater::version::ReleaseChannel::from_code(code.as_str());
             let (upd, state_snap, dl_snap, need_fetch) = {
                 let mut g = rt_ch.lock();
-                if g.downloading {
+                if g.downloading || g.launching {
                     return;
                 }
                 g.state.channel = Some(channel);
@@ -2990,9 +3009,13 @@ fn wire_updater_callbacks(
         app.on_install_update(move || {
             let path = {
                 let g = rt_inst.lock();
+                if g.downloading || g.launching {
+                    return;
+                }
+                let expected_ver = g.available.as_ref().map(|u| u.version.to_string());
                 g.downloaded_installer
                     .as_ref()
-                    .filter(|(_, p)| p.is_file())
+                    .filter(|(v, p)| expected_ver.as_deref() == Some(v.as_str()) && p.is_file())
                     .map(|(_, p)| p.clone())
             };
             if let Some(exe_path) = path {
