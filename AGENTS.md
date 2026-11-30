@@ -19,10 +19,11 @@ Read this before modifying or running code in `openwincache`.
   - `engine.rs`, `flusher.rs`, `journal.rs`, `eviction.rs`, `sketch.rs`, `superblock.rs`, `seq_detect.rs`, `rules.rs`, `aligned.rs`.
   - `iscsi/`: RFC 3720 target (`target.rs`, `scsi.rs`, `pdu.rs`) and test initiator (`initiator.rs`).
 - `crates/service` (`openwincache-svc`): Headless service binary (**must keep zero GUI dependencies**).
-- `crates/cli` (`openwincache-cli`): IPC CLI, `sandbox`, `iscsi-test`, `bench`, `crash-fuzz`, and gated `recover`.
-- `crates/ui` (`openwincache-ui`): Optional Slint Fluent 2 desktop UI (`ui/app.slint`, `src/main.rs`). Production mode is single-instance and auto-starts the service; `--sandbox` is dev-only.
+- `crates/cli` (`openwincache-cli`): IPC CLI, `sandbox`, `iscsi-test`, `bench`, `perf-bench`, `crash-fuzz`, `service start|stop|status`, and gated `recover`.
+- `crates/ui` (`openwincache-ui`): Optional Slint Fluent 2 desktop UI (`ui/app.slint`, `src/main.rs`, `src/updater/`). Production mode is single-instance, auto-starts the service, and includes the in-app GitHub Releases updater & "What's new" dialog; `--sandbox` is dev-only.
 - `crates/tray` (`openwincache-tray`): Raw Win32 notification-area icon (status, open UI, Start with Windows, Exit = stop service). No GUI framework.
 - `crates/protocol/src/svcctl.rs` / `instance.rs`: SCM start/stop/query client and UI↔tray named mutex/events.
+- `.github/release-notes/`: User-facing release notes (`v<version>.md`) written in simple, non-technical English (used by both GitHub Releases and the app's offline "What's new" popup).
 - `docs/ARCHITECTURE.md`: Full technical architecture and design specs.
 - `docs/TESTING.md`: Sandbox, benchmark, and crash-fuzz instructions.
 
@@ -58,8 +59,9 @@ Cargo `xtask` aliases (defined in `.cargo/config.toml`):
 When editing the engine or IPC layers, preserve these invariants:
 - **3-tier read order (`engine.rs`):** Always snapshot `WriteBackJournal` overlays **before** reading base blocks from `S3FifoCache` or `BlockDevice`, and check contiguous coverage across multiple overlays.
 - **Write-through invalidation (`engine.rs`):** Bump `block_versions` and invalidate `S3FifoCache` **before** acknowledging writes (and re-invalidate after HDD write to fence concurrent promotions).
-- **Write-back durability order (`flusher.rs`):** (1) Coalesce overlays in `seq` order -> write LBA-sorted runs to HDD -> `hdd.flush()`, (2) bump versions & invalidate read cache, (3) persist `flushed_seq` + `journal_head` in alternating A/B `SuperblockManager`, (4) reclaim ring space via `journal.complete` and enqueue `read_after_write` promotions.
-- **Clean shutdown (`engine.rs`):** Stop `TrickleFlusher` first, clear `promo_tx` (shared `Arc<Mutex<Option<SyncSender>>>` so `promo_thread` unblocks immediately), `flush_all_dirty()`, persist `FrequencySketch`, then write `FLAG_CLEAN_SHUTDOWN` superblock.
+- **Write-back durability order (`flusher.rs`, `journal.rs`):** (1) Snapshot batch metadata under `journal.state.read()`, release lock, read aligned journal chunks from SSD, coalesce in `seq` order into 4 KiB-aligned LBA-sorted runs -> write to HDD via pipelined `write_batch` -> `hdd.flush()`, (2) bump versions & invalidate read cache, (3) persist `flushed_seq` + `journal_head` in alternating A/B `SuperblockManager`, (4) reclaim ring space via `journal.complete`, wake `space_wait` waiters, and enqueue `read_after_write` promotions.
+- **Persistent read-cache safety (`engine.rs`, `superblock.rs`):** Clear `IDX_FLAG_CRASH_SAFE` on the first write/unmap after a checkpoint (`fence_persisted_index_for_write`), write serialized indices to the inactive A/B half with `ssd.flush()` before updating the superblock, and validate `hdd_state_hash` + `external_state_token` before reloading on startup.
+- **Clean shutdown (`engine.rs`, `runtime.rs`):** Cancel/join `usn_thread` (`refresh_with_cancel`), flush volumes & detach MSiSCSI (dropping `IscsiTargetServer` sockets immediately without burning idle timeouts), stop checkpoint/prewarm/`TrickleFlusher`/`promo_thread`, drain dirty writes (`flush_all_dirty` skips idle `hdd.flush()`), persist `FrequencySketch` and (only if `index_dirty`) the read-cache index behind a single `ssd.flush()`, reuse cached `hdd_state_hash` when `write_epoch` is unchanged, then write `FLAG_CLEAN_SHUTDOWN` superblock.
 - **Named Pipe shutdown (`pipe.rs`):** All overlapped server reads/writes/accepts wait on `[io_event, shutdown_event]` so `PipeServer::shutdown()` never hangs.
 - **Privilege split:** Keep `openwincache-svc` completely free of GUI crates; keep `allow_physical_access()` off by default.
 - **Desktop processes never fight the installer:** the tray only starts the service on an explicit user click, and must signal the UI to exit *before* stopping the service (an open UI auto-starts a stopped service). Dev tooling launches the UI with `--no-tray`; never write the HKCU Run value from tests.

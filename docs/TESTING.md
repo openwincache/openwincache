@@ -28,11 +28,12 @@ Or run only the Rust unit/integration test suite with `cargo test --workspace`, 
 
 | Crate / File | What It Verifies |
 |---|---|
-| `crates/protocol/tests/pipe_ipc_tests.rs` | Concurrent Named Pipe clients, non-blocking shutdown, duplicate server rejection, token-elevation enforcement |
-| `crates/engine` unit tests (`--lib`) | 4 KiB aligned buffer pool, virtual device fault/power-loss models, physical-disk guard denial, S3-FIFO eviction & ghost promotion, decaying frequency sketch, A/B superblock failover, interval/rule precedence, journal wrap/recovery, batch coalescing |
-| `crates/engine/tests/cache_engine_tests.rs` | Write-through read promotion & write invalidation, clean vs unclean shutdown, Gaming vs Media vs Balanced profiles, rule precedence + pre-warm, Write-Back 3-tier read hits + write-to-read promotion |
-| `crates/engine/tests/iscsi_loopback_tests.rs` | Full RFC 3720 Discovery, Login, Inquiry + VPD pages, Mode Sense, Report Luns, Read Capacity, 128 KiB R2T Write + FUA + Sync, and cold-vs-warm latency speedup |
+| `crates/protocol/tests/` | Concurrent Named Pipe clients, non-blocking shutdown, duplicate server rejection, token-elevation enforcement, SCM query/stop safety, single-instance mutex/events |
+| `crates/engine` unit tests (`--lib`) | 4 KiB aligned buffer pool, virtual device fault/power-loss models, physical-disk guard denial, unbuffered IOCP `CacheFileStore` roundtrip + pipelined `write_batch`, S3-FIFO eviction & index serialization, decaying frequency sketch, A/B superblock failover, interval/rule precedence, journal wrap/UNMAP/recovery, O(N) batch coalescing |
+| `crates/engine/tests/cache_engine_tests.rs` | Write-through read promotion & write invalidation, persistent index reload & crash fencing, clean shutdown fast-path (zero idle HDD flush/seeks), coalesced multi-block hits & cold misses, Gaming/Media/Balanced profiles, priority-aware pre-warm & cancel, Write-Back 3-tier hits & HDD fingerprint guard |
+| `crates/engine/tests/iscsi_loopback_tests.rs` | Full RFC 3720 Discovery, Login, Inquiry + VPD pages, Mode Sense, Report Luns, Read Capacity, 128 KiB R2T Write + FUA + Sync + UNMAP, and cold-vs-warm latency speedup |
 | `crates/engine/tests/crash_fuzz_tests.rs` | **220 randomized crash iterations** with overlapping unaligned writes (512 B–80 KiB), fault injection mid-write and mid-flush, volatile HDD power-loss, recovery, and full-disk CRC32C/generation verification (0 errors required) |
+| `crates/service`, `crates/tray`, `crates/ui` | Config persistence, sandbox runtime lifecycle & rollback, IPC drive/rule validation, tray icon rendering, UAC elevation helpers, in-app updater SemVer/SHA-256/notes parsing, and dashboard `SpeedupSmoother` |
 
 ---
 
@@ -62,6 +63,9 @@ cargo run -p openwincache-cli -- --sandbox status
 cargo run -p openwincache-cli -- --sandbox profile media
 cargo run -p openwincache-cli -- --sandbox mode write-back
 cargo run -p openwincache-cli -- --sandbox flush
+
+# Standalone throughput & shutdown benchmark (engine, IOCP CacheFileStore, loopback iSCSI, Write-Back)
+cargo run --release -p openwincache-cli -- perf-bench
 
 # Standalone crash-fuzz harness (custom iteration count)
 cargo run -p openwincache-cli -- crash-fuzz --iterations 200

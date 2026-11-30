@@ -278,11 +278,39 @@ impl RuleEngine {
 
     /// Re-resolves all rules (e.g. after USN journal changes).
     pub fn refresh(&self) {
-        let mut g = self.inner.write();
-        let ids: Vec<(u64, CacheRuleKind)> = g.rules.iter().map(|r| (r.id, r.kind.clone())).collect();
+        let never = AtomicBool::new(false);
+        self.refresh_with_cancel(&never);
+    }
+
+    /// Re-resolves all rules without holding the rule lock during filesystem walks, aborting
+    /// promptly if `cancel` becomes `true` (e.g. during service shutdown).
+    pub fn refresh_with_cancel(&self, cancel: &AtomicBool) {
+        let (volumes, ids): (Vec<(String, PathBuf, u64)>, Vec<(u64, CacheRuleKind)>) = {
+            let g = self.inner.read();
+            if g.volumes.is_empty() || g.rules.is_empty() {
+                return;
+            }
+            (
+                g.volumes.clone(),
+                g.rules.iter().map(|r| (r.id, r.kind.clone())).collect(),
+            )
+        };
+        let mut resolved: Vec<(u64, Vec<(u64, u64)>)> = Vec::with_capacity(ids.len());
         for (id, kind) in ids {
-            let e = resolve_rule(&g, &kind);
-            g.rule_extents.insert(id, e);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let e = resolve_rule_volumes(&volumes, &kind, cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            resolved.push((id, e));
+        }
+        let mut g = self.inner.write();
+        for (id, e) in resolved {
+            if g.rules.iter().any(|r| r.id == id) {
+                g.rule_extents.insert(id, e);
+            }
         }
         g.rebuild();
         self.sync_active_flag(&g);
@@ -652,25 +680,44 @@ where
 }
 
 fn resolve_rule(g: &Inner, kind: &CacheRuleKind) -> Vec<(u64, u64)> {
-    if g.volumes.is_empty() {
+    let never = AtomicBool::new(false);
+    resolve_rule_volumes(&g.volumes, kind, &never)
+}
+
+fn resolve_rule_volumes(
+    volumes: &[(String, PathBuf, u64)],
+    kind: &CacheRuleKind,
+    cancel: &AtomicBool,
+) -> Vec<(u64, u64)> {
+    if volumes.is_empty() || cancel.load(Ordering::Relaxed) {
         return vec![];
     }
     let ranges = match kind {
         CacheRuleKind::ExcludeExtension(ext) => {
             let want = ext.trim_start_matches('.').to_ascii_lowercase();
             let mut all = Vec::new();
-            for (_, root, off) in &g.volumes {
+            for (_, root, off) in volumes {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let Ok(cluster) = cluster_size(root) else { continue };
-                all.extend(walk_extents(root, *off, cluster, &|p: &Path| {
-                    p.extension().is_some_and(|e| e.to_string_lossy().to_ascii_lowercase() == want)
-                }));
+                all.extend(walk_extents_cancellable(
+                    root,
+                    *off,
+                    cluster,
+                    &|p: &Path| {
+                        p.extension()
+                            .is_some_and(|e| e.to_string_lossy().to_ascii_lowercase() == want)
+                    },
+                    cancel,
+                ));
             }
             all
         }
         CacheRuleKind::ExcludeFolder(p) | CacheRuleKind::PinFolder(p) => {
             let trimmed = p.trim();
             let Some(drive) = extract_drive_letter(trimmed) else { return vec![] };
-            let Some((_, _, off)) = g.volumes.iter().find(|(vd, _, _)| *vd == drive) else {
+            let Some((_, _, off)) = volumes.iter().find(|(vd, _, _)| *vd == drive) else {
                 return vec![];
             };
             let path = Path::new(trimmed);
@@ -682,18 +729,35 @@ fn resolve_rule(g: &Inner, kind: &CacheRuleKind) -> Vec<(u64, u64)> {
                 }
             }
             let Ok(cluster) = cluster_size(path) else { return vec![] };
-            walk_extents(path, *off, cluster, &|_| true)
+            walk_extents_cancellable(path, *off, cluster, &|_| true, cancel)
         }
     };
     ranges.into_iter().map(|(s, l)| (s, s + l)).collect()
 }
 
 fn walk_extents(dir: &Path, part_off: u64, cluster: u64, filter: &dyn Fn(&Path) -> bool) -> Vec<(u64, u64)> {
+    let never = AtomicBool::new(false);
+    walk_extents_cancellable(dir, part_off, cluster, filter, &never)
+}
+
+fn walk_extents_cancellable(
+    dir: &Path,
+    part_off: u64,
+    cluster: u64,
+    filter: &dyn Fn(&Path) -> bool,
+    cancel: &AtomicBool,
+) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for ent in rd.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return out;
+            }
             let Ok(ft) = ent.file_type() else { continue };
             let p = ent.path();
             if ft.is_dir() {

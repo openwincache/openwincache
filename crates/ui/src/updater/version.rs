@@ -93,7 +93,7 @@ impl AppVersion {
     }
 
     pub fn fallback() -> Self {
-        AppVersion { major: 0, minor: 2, patch: 0, prerelease: Vec::new() }
+        AppVersion { major: 0, minor: 4, patch: 0, prerelease: Vec::new() }
     }
 }
 

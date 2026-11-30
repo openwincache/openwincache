@@ -17,7 +17,7 @@ pub fn tune_loopback_socket(stream: &TcpStream) {
             fn setsockopt(s: usize, level: i32, optname: i32, optval: *const i32, optlen: i32) -> i32;
         }
         let sock = stream.as_raw_socket() as usize;
-        let sz: i32 = 1024 * 1024;
+        let sz: i32 = 2 * 1024 * 1024;
         unsafe {
             let _ = setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sz, std::mem::size_of::<i32>() as i32);
             let _ = setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &sz, std::mem::size_of::<i32>() as i32);

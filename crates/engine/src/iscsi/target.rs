@@ -4,9 +4,10 @@ use crate::engine::CacheEngine;
 use crate::iscsi::pdu::*;
 use crate::iscsi::scsi::{self, ScsiAction, STATUS_GOOD};
 use crate::iscsi::DEFAULT_TARGET_IQN;
+use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -18,6 +19,7 @@ pub struct IscsiTargetServer {
     addr: SocketAddr,
     target_iqn: String,
     stop: Arc<AtomicBool>,
+    active_streams: Arc<Mutex<Vec<(u64, TcpStream)>>>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -34,27 +36,41 @@ impl IscsiTargetServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = stop.clone();
         let iqn_c = target_iqn.clone();
+        let active_streams: Arc<Mutex<Vec<(u64, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
+        let active_c = active_streams.clone();
 
         let accept_thread = std::thread::Builder::new()
             .name("owc-iscsi-accept".into())
             .spawn(move || {
                 let mut workers: Vec<JoinHandle<()>> = Vec::new();
+                let mut next_conn_id = 1u64;
                 while !stop_c.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             tune_loopback_socket(&stream);
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let conn_id = next_conn_id;
+                            next_conn_id += 1;
+                            if let Ok(dup) = stream.try_clone() {
+                                active_c.lock().push((conn_id, dup));
+                            }
                             let eng = engine.clone();
                             let st = stop_c.clone();
                             let iqn = iqn_c.clone();
                             let addr_s = addr.to_string();
+                            let active_rm = active_c.clone();
                             workers.retain(|w| !w.is_finished());
                             if let Ok(j) = std::thread::Builder::new()
                                 .name("owc-iscsi-conn".into())
-                                .spawn(move || serve_connection(stream, eng, st, iqn, addr_s))
+                                .spawn(move || {
+                                    serve_connection(stream, eng, st, iqn, addr_s);
+                                    active_rm.lock().retain(|(id, _)| *id != conn_id);
+                                })
                             {
                                 workers.push(j);
+                            } else {
+                                active_c.lock().retain(|(id, _)| *id != conn_id);
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -68,7 +84,13 @@ impl IscsiTargetServer {
                 }
             })?;
 
-        Ok(IscsiTargetServer { addr, target_iqn, stop, accept_thread: Some(accept_thread) })
+        Ok(IscsiTargetServer {
+            addr,
+            target_iqn,
+            stop,
+            active_streams,
+            accept_thread: Some(accept_thread),
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -84,6 +106,11 @@ impl IscsiTargetServer {
 
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // Shut down all active client sockets immediately so worker threads exit without waiting
+        // for the 500 ms socket read timeout.
+        for (_, s) in self.active_streams.lock().drain(..) {
+            let _ = s.shutdown(Shutdown::Both);
+        }
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
         }
@@ -100,6 +127,7 @@ struct ConnState {
     stat_sn: u32,
     exp_cmd_sn: u32,
     max_recv_seg: usize,
+    max_burst_len: usize,
     discovery: bool,
     full_feature: bool,
     target_iqn: String,
@@ -171,6 +199,7 @@ fn serve_connection(
         stat_sn: 1,
         exp_cmd_sn: 1,
         max_recv_seg: 262_144,
+        max_burst_len: 1_048_576,
         discovery: false,
         full_feature: false,
         target_iqn: if target_iqn.is_empty() { DEFAULT_TARGET_IQN.into() } else { target_iqn },
@@ -179,6 +208,7 @@ fn serve_connection(
     };
     let mut pending: VecDeque<Pdu> = VecDeque::new();
     let mut read_buf: Vec<u8> = Vec::new();
+    let mut write_buf: Vec<u8> = Vec::new();
 
     while !stop.load(Ordering::SeqCst) {
         let pdu = if let Some(p) = pending.pop_front() {
@@ -216,7 +246,18 @@ fn serve_connection(
                 }
             }
             OP_SCSI_CMD => {
-                if handle_scsi(&mut stream, &mut cs, &engine, &pdu, &stop, &mut pending, &mut read_buf).is_err() {
+                if handle_scsi(
+                    &mut stream,
+                    &mut cs,
+                    &engine,
+                    &pdu,
+                    &stop,
+                    &mut pending,
+                    &mut read_buf,
+                    &mut write_buf,
+                )
+                .is_err()
+                {
                     break;
                 }
             }
@@ -249,6 +290,8 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
     let kvs = parse_kv(&req.data);
 
     let mut out_kv: Vec<(&str, String)> = Vec::new();
+    let mut offered_first_burst: Option<usize> = None;
+    let mut offered_max_burst: Option<usize> = None;
     for (k, v) in &kvs {
         match k.as_str() {
             "SessionType" => {
@@ -273,15 +316,30 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
             "ErrorRecoveryLevel" => out_kv.push(("ErrorRecoveryLevel", "0".into())),
             "MaxConnections" => out_kv.push(("MaxConnections", "1".into())),
             "MaxOutstandingR2T" => out_kv.push(("MaxOutstandingR2T", "1".into())),
-            "FirstBurstLength" => out_kv.push(("FirstBurstLength", "65536".into())),
-            "MaxBurstLength" => out_kv.push(("MaxBurstLength", "262144".into())),
+            "FirstBurstLength" => {
+                offered_first_burst = v.parse::<usize>().ok();
+            }
+            "MaxBurstLength" => {
+                offered_max_burst = v.parse::<usize>().ok();
+            }
             _ => {}
+        }
+    }
+    if offered_max_burst.is_some() || offered_first_burst.is_some() {
+        let max_b = offered_max_burst.map_or(1_048_576, |n| n.clamp(4096, 1_048_576));
+        cs.max_burst_len = max_b;
+        if offered_max_burst.is_some() {
+            out_kv.push(("MaxBurstLength", max_b.to_string()));
+        }
+        if let Some(fb) = offered_first_burst {
+            let negotiated_fb = fb.clamp(4096, 262_144).min(max_b);
+            out_kv.push(("FirstBurstLength", negotiated_fb.to_string()));
         }
     }
     if csg == 1 && transit {
         out_kv.push(("TargetPortalGroupTag", "1".into()));
         if !out_kv.iter().any(|(k, _)| *k == "MaxRecvDataSegmentLength") {
-            out_kv.push(("MaxRecvDataSegmentLength", "262144".into()));
+            out_kv.push(("MaxRecvDataSegmentLength", "1048576".into()));
         }
     }
 
@@ -337,6 +395,7 @@ fn handle_scsi(
     stop: &AtomicBool,
     pending: &mut VecDeque<Pdu>,
     read_buf: &mut Vec<u8>,
+    write_buf: &mut Vec<u8>,
 ) -> io::Result<()> {
     let lun = req.lun();
     let itt = req.itt();
@@ -428,19 +487,23 @@ fn handle_scsi(
         }
     }
 
-    let mut write_buf = Vec::new();
+    write_buf.clear();
     let data_out_len = match action {
         ScsiAction::Write { len, .. } | ScsiAction::Unmap { param_len: len } => Some(len),
         _ => None,
     };
     if let Some(len) = data_out_len {
         if len > 0 {
+            if write_buf.capacity() < len {
+                write_buf.reserve(len - write_buf.len());
+            }
             write_buf.extend_from_slice(&req.data);
             if write_buf.len() < len {
                 let mut r2t_sn = 0u32;
                 let ttt = cs.ttt_gen.fetch_add(1, Ordering::Relaxed);
+                let burst_max = cs.max_burst_len.max(65_536);
                 while write_buf.len() < len {
-                    let remaining = (len - write_buf.len()).min(262_144);
+                    let remaining = (len - write_buf.len()).min(burst_max);
                     let mut r2t = Pdu::new(OP_R2T);
                     r2t.set_final(true);
                     r2t.set_lun(lun);

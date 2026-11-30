@@ -23,7 +23,7 @@ use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
@@ -129,6 +129,8 @@ static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 /// Set while we are deliberately stopping the service so the poller doesn't warn about it.
 static STOPPING_BY_US: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// Last observed write-back dirty bytes so stop tooltips accurately say whether writes are flushing.
+static LAST_DIRTY_BYTES: AtomicU64 = AtomicU64::new(0);
 
 struct TrayUi {
     hwnd: HWND,
@@ -207,6 +209,10 @@ fn running_status(setup: &SetupState, tel: Option<&TelemetrySnapshot>) -> Status
     };
     let detail = match tel {
         Some(t) => {
+            LAST_DIRTY_BYTES.store(
+                if t.cache_mode == CacheMode::WriteBack { t.dirty_bytes } else { 0 },
+                Ordering::Relaxed,
+            );
             let mode = match t.cache_mode {
                 CacheMode::WriteBack => "Write-back",
                 CacheMode::WriteThrough => "Write-through",
@@ -242,7 +248,20 @@ fn poll_status() -> Status {
         }
         ServiceState::StartPending => st(Health::Attention, "OpenWinCache is starting…", ""),
         ServiceState::StopPending => {
-            st(Health::Attention, "OpenWinCache is stopping…", "Flushing pending writes to the hard drive")
+            let dirty = LAST_DIRTY_BYTES.load(Ordering::Relaxed);
+            if dirty > 0 {
+                st(
+                    Health::Attention,
+                    "OpenWinCache is stopping…",
+                    &format!("Saving {} of pending writes and disconnecting", fmt_bytes(dirty)),
+                )
+            } else {
+                st(
+                    Health::Attention,
+                    "OpenWinCache is stopping…",
+                    "Saving cache metadata and disconnecting",
+                )
+            }
         }
         ServiceState::Running | ServiceState::Other(_) => {
             match pipe::request(DEFAULT_PIPE_NAME, &IpcRequest::GetSetupState, Duration::from_secs(2)) {
@@ -337,7 +356,12 @@ fn base_nid(hwnd: HWND) -> NOTIFYICONDATAW {
 
 fn tooltip_text(st: &Status) -> String {
     if BUSY.load(Ordering::SeqCst) && STOPPING_BY_US.load(Ordering::SeqCst) {
-        return "OpenWinCache: stopping…\nFlushing pending writes".into();
+        let dirty = LAST_DIRTY_BYTES.load(Ordering::Relaxed);
+        return if dirty > 0 {
+            format!("OpenWinCache: stopping…\nSaving {} of pending writes", fmt_bytes(dirty))
+        } else {
+            "OpenWinCache: stopping…\nDisconnecting cache".into()
+        };
     }
     if st.headline.is_empty() {
         return "OpenWinCache".into();

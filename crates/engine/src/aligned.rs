@@ -89,6 +89,11 @@ impl AlignedBufferPool {
         let b = self.inner.free.lock().pop().unwrap_or_else(|| AlignedBuffer::new(self.inner.buf_len));
         PooledBuffer { buf: Some(b), pool: self.inner.clone() }
     }
+    /// Acquires a pre-allocated buffer without heap-allocating if the pool is temporarily empty.
+    pub fn try_acquire(&self) -> Option<PooledBuffer> {
+        let b = self.inner.free.lock().pop()?;
+        Some(PooledBuffer { buf: Some(b), pool: self.inner.clone() })
+    }
 }
 
 impl Deref for PooledBuffer {

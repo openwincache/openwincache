@@ -17,7 +17,7 @@ use openwincache_protocol::{
     normalize_drive_letter, CacheBackendKind, DiskInfo, PartitionInfo, ServiceMode, SetupConfig,
     SetupState, VolumeInfo, DEFAULT_ISCSI_PORT,
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -56,6 +56,7 @@ struct RunningInstance {
     physical_disk: Option<u32>,
     ms_session: Option<(msiscsi::MsIscsiApi, msiscsi::IscsiUniqueSessionId)>,
     usn_stop: Option<Arc<AtomicBool>>,
+    usn_wake: Option<Arc<(Mutex<()>, Condvar)>>,
     usn_thread: Option<JoinHandle<()>>,
 }
 
@@ -142,6 +143,10 @@ impl ServiceRuntime {
         if let Some(ref s) = inst.usn_stop {
             s.store(true, Ordering::SeqCst);
         }
+        if let Some(ref w) = inst.usn_wake {
+            let _g = w.0.lock();
+            w.1.notify_all();
+        }
         if let Some(t) = inst.usn_thread.take() {
             let _ = t.join();
         }
@@ -163,15 +168,27 @@ impl ServiceRuntime {
                 inst.engine.set_external_state_token(token);
             }
         }
+        let mut deferred_static_cleanup: Option<msiscsi::MsIscsiApi> = None;
         if let Some((api, sid)) = inst.ms_session.take() {
-            if let Err(e) = api.logout_and_remove(DEFAULT_TARGET_IQN, &sid, force) {
-                // Keep the session running cleanly rather than killing iSCSI underneath open files.
-                inst.ms_session = Some((api, sid));
-                self.state.lock().running = Some(inst);
-                return Err(e.into());
+            match api.logout_and_remove(DEFAULT_TARGET_IQN, &sid, force) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Forced teardown while session was busy: drop target socket first, then remove
+                    // the static target entry without burning 3s polling beforehand.
+                    deferred_static_cleanup = Some(api);
+                }
+                Err(e) => {
+                    // Keep the session running cleanly rather than killing iSCSI underneath open files.
+                    inst.ms_session = Some((api, sid));
+                    self.state.lock().running = Some(inst);
+                    return Err(e.into());
+                }
             }
         }
         inst.target.shutdown();
+        if let Some(api) = deferred_static_cleanup {
+            api.remove_static_target(DEFAULT_TARGET_IQN);
+        }
         if self.is_scm_service {
             scm::register_engine_for_power(None);
         }
@@ -381,6 +398,7 @@ impl ServiceRuntime {
             physical_disk: None,
             ms_session: None,
             usn_stop: None,
+            usn_wake: None,
             usn_thread: None,
         })
     }
@@ -551,7 +569,8 @@ impl ServiceRuntime {
                 }
             }
 
-            let (usn_stop, usn_thread) = spawn_usn_watcher(engine.clone(), target_drives.clone());
+            let (usn_stop, usn_wake, usn_thread) =
+                spawn_usn_watcher(engine.clone(), target_drives.clone());
 
             Ok(RunningInstance {
                 engine,
@@ -560,6 +579,7 @@ impl ServiceRuntime {
                 physical_disk: Some(disk_num),
                 ms_session,
                 usn_stop: Some(usn_stop),
+                usn_wake: Some(usn_wake),
                 usn_thread,
             })
         })();
@@ -773,30 +793,36 @@ fn compute_volumes_usn_token(drives: &[String]) -> Option<u64> {
 fn spawn_usn_watcher(
     engine: Arc<CacheEngine>,
     drives: Vec<String>,
-) -> (Arc<AtomicBool>, Option<JoinHandle<()>>) {
+) -> (Arc<AtomicBool>, Arc<(Mutex<()>, Condvar)>, Option<JoinHandle<()>>) {
     let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new((Mutex::new(()), Condvar::new()));
     if drives.is_empty() {
-        return (stop, None);
+        return (stop, wake, None);
     }
     let stop_c = stop.clone();
+    let wake_c = wake.clone();
     let handle = std::thread::Builder::new()
         .name("owc-usn-watch".into())
         .spawn(move || {
             let mut last_state: HashMap<String, UsnState> = HashMap::new();
-            let mut ticks = 0u32;
             while !stop_c.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(250));
-                ticks += 1;
-                // Poll every ~15 seconds (60 * 250ms) and only when rules exist.
-                if ticks < 60 {
-                    continue;
+                {
+                    let mut g = wake_c.0.lock();
+                    if !stop_c.load(Ordering::SeqCst) {
+                        wake_c.1.wait_for(&mut g, Duration::from_secs(15));
+                    }
                 }
-                ticks = 0;
+                if stop_c.load(Ordering::SeqCst) {
+                    break;
+                }
                 if engine.list_rules().is_empty() {
                     continue;
                 }
                 let mut changed = false;
                 for d in &drives {
+                    if stop_c.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let root = format!("{d}\\");
                     if let Ok(cur) = poll_usn_journal(&root) {
                         if last_state.get(d).is_some_and(|prev| prev != &cur) {
@@ -805,13 +831,13 @@ fn spawn_usn_watcher(
                         last_state.insert(d.clone(), cur);
                     }
                 }
-                if changed {
-                    engine.rules().refresh();
+                if changed && !stop_c.load(Ordering::SeqCst) {
+                    engine.rules().refresh_with_cancel(&stop_c);
                 }
             }
         })
         .ok();
-    (stop, handle)
+    (stop, wake, handle)
 }
 
 const GB: u64 = 1024 * 1024 * 1024;

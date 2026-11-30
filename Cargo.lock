@@ -3082,7 +3082,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openwincache-cli"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "openwincache-engine"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "crc32c",
  "openwincache-protocol",
@@ -3111,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "openwincache-protocol"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3120,7 +3120,7 @@ dependencies = [
 
 [[package]]
 name = "openwincache-service"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3137,7 +3137,7 @@ dependencies = [
 
 [[package]]
 name = "openwincache-tray"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "openwincache-protocol",
  "windows 0.58.0",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "openwincache-ui"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "openwincache-protocol",
@@ -5727,7 +5727,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",

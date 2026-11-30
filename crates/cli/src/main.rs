@@ -1177,5 +1177,70 @@ fn run_perf_bench() -> Result<()> {
         );
     }
 
+    // 4. Write-Back sustained write + flush + clean-shutdown benchmark (real IOCP CacheFileStore
+    //    over a realistic 150 MB/s simulated HDD with 4 ms seek latency — zero physical disks)
+    {
+        let dir = tempfile::tempdir()?;
+        let cache_path = dir.path().join("bench_wb.owc");
+        let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+            capacity_bytes: 128 * 1024 * 1024,
+            sector_size: 512,
+            backing: Backing::Memory,
+            seek_latency_us: 4_000,
+            bandwidth_mb_s: Some(150),
+            ..Default::default()
+        })?;
+        let store: Arc<dyn CacheStore> =
+            Arc::new(CacheFileStore::open(&cache_path, 64 * 1024 * 1024, 0, true)?);
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            store,
+            EngineConfig {
+                service_mode: ServiceMode::Sandbox,
+                cache_mode: CacheMode::WriteBack,
+                policy: EnginePolicy::default(),
+                iscsi_endpoint: "127.0.0.1:0".into(),
+                fg_idle_gap: Duration::from_millis(15),
+                ..Default::default()
+            },
+        )?;
+
+        // Write 32 MiB in 256 KiB sequential chunks (exceeds ~7.7 MiB journal -> exercises
+        // continuous background flushing + backpressure pacing!)
+        let chunk = vec![0x5Au8; 256 * 1024];
+        let total_chunks = 128usize; // 32 MiB
+        let t_w = Instant::now();
+        let mut max_write_stall_ms = 0.0f64;
+        for i in 0..total_chunks {
+            let op_t = Instant::now();
+            eng.write((i * chunk.len()) as u64, &chunk, false)?;
+            let ms = op_t.elapsed().as_secs_f64() * 1000.0;
+            if ms > max_write_stall_ms {
+                max_write_stall_ms = ms;
+            }
+        }
+        let write_dt = t_w.elapsed().as_secs_f64();
+        let dirty_after = eng.telemetry().dirty_bytes;
+
+        let t_drain = Instant::now();
+        eng.flush_all_dirty()?;
+        let drain_dt = t_drain.elapsed().as_secs_f64();
+
+        let t_shut = Instant::now();
+        eng.shutdown()?;
+        let shut_ms = t_shut.elapsed().as_secs_f64() * 1000.0;
+
+        let total_mib = (total_chunks * chunk.len()) as f64 / 1_048_576.0;
+        println!(
+            "[4 ] Write-Back 32 MiB sustained (150 MB/s HDD, IOCP SSD): write={:.1} MiB/s (max_stall={:.1} ms, left_dirty={:.1} MiB) | drain={:.1} ms | hdd_flushes={} | clean_shutdown={:.2} ms",
+            total_mib / write_dt,
+            max_write_stall_ms,
+            dirty_after as f64 / 1_048_576.0,
+            drain_dt * 1000.0,
+            hdd.stats().flushes(),
+            shut_ms,
+        );
+    }
+
     Ok(())
 }

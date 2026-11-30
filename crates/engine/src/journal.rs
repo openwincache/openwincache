@@ -12,7 +12,7 @@
 //! Overlays: every journal record is an overlay `(hdd_offset, len)` applied over the base data
 //! (read cache / HDD) in sequence order, so arbitrary unaligned / overlapping writes are exact.
 
-use crate::aligned::AlignedBuffer;
+use crate::aligned::with_tls_aligned_buf;
 use crate::traits::CacheStore;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap};
@@ -189,7 +189,7 @@ impl WriteBackJournal {
     /// Largest data payload a single record may carry (sector- and page-aligned so chunking never splits a sector).
     pub fn max_data_len(&self) -> usize {
         let quarter = (self.size / 4 / REC_ALIGN * REC_ALIGN) as usize;
-        let raw = quarter.saturating_sub(HDR_LEN).min(128 * 1024);
+        let raw = quarter.saturating_sub(HDR_LEN).min(1024 * 1024);
         (raw / 4096 * 4096).max(512)
     }
 
@@ -351,10 +351,12 @@ impl WriteBackJournal {
         let mut seq = next_seq;
         let mut tail = tail_l;
         if waste > 0 {
-            let mut wrap = AlignedBuffer::new(REC_ALIGN as usize);
             let h = Self::encode_header(FLAG_WRAP, seq, 0, 0, REC_ALIGN as u32, 0);
-            wrap[..HDR_LEN].copy_from_slice(&h);
-            self.store.write_at(self.base + phys, &wrap)?;
+            with_tls_aligned_buf(REC_ALIGN as usize, |wrap| -> io::Result<()> {
+                wrap[..HDR_LEN].copy_from_slice(&h);
+                wrap[HDR_LEN..].fill(0);
+                self.store.write_at(self.base + phys, wrap)
+            })?;
             {
                 let mut s = self.state.write();
                 s.tail_l += waste;
@@ -364,11 +366,16 @@ impl WriteBackJournal {
             seq += 1;
         }
         let phys = tail % self.size;
-        let mut rec = AlignedBuffer::new(rec_bytes as usize);
         let h = Self::encode_header(0, seq, hdd_offset, data.len() as u32, rec_bytes as u32, crc32c::crc32c(data));
-        rec[..HDR_LEN].copy_from_slice(&h);
-        rec[HDR_LEN..HDR_LEN + data.len()].copy_from_slice(data);
-        self.store.write_at(self.base + phys, &rec)?;
+        with_tls_aligned_buf(rec_bytes as usize, |rec| -> io::Result<()> {
+            rec[..HDR_LEN].copy_from_slice(&h);
+            rec[HDR_LEN..HDR_LEN + data.len()].copy_from_slice(data);
+            let pad_start = HDR_LEN + data.len();
+            if pad_start < rec.len() {
+                rec[pad_start..].fill(0);
+            }
+            self.store.write_at(self.base + phys, rec)
+        })?;
         let mut s = self.state.write();
         let end_l = tail + rec_bytes;
         self.insert_overlay(&mut s, seq, hdd_offset, data.len() as u32, self.base + phys + HDR_LEN as u64, end_l);
@@ -528,37 +535,103 @@ impl WriteBackJournal {
     /// Takes up to `max_bytes` of the oldest overlays (at least one) with their live data.
     /// Fully discarded overlays are advanced past with zero SSD reads so the flusher can
     /// reclaim their journal ring space without writing to the HDD.
+    ///
+    /// Releases `state` read lock BEFORE reading from the SSD so foreground `append()` calls
+    /// never block behind flusher SSD I/O, and coalesces adjacent ring segments into large
+    /// 4 KiB-aligned sequential SSD reads.
     pub fn peek_batch(&self, max_bytes: usize) -> io::Result<Option<Batch>> {
-        let s = self.state.read();
-        let mut items = Vec::new();
-        let mut total = 0usize;
-        let mut upto = 0;
-        let mut end_l = 0;
-        let mut seen_any = false;
-        for (&seq, ov) in s.overlays.iter() {
-            let ov_bytes: usize = ov.segments.iter().map(|seg| seg.len as usize).sum();
-            if !items.is_empty() && ov_bytes > 0 && total + ov_bytes > max_bytes {
-                break;
-            }
-            let raw = ov.read_after_write.load(Ordering::Relaxed);
-            for seg in &ov.segments {
-                let mut data = vec![0u8; seg.len as usize];
-                self.store.read_at(seg.data_off, &mut data)?;
-                total += data.len();
-                items.push(BatchItem {
-                    seq,
-                    hdd_offset: seg.hdd_offset,
-                    data,
-                    read_after_write: raw,
-                });
-            }
-            upto = seq;
-            end_l = ov.end_l;
-            seen_any = true;
+        struct PendingSeg {
+            seq: u64,
+            hdd_offset: u64,
+            len: u32,
+            data_off: u64,
+            read_after_write: bool,
         }
+        let (pending, upto, end_l, seen_any) = {
+            let s = self.state.read();
+            let mut pending = Vec::new();
+            let mut total = 0usize;
+            let mut upto = 0;
+            let mut end_l = 0;
+            let mut seen_any = false;
+            for (&seq, ov) in s.overlays.iter() {
+                let ov_bytes: usize = ov.segments.iter().map(|seg| seg.len as usize).sum();
+                if !pending.is_empty() && ov_bytes > 0 && total + ov_bytes > max_bytes {
+                    break;
+                }
+                let raw = ov.read_after_write.load(Ordering::Relaxed);
+                for seg in &ov.segments {
+                    total += seg.len as usize;
+                    pending.push(PendingSeg {
+                        seq,
+                        hdd_offset: seg.hdd_offset,
+                        len: seg.len,
+                        data_off: seg.data_off,
+                        read_after_write: raw,
+                    });
+                }
+                upto = seq;
+                end_l = ov.end_l;
+                seen_any = true;
+            }
+            (pending, upto, end_l, seen_any)
+        };
         if !seen_any {
             return Ok(None);
         }
+
+        // Coalesce contiguous/nearby journal segments in ring order into 4 KiB-aligned SSD reads
+        // (up to 4 MiB per read) so we hit the zero-copy IOCP fast path with minimal syscalls.
+        const MAX_SSD_READ_CHUNK: u64 = 4 * 1024 * 1024;
+        const MAX_GAP_BRIDGE: u64 = 64 * 1024;
+        let ring_end = self.base + self.size;
+        let mut items = Vec::with_capacity(pending.len());
+        let mut idx = 0usize;
+        while idx < pending.len() {
+            let first = &pending[idx];
+            let chunk_start = (first.data_off / REC_ALIGN * REC_ALIGN).max(self.base);
+            let mut chunk_end = (first.data_off + first.len as u64)
+                .div_ceil(REC_ALIGN)
+                .saturating_mul(REC_ALIGN)
+                .min(ring_end);
+            let mut prev_end = first.data_off + first.len as u64;
+            let mut j = idx + 1;
+            while j < pending.len() {
+                let seg = &pending[j];
+                let seg_end = seg.data_off + seg.len as u64;
+                // Stop if the ring wrapped (offset went backwards) or gap is too wide.
+                if seg.data_off < prev_end || seg.data_off - prev_end > MAX_GAP_BRIDGE {
+                    break;
+                }
+                let next_aligned_end = seg_end
+                    .div_ceil(REC_ALIGN)
+                    .saturating_mul(REC_ALIGN)
+                    .min(ring_end);
+                if next_aligned_end - chunk_start > MAX_SSD_READ_CHUNK {
+                    break;
+                }
+                chunk_end = chunk_end.max(next_aligned_end);
+                prev_end = seg_end;
+                j += 1;
+            }
+            let read_len = (chunk_end - chunk_start) as usize;
+            with_tls_aligned_buf(read_len, |buf| -> io::Result<()> {
+                self.store.read_at(chunk_start, buf)?;
+                for seg in &pending[idx..j] {
+                    let rel = (seg.data_off - chunk_start) as usize;
+                    let data = buf[rel..rel + seg.len as usize].to_vec();
+                    items.push(BatchItem {
+                        seq: seg.seq,
+                        hdd_offset: seg.hdd_offset,
+                        data,
+                        read_after_write: seg.read_after_write,
+                    });
+                }
+                Ok(())
+            })?;
+            idx = j;
+        }
+
         Ok(Some(Batch { upto_seq: upto, end_l, items }))
     }
 

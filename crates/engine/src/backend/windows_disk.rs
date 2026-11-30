@@ -831,7 +831,7 @@ impl PhysicalDiskBackend {
             &path,
             OpenOptions { share: 3, creation: OPEN_EXISTING.0, no_buffering: true, ..Default::default() },
             sector.max(512) as usize,
-            2,
+            4,
         )?;
         Ok(PhysicalDiskBackend {
             io: AlignedIo::new(file, sector as u64),
@@ -854,6 +854,9 @@ impl BlockDevice for PhysicalDiskBackend {
     }
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
         self.io.write_at(offset, buf)
+    }
+    fn write_batch(&self, ops: &[(u64, &[u8])]) -> io::Result<()> {
+        self.io.write_batch(ops)
     }
     fn flush(&self) -> io::Result<()> {
         self.io.file.flush()
@@ -976,7 +979,7 @@ impl CacheFileStore {
             &path.to_string_lossy(),
             OpenOptions { share: 0, creation: 4 /* OPEN_ALWAYS */, no_buffering: true, delete_on_close, ..Default::default() },
             4096,
-            2,
+            4,
         )?;
         if existing != size {
             set_file_size(file.raw_handle(), size)?;
@@ -1008,6 +1011,14 @@ impl CacheStore for CacheFileStore {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "beyond cache file"));
         }
         self.io.write_at(offset, buf)
+    }
+    fn write_batch(&self, ops: &[(u64, &[u8])]) -> io::Result<()> {
+        for &(offset, buf) in ops {
+            if offset + buf.len() as u64 > self.size {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "beyond cache file"));
+            }
+        }
+        self.io.write_batch(ops)
     }
     fn flush(&self) -> io::Result<()> {
         self.io.file.flush()
@@ -1051,7 +1062,7 @@ impl DedicatedPartitionStore {
             &path,
             OpenOptions { share: 3, creation: OPEN_EXISTING.0, no_buffering: true, ..Default::default() },
             sector.max(512) as usize,
-            2,
+            4,
         )?;
         Ok(DedicatedPartitionStore { io: AlignedIo::new(file, sector as u64), offset: part.offset, length: part.length })
     }
@@ -1166,6 +1177,22 @@ mod tests {
         let nested = dir.path().join("OpenWinCache").join("nested").join("cache.owc");
         let s3 = CacheFileStore::open(&nested, 2 * 1024 * 1024, 0, true).unwrap();
         assert_eq!(s3.capacity_bytes(), 2 * 1024 * 1024);
+
+        // Pipelined IOCP write_batch with 4 KiB-aligned buffers
+        let mut b0 = crate::aligned::AlignedBuffer::new(16 * 1024);
+        let mut b1 = crate::aligned::AlignedBuffer::new(32 * 1024);
+        let mut b2 = crate::aligned::AlignedBuffer::new(16 * 1024);
+        b0.fill(0x11);
+        b1.fill(0x22);
+        b2.fill(0x33);
+        s3.write_batch(&[(0, &b0), (64 * 1024, &b1), (128 * 1024, &b2)]).unwrap();
+        let mut check = vec![0u8; 32 * 1024];
+        s3.read_at(0, &mut check[..16 * 1024]).unwrap();
+        assert!(check[..16 * 1024].iter().all(|&x| x == 0x11));
+        s3.read_at(64 * 1024, &mut check).unwrap();
+        assert!(check.iter().all(|&x| x == 0x22));
+        s3.read_at(128 * 1024, &mut check[..16 * 1024]).unwrap();
+        assert!(check[..16 * 1024].iter().all(|&x| x == 0x33));
     }
 
     #[test]

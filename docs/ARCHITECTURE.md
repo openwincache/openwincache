@@ -59,12 +59,12 @@ App / Game reads D:
 ## 3. Storage Traits, I/O Core & Disk Ownership
 
 ### Core Storage Abstractions (`crates/engine/src/traits.rs`)
-- `CacheStore: Send + Sync`: `capacity_bytes`, `read_at`, `write_at`, `flush`
-- `BlockDevice: Send + Sync`: `capacity_bytes`, `sector_size`, `read_at`, `write_at`, `flush`, `is_virtual`
+- `CacheStore: Send + Sync`: `capacity_bytes`, `read_at`, `write_at`, `write_batch`, `flush`
+- `BlockDevice: Send + Sync`: `capacity_bytes`, `sector_size`, `read_at`, `write_at`, `write_batch`, `flush`, `is_virtual`, `disk_fingerprint`
 
 ### Windows I/O Core (`iocp.rs`, `aligned.rs`, `windows_disk.rs`)
-- **IOCP (`IocpFile` / `AlignedIo`):** Opens handles with `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING` to avoid double-caching in the Windows system file cache, servicing completions via `CreateIoCompletionPort` / `GetQueuedCompletionStatus` and bounce buffers for sub-sector/unaligned transfers.
-- **4 KiB-aligned buffer pool (`AlignedBufferPool`):** Pre-allocated buffers avoid hot-path heap allocations.
+- **IOCP (`IocpFile` / `AlignedIo`):** Opens handles with `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING` to avoid double-caching in the Windows system file cache, servicing completions across 4 worker threads via `CreateIoCompletionPort` / `GetQueuedCompletionStatus`. Supports pipelined multi-I/O batch writes (`write_at_raw_batch`, up to 8 concurrent overlapped writes in flight for SATA/SAS NCQ saturation) and zero-copy fast paths for 4 KiB-aligned buffers, falling back to bounce buffers only for sub-sector/unaligned transfers.
+- **4 KiB-aligned buffer pool & TLS scratch (`AlignedBufferPool`, `with_tls_aligned_buf`):** Pre-allocated aligned buffers and thread-local scratch buffers eliminate hot-path heap allocations.
 - **Physical Disk Safety Guard (`allow_physical_access()`):** Raw `\\.\PhysicalDriveN` access defaults to **disabled** (`PermissionDenied`) in every process unless explicitly unlocked by production entry points (`openwincache-svc --service` / `--console-prod` or `openwincache-cli recover --confirm-physical-disk`).
 - **Protected Disk Refusal (`is_protected_system_disk`):** Checks Windows system directory (`GetSystemWindowsDirectoryW`), volume disk extents (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`), `pagefile.sys` presence, and GPT EFI System / MBR boot partitions (`IOCTL_DISK_GET_DRIVE_LAYOUT_EX`).
 - **SSD Backends:**
@@ -76,30 +76,33 @@ App / Game reads D:
 ## 4. On-Disk Layout & Caching Modes
 
 ```text
-[ SSD CacheStore ]
-├── Superblock A (4 KiB @ 0)      (magic, generation, flushed_seq, journal_head, flags, CRC32C)
+[ SSD CacheStore (v2 layout) ]
+├── Superblock A (4 KiB @ 0)      (magic, generation, flushed_seq, journal_head, index ptr, CRC32C)
 ├── Superblock B (4 KiB @ 4096)   (alternating copy)
 ├── Frequency Sketch              (persisted on clean shutdown, CRC32C)
-├── Write-Back Journal (~12%)     (4 KiB-aligned ring: 64 B header + payload + WRAP sentinels)
+├── Read-Cache Index A/B          (alternating crash-safe S3-FIFO index snapshots, CRC32C)
+├── Write-Back Journal (~12%)     (4 KiB-aligned ring: 64 B header + up to 1 MiB payload + WRAP)
 └── Read Cache Pool    (~88%)     (16 / 32 / 64 KiB slots; default 64 KiB)
 ```
 
 ### 4.1 Write-Through Mode (Default)
 - Writes go straight to the HDD (`hdd.write_at`, plus `hdd.flush` on FUA).
-- Per-block striped version counters (`VERSION_STRIPES = 4096`) are bumped and read-cache entries invalidated **before** acknowledging the write.
-- On startup, the read index always starts cold; alternating A/B superblocks record `FLAG_CLEAN_SHUTDOWN` so unclean shutdowns also drop persisted sketch state if needed and never serve stale blocks.
-- Read misses return HDD data immediately and enqueue async promotion onto a bounded `sync_channel` (`PROMO_QUEUE_CAP = 256`), dropping promotions under pressure rather than stalling foreground I/O.
+- Per-block striped version counters (`VERSION_STRIPES = 4096`) are bumped and read-cache entries invalidated **before** acknowledging the write (and re-invalidated after to fence concurrent promotions).
+- **Persistent warm read cache:** The S3-FIFO read-cache index is checkpointed every 5 minutes and persisted on clean shutdown to the alternating A/B index region (skipped on shutdown if `!index_dirty`). On startup, the warm index reloads in milliseconds once `hdd_state_hash`, `external_state_token` (NTFS USN journal or offline-reboot token), and `IDX_FLAG_CRASH_SAFE` checks pass; any write fences `IDX_FLAG_CRASH_SAFE` immediately so an unclean crash after write activity never serves stale blocks.
+- **Fast read path:** Single-block hits use 4 KiB sub-block SSD reads; multi-block hits coalesce up to 16 contiguous slots (`1 MiB`) into one SSD read; multi-block cold misses coalesce up to 16 contiguous blocks into one sequential HDD read and pass full-block prefetched buffers to `owc-promoter` (`PROMO_QUEUE_CAP = 256`) so promotions write straight to SSD without reading the HDD a second time.
 
 ### 4.2 Write-Back Mode (Opt-In)
 - **4 KiB-aligned append-only ring journal (`journal.rs`):**
-  - Each record stores `seq_no`, `hdd_offset`, `byte_len`, `record_bytes`, payload `CRC32C`, and header `CRC32C`.
+  - Each record carries up to **1 MiB** of payload (using thread-local aligned scratch buffers) with `seq_no`, `hdd_offset`, `byte_len`, `record_bytes`, payload `CRC32C`, and header `CRC32C`.
   - When remaining ring tail space is smaller than a record, an explicit `FLAG_WRAP` sentinel advances cleanly to offset `0`.
   - Reads snapshot intersecting journal overlays **first** (in `seq` order) and merge contiguous/overlapping sub-block writes cleanly, supporting arbitrary 512 B+ unaligned/overlapping I/O.
-  - SCSI `FUA` and `SYNCHRONIZE CACHE` call `ssd.flush()` before acknowledging.
-- **Continuous Adaptive Trickle-Flusher (`flusher.rs`):**
-  - Coalesces overlays in `seq` order into disjoint LBA-sorted runs (`coalesce_batch`) for sequential HDD sweeps.
-  - Scales batch size and duty pause across three journal fill tiers (`< 40%`, `40–85%`, `> 85%`), halves batch rate when measured `hdd_latency_ewma_us` exceeds `smr_latency_threshold_us` (SMR drive protection), and yields immediately whenever `fg_reads_in_flight > 0`.
-  - **Strict durability order:** (1) write coalesced runs to HDD + `hdd.flush()`, (2) bump block versions + invalidate read cache, (3) persist `flushed_seq` + `journal_head` in the alternating superblock, (4) reclaim ring space (`journal.complete`) and promote `read_after_write` blocks when `write_to_read_promotion` is enabled.
+  - SCSI `FUA` and `SYNCHRONIZE CACHE` call `ssd.flush()` before acknowledging; SCSI `UNMAP` discards pending dirty overlays for deleted or cancelled files before they reach the HDD.
+  - `peek_batch()` releases the journal `RwLock` before performing SSD reads and coalesces contiguous ring segments into up to 4 MiB aligned sequential SSD reads, preventing foreground write stalls.
+- **High-Throughput Adaptive Flusher (`flusher.rs`):**
+  - Coalesces overlays in `seq` order in O(N) time into disjoint LBA-sorted 4 KiB-aligned runs up to **4 MiB** (`coalesce_batch_aligned`) and submits them via NCQ-pipelined `hdd.write_batch()`.
+  - When the HDD has no active foreground reads, drains continuously in **4–16 MiB** sweeps (capped at half the journal ring for double-buffering) with zero artificial sleep and one `hdd.flush()` + superblock commit per sweep; `flush_all()` uses **32 MiB** sweeps.
+  - Yields immediately to foreground reads (`fg_reads_in_flight > 0` / `fg_idle_gap`), scales down when `hdd_latency_ewma_us` exceeds `smr_latency_threshold_us` (SMR drive protection), and coordinates backpressure smoothly via `urgent` + `space_wait` condvar instead of stalling foreground writers to 0 MB/s.
+  - **Strict durability order:** (1) write coalesced aligned runs via `hdd.write_batch()` + `hdd.flush()`, (2) bump block versions + invalidate read cache, (3) persist `flushed_seq` + `journal_head` in the alternating superblock, (4) reclaim ring space (`journal.complete`), wake waiting writers, and promote `read_after_write` blocks when `write_to_read_promotion` is enabled.
 - **Crash Recovery:** Scans forward from `journal_head` verifying contiguous `seq_no`, header CRC32C, and payload CRC32C, rebuilding the dirty overlay index cleanly.
 
 ---
@@ -122,20 +125,20 @@ App / Game reads D:
 
 ## 6. Loopback iSCSI & Windows Lifecycle
 
-- **RFC 3720 Target (`crates/engine/src/iscsi/`):** Supports Discovery (`SendTargets=All`) and Normal sessions, Immediate Data + R2T/Data-Out writes, multi-PDU Data-In reads, NOP-Out/In keepalives, and Logout.
-- **SCSI SBC-3/SPC-4 (`scsi.rs`):** `TEST UNIT READY`, `REQUEST SENSE`, `INQUIRY` (standard + VPD `0x00`, `0x80`, `0x83`, `0xB0`), `REPORT LUNS`, `MODE SENSE (6)/(10)` (Caching Page `0x08`), `START STOP UNIT`, `READ CAPACITY (10)/(16)`, `READ/WRITE (6)/(10)/(16)` with `FUA`, `VERIFY (10)`, and `SYNCHRONIZE CACHE (10)/(16)`.
-- **SCM & Power (`scm.rs`, `msiscsi.rs`):** Handles `SERVICE_CONTROL_PRESHUTDOWN`, `SERVICE_CONTROL_STOP`, and `SERVICE_CONTROL_POWEREVENT` (`PBT_APMSUSPEND` pauses flusher & drains dirty journal; `PBT_APMRESUMEAUTOMATIC` resumes). Dynamically loads `iscsidsc.dll` (`AddIScsiStaticTargetW`, `LoginIScsiTargetW`, `LogoutIScsiTarget`, `RemoveIScsiStaticTargetW`). Before logging out of the loopback session on stop, the service `FlushFileBuffers` each cached volume so NTFS data/metadata still in the Windows cache reaches the engine even on a forced teardown.
-- **Installer (`installer/openwincache.iss`):** upgrade/uninstall close the tray + UI, pin the service stopped (no SCM recovery restarts, demand start) and stop it with a single `openwincache-cli service stop --timeout 300` behind a marquee page (Inno pumps messages during `Exec`, so the wizard never freezes); post-install restores `start= auto`, crash-restart recovery actions, and the service DACL, then starts the tray as the signed-in user.
+- **RFC 3720 Target (`crates/engine/src/iscsi/`):** Supports Discovery (`SendTargets=All`) and Normal sessions, 2 MiB loopback socket buffers, Immediate Data (up to 256 KiB `FirstBurstLength`) + R2T/Data-Out writes (up to 1 MiB `MaxBurstLength`), multi-PDU Data-In reads, NOP-Out/In keepalives, active socket shutdown on stop, and Logout.
+- **SCSI SBC-3/SPC-4 (`scsi.rs`):** `TEST UNIT READY`, `REQUEST SENSE`, `INQUIRY` (standard + VPD `0x00`, `0x80`, `0x83`, `0xB0`, `0xB2`), `REPORT LUNS`, `MODE SENSE (6)/(10)` (Caching Page `0x08`), `START STOP UNIT`, `READ CAPACITY (10)/(16)`, `READ/WRITE (6)/(10)/(16)` with `FUA`, `UNMAP` (TRIM), `VERIFY (10)`, and `SYNCHRONIZE CACHE (10)/(16)`.
+- **SCM, Power & Fast Teardown (`scm.rs`, `msiscsi.rs`, `runtime.rs`):** Handles `SERVICE_CONTROL_PRESHUTDOWN`, `SERVICE_CONTROL_STOP`, and `SERVICE_CONTROL_POWEREVENT` (`PBT_APMSUSPEND` pauses flusher & drains dirty journal; `PBT_APMRESUMEAUTOMATIC` resumes). Dynamically loads `iscsidsc.dll` (`AddIScsiStaticTargetW`, `LoginIScsiTargetW`, `LogoutIScsiTarget`, `RemoveIScsiStaticTargetW`). On stop, cancels any in-flight USN rule walk immediately, flushes cached NTFS volumes, logs out MSiSCSI (dropping the target socket immediately on forced busy teardown instead of waiting out idle polls), and finishes `CacheEngine::shutdown()` with zero unnecessary HDD flushes, seeks, or index rewrites when already clean.
+- **In-App Updater & Installer (`crates/ui/src/updater/`, `installer/openwincache.iss`):** The UI checks GitHub Releases over WinHTTP (with ETag caching, Stable/Pre-release channel selection, SHA-256 verification against `SHA256SUMS.txt`, and an offline/online "What's new" popup). Upgrade/uninstall close the tray + UI, pin the service stopped, and stop it with `openwincache-cli service stop --timeout 300` behind a word-wrapped marquee progress page; post-install restores `start= auto`, crash-restart recovery actions, and the service DACL, then starts the tray as the signed-in user.
 
 ---
 
-## 7. Phased Roadmap & Key Risks
+## 7. Release Status & Key Mitigations
 
-| Phase | Scope | Status / Exit Criteria |
+| Milestone | Scope | Status |
 |---|---|---|
-| **Phase 0: Validation spike** | Loopback iSCSI target + `MSiSCSI` login, `PRESHUTDOWN`, sleep/resume, HVCI/Secure Boot | Engine + loopback target implemented; real `msiscsi.sys` + VM validation pending |
-| **v1.0: Safe read cache** | Write-through cache, S3-FIFO + sketch, profiles, Named Pipe, CLI, Slint UI | Core implemented & sandbox-verified; installer & disk wizard pending |
-| **v1.1 / v2.0: Write-back & NTFS rules** | Journaled write-back, adaptive flusher, extent rules, pre-warming | Implemented & verified in 220-iter crash-fuzz harness; live NTFS VM tests pending |
+| **v0.1 Alpha** | Core cache engine, loopback iSCSI target, S3-FIFO + sketch, Write-Back journal, rules, pre-warming, setup wizard, installer | Released |
+| **v0.2 Alpha / Beta** | System tray icon, auto-starting service, persistent A/B read-cache index across restarts, fast read path, in-app GitHub updater & "What's new" dialog | Released |
+| **v0.4 Beta** | NCQ-pipelined batch HDD writes, 1 MiB journal records, lock-free coalesced journal reads, stall-free 4–32 MiB elevator sweeps, coalesced multi-block cold reads, fast clean shutdown/updates, calmed UI speed-up range | Current |
 
 ### Mitigations Summary
 - **Dual-mount prevention:** Take physical HDD offline (`IOCTL_DISK_SET_DISK_ATTRIBUTES`), refuse OS/boot/pagefile disks, re-verify on startup.

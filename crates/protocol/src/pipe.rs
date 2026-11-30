@@ -411,7 +411,15 @@ pub fn serve(
                         move || {
                             client_session(h.get(), sd2.handle(), enforce_admin, &*handler);
                             unsafe {
-                                let _ = FlushFileBuffers(h.get());
+                                // Only flush unread bytes when the client ended normally; during
+                                // service shutdown, disconnect immediately so a lagging client
+                                // cannot stall teardown.
+                                let shutting_down =
+                                    WaitForMultipleObjects(&[sd2.handle()], false, 0).0
+                                        == WAIT_OBJECT_0.0;
+                                if !shutting_down {
+                                    let _ = FlushFileBuffers(h.get());
+                                }
                                 let _ = DisconnectNamedPipe(h.get());
                                 let _ = CloseHandle(h.get());
                             }

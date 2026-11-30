@@ -152,7 +152,7 @@ pub fn wait_until(
         if done(st) || Instant::now() >= deadline {
             return Ok(st);
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(75));
     }
 }
 

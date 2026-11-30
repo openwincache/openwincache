@@ -1,5 +1,6 @@
 //! Alternating A/B superblocks (generation + CRC32C) and cache layout.
 
+use crate::aligned::{with_tls_aligned_buf, AlignedBuffer};
 use crate::traits::CacheStore;
 use parking_lot::Mutex;
 use std::io;
@@ -254,7 +255,11 @@ impl SuperblockManager {
         let gen = st.0 + 1;
         let slot = if st.1 == 0 { 1 } else { 0 };
         sb.generation = gen;
-        self.store.write_at(slot as u64 * SB_SIZE as u64, &sb.encode())?;
+        let encoded = sb.encode();
+        with_tls_aligned_buf(SB_SIZE, |aligned| -> io::Result<()> {
+            aligned.copy_from_slice(&encoded);
+            self.store.write_at(slot as u64 * SB_SIZE as u64, aligned)
+        })?;
         self.store.flush()?;
         *st = (gen, slot);
         Ok(())
@@ -262,7 +267,7 @@ impl SuperblockManager {
 
     /// Wipes both superblocks (used when reformatting).
     pub fn invalidate(&self) -> io::Result<()> {
-        let zero = vec![0u8; SB_SIZE];
+        let zero = AlignedBuffer::new(SB_SIZE);
         self.store.write_at(0, &zero)?;
         self.store.write_at(SB_SIZE as u64, &zero)?;
         self.store.flush()?;

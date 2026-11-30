@@ -304,7 +304,7 @@ impl MsIscsiApi {
             if Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -457,20 +457,24 @@ impl MsIscsiApi {
 
     /// Logs out the loopback iSCSI session and removes the static target.
     ///
+    /// Returns `Ok(true)` if the session logged out cleanly, or `Ok(false)` when `force == true`
+    /// and Windows reported the session busy (caller should shut down the loopback target socket
+    /// immediately and then call `remove_static_target` instead of blocking on a 3s poll).
     /// When `force` is `false` (user-initiated stop/reconfigure), returns an error if Windows reports
     /// a busy session/device (`ISDSC_SESSION_BUSY` / `ISDSC_DEVICE_BUSY_ON_SESSION`) or any other
     /// logout failure instead of tearing down the iSCSI target underneath an active Windows session.
-    /// When `force` is `true` (OS shutdown / SCM stop), retries briefly and proceeds with teardown.
     pub fn logout_and_remove(
         &self,
         target_iqn: &str,
         sid: &IscsiUniqueSessionId,
         force: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
+        let mut logged_out_cleanly = true;
         unsafe {
             if let Some(f) = GetProcAddress(self.dll, PCSTR(b"LogoutIScsiTarget\0".as_ptr())) {
                 let logout_fn: FnLogoutTarget = std::mem::transmute(f);
-                let attempts = if force { 6 } else { 4 };
+                let attempts = if force { 3 } else { 4 };
+                let retry_ms = if force { 200 } else { 300 };
                 let mut last_rc = 0u32;
                 for i in 0..attempts {
                     last_rc = logout_fn(sid);
@@ -479,7 +483,7 @@ impl MsIscsiApi {
                         break;
                     }
                     if is_busy_status(last_rc) && i + 1 < attempts {
-                        std::thread::sleep(Duration::from_millis(350));
+                        std::thread::sleep(Duration::from_millis(retry_ms));
                         continue;
                     }
                     break;
@@ -488,20 +492,23 @@ impl MsIscsiApi {
                     if !force {
                         return Err(format_isdsc_error("LogoutIScsiTarget", last_rc));
                     }
+                    logged_out_cleanly = false;
                     tracing::warn!(
                         rc = format_args!("{last_rc:#010x}"),
                         name = isdsc_name(last_rc),
                         force,
-                        "LogoutIScsiTarget returned non-zero"
+                        "LogoutIScsiTarget returned non-zero; proceeding to drop target socket immediately"
                     );
                 }
             }
         }
-        // Wait until Windows MSiSCSI actually finishes tearing down the session before returning
-        // so an immediate re-login (e.g. during cache resize) never collides with a dying session.
-        self.wait_sessions_gone(target_iqn, Duration::from_secs(3));
-        self.remove_static_target(target_iqn);
-        Ok(())
+        // Only wait for session teardown when logout actually succeeded — if forced logout failed
+        // with busy, the session won't disappear until the caller closes IscsiTargetServer!
+        if logged_out_cleanly {
+            self.wait_sessions_gone(target_iqn, Duration::from_secs(2));
+            self.remove_static_target(target_iqn);
+        }
+        Ok(logged_out_cleanly)
     }
 }
 

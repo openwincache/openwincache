@@ -221,6 +221,92 @@ impl IocpFile {
         Ok(())
     }
 
+    /// Submits up to `MAX_INFLIGHT` aligned writes concurrently on the overlapped IOCP handle so
+    /// Windows StorPort and the physical HDD's NCQ pipeline stay saturated without inter-command gaps.
+    pub fn write_at_raw_batch(&self, ops: &[(u64, &[u8])]) -> io::Result<()> {
+        const MAX_INFLIGHT: usize = 8;
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if ops.len() == 1 {
+            return self.write_at_raw(ops[0].0, ops[0].1);
+        }
+        for &(off, data) in ops {
+            if !data.is_empty() {
+                self.check_aligned(off, data.as_ptr(), data.len())?;
+            }
+        }
+
+        for chunk in ops.chunks(MAX_INFLIGHT) {
+            struct InFlight<'a> {
+                req: Box<Request>,
+                offset: u64,
+                data: &'a [u8],
+            }
+            let mut inflight: Vec<InFlight<'_>> = Vec::with_capacity(chunk.len());
+            let mut submit_err: Option<io::Error> = None;
+
+            for &(off, data) in chunk {
+                if data.is_empty() {
+                    continue;
+                }
+                let mut req = Box::new(Request {
+                    ov: OVERLAPPED::default(),
+                    done: Mutex::new(None),
+                    cv: Condvar::new(),
+                });
+                req.ov.Anonymous.Anonymous.Offset = off as u32;
+                req.ov.Anonymous.Anonymous.OffsetHigh = (off >> 32) as u32;
+                let ov_ptr: *mut OVERLAPPED = &mut req.ov;
+                let r = unsafe { WriteFile(self.handle.get(), Some(data), None, Some(ov_ptr)) };
+                match r {
+                    Ok(()) => inflight.push(InFlight { req, offset: off, data }),
+                    Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                        inflight.push(InFlight { req, offset: off, data });
+                    }
+                    Err(e) => {
+                        submit_err = Some(io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32));
+                        break;
+                    }
+                }
+            }
+
+            // Always wait for every already-submitted overlapped request before dropping `req`,
+            // even if a later request failed to submit (prevents dangling OVERLAPPED pointers).
+            let mut first_err = submit_err;
+            let mut partials: Vec<(u64, &[u8])> = Vec::new();
+            for item in inflight {
+                let mut g = item.req.done.lock();
+                while g.is_none() {
+                    item.req.cv.wait(&mut g);
+                }
+                match g.take().unwrap() {
+                    Ok(n) if n == item.data.len() => {}
+                    Ok(0) => {
+                        if first_err.is_none() {
+                            first_err = Some(io::ErrorKind::WriteZero.into());
+                        }
+                    }
+                    Ok(n) => {
+                        partials.push((item.offset + n as u64, &item.data[n..]));
+                    }
+                    Err(code) => {
+                        if first_err.is_none() {
+                            first_err = Some(io::Error::from_raw_os_error(code));
+                        }
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            for (off, rem) in partials {
+                self.write_at_raw(off, rem)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn flush(&self) -> io::Result<()> {
         unsafe { FlushFileBuffers(self.handle.get()) }
             .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))
@@ -330,6 +416,32 @@ impl AlignedIo {
         let o = (offset - start) as usize;
         bounce[o..o + buf.len()].copy_from_slice(buf);
         self.file.write_at_raw(start, &bounce)
+    }
+
+    /// Pipelined batch write: submits all aligned runs concurrently via IOCP (`write_at_raw_batch`),
+    /// falling back to `write_at` only for unaligned runs (rare sub-sector edge cases).
+    pub fn write_batch(&self, ops: &[(u64, &[u8])]) -> io::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if ops.len() == 1 {
+            return self.write_at(ops[0].0, ops[0].1);
+        }
+        let s = self.sector;
+        let align = self.file.align.max(1);
+        let all_aligned = ops.iter().all(|&(off, data)| {
+            data.is_empty()
+                || (off % s == 0
+                    && (data.len() as u64) % s == 0
+                    && (data.as_ptr() as usize) % align == 0)
+        });
+        if all_aligned {
+            return self.file.write_at_raw_batch(ops);
+        }
+        for &(off, data) in ops {
+            self.write_at(off, data)?;
+        }
+        Ok(())
     }
 }
 

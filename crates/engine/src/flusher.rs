@@ -5,6 +5,7 @@
 //! protection), yields immediately to foreground reads, and feeds the write-to-read promotion
 //! filter.
 
+use crate::aligned::AlignedBuffer;
 use crate::eviction::S3FifoCache;
 use crate::journal::{BatchItem, WriteBackJournal};
 use crate::superblock::{Superblock, SuperblockManager};
@@ -18,9 +19,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const MAX_COALESCED_WRITE: usize = 1024 * 1024;
+const MAX_COALESCED_WRITE: usize = 4 * 1024 * 1024;
 
 /// Coalesces `items` (in sequence order) into disjoint, LBA-sorted `(hdd_offset, data)` runs.
+///
+/// Uses in-place append and in-place overwrite fast paths to stay O(N) even across large multi-MB
+/// sequential write batches.
 pub fn coalesce_batch(items: &[BatchItem]) -> Vec<(u64, Vec<u8>)> {
     let mut map: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     for item in items {
@@ -30,24 +34,49 @@ pub fn coalesce_batch(items: &[BatchItem]) -> Vec<(u64, Vec<u8>)> {
         let s_new = item.hdd_offset;
         let e_new = s_new + item.data.len() as u64;
 
-        // Collect all existing extents that overlap or touch [s_new, e_new].
-        let mut to_merge: Vec<(u64, Vec<u8>)> = Vec::new();
-        if let Some((&ps, pv)) = map.range(..s_new).next_back() {
-            if ps + pv.len() as u64 >= s_new {
-                to_merge.push((ps, pv.clone()));
-            }
-        }
-        let keys: Vec<u64> = map.range(s_new..=e_new).map(|(&k, _)| k).collect();
-        for k in keys {
-            if to_merge.last().is_some_and(|(lk, _)| *lk == k) {
+        // Fast path 1: in-place overwrite completely contained inside an existing run.
+        // Fast path 2: in-place contiguous append when no right-hand neighbor overlaps/touches.
+        if let Some((&ps, _)) = map.range(..=s_new).next_back() {
+            let p_end = ps + map[&ps].len() as u64;
+            if ps <= s_new && e_new <= p_end {
+                let pv = map.get_mut(&ps).unwrap();
+                let o = (s_new - ps) as usize;
+                pv[o..o + item.data.len()].copy_from_slice(&item.data);
                 continue;
             }
-            if let Some(v) = map.get(&k) {
-                to_merge.push((k, v.clone()));
+            if p_end == s_new
+                && map[&ps].len() + item.data.len() <= MAX_COALESCED_WRITE
+                && map.range(s_new..=e_new).next().is_none()
+            {
+                let pv = map.get_mut(&ps).unwrap();
+                pv.extend_from_slice(&item.data);
+                continue;
             }
         }
-        for &(k, _) in &to_merge {
-            map.remove(&k);
+
+        // General path: move (not clone) all existing extents that overlap or touch [s_new, e_new].
+        let mut keys_to_merge: Vec<u64> = Vec::new();
+        if let Some((&ps, pv)) = map.range(..s_new).next_back() {
+            if ps + pv.len() as u64 >= s_new {
+                keys_to_merge.push(ps);
+            }
+        }
+        for (&k, _) in map.range(s_new..=e_new) {
+            if keys_to_merge.last() != Some(&k) {
+                keys_to_merge.push(k);
+            }
+        }
+
+        if keys_to_merge.is_empty() && item.data.len() <= MAX_COALESCED_WRITE {
+            map.insert(s_new, item.data.clone());
+            continue;
+        }
+
+        let mut to_merge: Vec<(u64, Vec<u8>)> = Vec::with_capacity(keys_to_merge.len());
+        for k in keys_to_merge {
+            if let Some(v) = map.remove(&k) {
+                to_merge.push((k, v));
+            }
         }
 
         let merged_start = to_merge.first().map_or(s_new, |(k, _)| (*k).min(s_new));
@@ -67,14 +96,36 @@ pub fn coalesce_batch(items: &[BatchItem]) -> Vec<(u64, Vec<u8>)> {
         buf[o..o + item.data.len()].copy_from_slice(&item.data);
 
         // Split into <= MAX_COALESCED_WRITE chunks.
-        let mut off = 0usize;
-        while off < buf.len() {
-            let take = (buf.len() - off).min(MAX_COALESCED_WRITE);
-            map.insert(merged_start + off as u64, buf[off..off + take].to_vec());
-            off += take;
+        if buf.len() <= MAX_COALESCED_WRITE {
+            map.insert(merged_start, buf);
+        } else {
+            let mut off = 0usize;
+            while off < buf.len() {
+                let take = (buf.len() - off).min(MAX_COALESCED_WRITE);
+                map.insert(merged_start + off as u64, buf[off..off + take].to_vec());
+                off += take;
+            }
         }
     }
     map.into_iter().collect()
+}
+
+/// Coalesces `items` into LBA-sorted 4 KiB-aligned runs for zero-copy overlapped IOCP HDD writes.
+pub fn coalesce_batch_aligned(items: &[BatchItem]) -> Vec<(u64, AlignedBuffer)> {
+    coalesce_batch(items)
+        .into_iter()
+        .map(|(off, v)| {
+            let mut ab = AlignedBuffer::new(v.len());
+            ab.copy_from_slice(&v);
+            (off, ab)
+        })
+        .collect()
+}
+
+fn now_unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
 }
 
 pub struct FlusherContext {
@@ -87,8 +138,13 @@ pub struct FlusherContext {
     pub block_size: u64,
     pub fg_reads_in_flight: AtomicUsize,
     pub last_fg_read_ns: AtomicU64,
+    pub last_write_ns: AtomicU64,
     pub paused: AtomicBool,
     pub paused_for_fg: AtomicBool,
+    pub urgent: AtomicBool,
+    pub flusher_sleeping: AtomicBool,
+    pub wake: Arc<(Mutex<()>, Condvar)>,
+    pub space_wait: (Mutex<()>, Condvar),
     pub bytes_flushed: AtomicU64,
     pub hdd_latency_ewma_us: AtomicU64,
     pub flusher_rate_bps: AtomicU64,
@@ -104,6 +160,27 @@ impl FlusherContext {
         self.hdd_latency_ewma_us.store(next, Ordering::Relaxed);
     }
 
+    /// Lock-free fast-path wakeup for the background flusher when new writes arrive.
+    pub fn notify_flusher(&self) {
+        if self.flusher_sleeping.load(Ordering::SeqCst) {
+            let _g = self.wake.0.lock();
+            self.wake.1.notify_one();
+        }
+    }
+
+    /// Signals urgent high-pressure draining (e.g. journal >= 70% full or writer backpressure).
+    pub fn signal_urgent(&self) {
+        self.urgent.store(true, Ordering::SeqCst);
+        let _g = self.wake.0.lock();
+        self.wake.1.notify_all();
+    }
+
+    /// Waits briefly for the background flusher to complete a batch and reclaim journal space.
+    pub fn wait_for_space(&self, timeout: Duration) {
+        let mut g = self.space_wait.0.lock();
+        self.space_wait.1.wait_for(&mut g, timeout);
+    }
+
     /// Flushes one batch from the journal to the HDD. Returns `true` if a batch was flushed.
     pub fn flush_one_batch(&self, max_bytes: usize, yield_on_fg: bool) -> io::Result<bool> {
         let _fg = self.flush_lock.lock();
@@ -113,20 +190,38 @@ impl FlusherContext {
         }
         let Some(batch) = self.journal.peek_batch(max_bytes)? else {
             self.paused_for_fg.store(false, Ordering::Relaxed);
+            self.urgent.store(false, Ordering::Relaxed);
             return Ok(false);
         };
-        let runs = coalesce_batch(&batch.items);
+        let runs = coalesce_batch_aligned(&batch.items);
         if !runs.is_empty() {
             let t0 = Instant::now();
             let mut total_bytes = 0u64;
-            for (off, data) in &runs {
+            // Submit LBA-sorted aligned runs in pipelined sub-batches (up to 4 runs / ~8-16 MiB
+            // per NCQ wave) so the HDD stays 100% streaming while foreground reads can still
+            // interleave promptly between waves when `yield_on_fg` is enabled.
+            const SUB_BATCH_RUNS: usize = 4;
+            for wave in runs.chunks(SUB_BATCH_RUNS) {
                 if yield_on_fg && self.fg_reads_in_flight.load(Ordering::Relaxed) > 0 {
                     self.paused_for_fg.store(true, Ordering::Relaxed);
+                    // Wait briefly for in-flight foreground read to finish before next HDD wave.
+                    for _ in 0..8 {
+                        if self.fg_reads_in_flight.load(Ordering::Relaxed) == 0 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    self.paused_for_fg.store(false, Ordering::Relaxed);
                 }
+                let ops: Vec<(u64, &[u8])> =
+                    wave.iter().map(|(off, buf)| (*off, buf.as_ref())).collect();
+                let wave_bytes: u64 = ops.iter().map(|(_, d)| d.len() as u64).sum();
                 let io_t = Instant::now();
-                self.hdd.write_at(*off, data)?;
-                self.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
-                total_bytes += data.len() as u64;
+                self.hdd.write_batch(&ops)?;
+                let per_op_us =
+                    (io_t.elapsed().as_micros() as u64) / (ops.len().max(1) as u64);
+                self.record_hdd_latency_us(per_op_us.max(1));
+                total_bytes += wave_bytes;
             }
             self.hdd.flush()?;
             self.bytes_flushed.fetch_add(total_bytes, Ordering::Relaxed);
@@ -154,18 +249,26 @@ impl FlusherContext {
             self.sb_mgr.write(&mut sb)?;
         }
         let raw_hits = self.journal.complete(&batch, &comp);
+        if !self.journal.has_dirty() || self.journal.fill_pct() < 50.0 {
+            self.urgent.store(false, Ordering::Relaxed);
+        }
+        // Wake any foreground writer waiting on journal space immediately.
+        {
+            let _sg = self.space_wait.0.lock();
+            self.space_wait.1.notify_all();
+        }
 
-        if write_to_read {
-            let mut promo_blocks: Vec<u64> = Vec::new();
+        if write_to_read && !raw_hits.is_empty() {
+            let mut promo_blocks: Vec<u64> = Vec::with_capacity(raw_hits.len());
             for (off, len) in raw_hits {
                 let b0 = off / self.block_size;
                 let b1 = (off + len as u64 - 1) / self.block_size;
                 for b in b0..=b1 {
-                    if !promo_blocks.contains(&b) {
-                        promo_blocks.push(b);
-                    }
+                    promo_blocks.push(b);
                 }
             }
+            promo_blocks.sort_unstable();
+            promo_blocks.dedup();
             for b in promo_blocks {
                 (self.promote_after_flush)(b);
             }
@@ -174,111 +277,176 @@ impl FlusherContext {
         Ok(true)
     }
 
-    pub fn flush_all(&self) -> io::Result<()> {
-        while self.flush_one_batch(1024 * 1024, false)? {}
-        Ok(())
+    /// Drains all dirty batches from the journal to the HDD using large 32 MiB elevator-sorted
+    /// sweeps. Returns `Ok(true)` if at least one batch was flushed, or `Ok(false)` if the
+    /// journal was already completely clean.
+    pub fn flush_all(&self) -> io::Result<bool> {
+        let mut flushed_any = false;
+        while self.flush_one_batch(32 * 1024 * 1024, false)? {
+            flushed_any = true;
+        }
+        Ok(flushed_any)
     }
 }
 
 pub struct TrickleFlusher {
     ctx: Arc<FlusherContext>,
     stop: Arc<AtomicBool>,
-    wake: Arc<(Mutex<()>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl TrickleFlusher {
     pub fn start(ctx: Arc<FlusherContext>, fg_idle_gap: Duration) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let c = ctx.clone();
         let st = stop.clone();
-        let wk = wake.clone();
         let thread = std::thread::Builder::new()
             .name("owc-flusher".into())
-            .spawn(move || Self::run(c, st, wk, fg_idle_gap))?;
-        Ok(TrickleFlusher { ctx, stop, wake, thread: Some(thread) })
+            .spawn(move || Self::run(c, st, fg_idle_gap))?;
+        Ok(TrickleFlusher { ctx, stop, thread: Some(thread) })
     }
 
     pub fn notify(&self) {
-        self.wake.1.notify_one();
+        self.ctx.notify_flusher();
     }
 
     pub fn context(&self) -> &Arc<FlusherContext> {
         &self.ctx
     }
 
-    fn run(
-        ctx: Arc<FlusherContext>,
-        stop: Arc<AtomicBool>,
-        wake: Arc<(Mutex<()>, Condvar)>,
-        fg_idle_gap: Duration,
-    ) {
-        let epoch = Instant::now();
-        let mut last_idle_check_base = epoch;
-        let _ = &mut last_idle_check_base;
+    fn wait_interruptible(ctx: &FlusherContext, stop: &AtomicBool, dur: Duration) {
+        if dur.is_zero() || stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut g = ctx.wake.0.lock();
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        ctx.flusher_sleeping.store(true, Ordering::SeqCst);
+        ctx.wake.1.wait_for(&mut g, dur);
+        ctx.flusher_sleeping.store(false, Ordering::Release);
+    }
+
+    fn run(ctx: Arc<FlusherContext>, stop: Arc<AtomicBool>, fg_idle_gap: Duration) {
+        const MICRO_COALESCE_NS: u64 = 4_000_000; // 4 ms micro-burst coalescing for tiny writes
+        const MICRO_COALESCE_BYTES: u64 = 512 * 1024;
+        const FG_RECENT_NS: u64 = 250_000_000; // 250 ms foreground-read contention window
+
         while !stop.load(Ordering::SeqCst) {
             if ctx.paused.load(Ordering::Relaxed) || !ctx.journal.has_dirty() {
                 ctx.paused_for_fg.store(false, Ordering::Relaxed);
-                let mut g = wake.0.lock();
-                wake.1.wait_for(&mut g, Duration::from_millis(25));
+                let mut g = ctx.wake.0.lock();
+                ctx.flusher_sleeping.store(true, Ordering::SeqCst);
+                if !stop.load(Ordering::SeqCst)
+                    && (ctx.paused.load(Ordering::Relaxed) || !ctx.journal.has_dirty())
+                {
+                    ctx.wake.1.wait_for(&mut g, Duration::from_millis(25));
+                }
+                ctx.flusher_sleeping.store(false, Ordering::Release);
                 continue;
             }
-            if ctx.fg_reads_in_flight.load(Ordering::Relaxed) > 0 {
+            let urgent = ctx.urgent.load(Ordering::Relaxed);
+            if !urgent && ctx.fg_reads_in_flight.load(Ordering::Relaxed) > 0 {
                 ctx.paused_for_fg.store(true, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(2));
+                Self::wait_interruptible(&ctx, &stop, Duration::from_millis(2));
                 continue;
             }
+            let now_ns = now_unix_ns();
             let last_fg_ns = ctx.last_fg_read_ns.load(Ordering::Relaxed);
-            if last_fg_ns > 0 && !fg_idle_gap.is_zero() {
-                // Only sleep briefly if a foreground read just happened.
-                let now_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos() as u64);
+            if !urgent && last_fg_ns > 0 && !fg_idle_gap.is_zero() {
                 if now_ns.saturating_sub(last_fg_ns) < fg_idle_gap.as_nanos() as u64 {
                     ctx.paused_for_fg.store(true, Ordering::Relaxed);
-                    std::thread::sleep(Duration::from_millis(2));
+                    Self::wait_interruptible(&ctx, &stop, Duration::from_millis(2));
+                    continue;
+                }
+            }
+
+            // For tiny <512 KiB write bursts when not urgent, wait up to 4 ms so consecutive
+            // small writes coalesce into one sequential HDD sweep + single flush barrier.
+            if !urgent && ctx.journal.dirty_bytes() < MICRO_COALESCE_BYTES {
+                let last_w = ctx.last_write_ns.load(Ordering::Relaxed);
+                if last_w > 0 && now_ns.saturating_sub(last_w) < MICRO_COALESCE_NS {
+                    Self::wait_interruptible(&ctx, &stop, Duration::from_millis(4));
                     continue;
                 }
             }
 
             let fill = ctx.journal.fill_pct();
             let pol = ctx.policy.read().clone();
-            let smr_slow = ctx.hdd_latency_ewma_us.load(Ordering::Relaxed) > pol.smr_latency_threshold_us;
+            let smr_slow =
+                ctx.hdd_latency_ewma_us.load(Ordering::Relaxed) > pol.smr_latency_threshold_us;
+            let fg_recent = last_fg_ns > 0 && now_ns.saturating_sub(last_fg_ns) < FG_RECENT_NS;
 
-            let (batch_bytes, pause_ms) = if fill > 85.0 {
-                (512 * 1024, if smr_slow { 5 } else { 0 })
-            } else if fill >= 40.0 {
-                (256 * 1024, if smr_slow { 20 } else { 5 })
+            let (batch_bytes, pause_ms, pace_bw) = if smr_slow {
+                // SMR garbage-collection protection: smaller sweeps + breathing room.
+                let b = if urgent || fill > 80.0 {
+                    2 * 1024 * 1024
+                } else if fill >= 40.0 {
+                    1024 * 1024
+                } else {
+                    512 * 1024
+                };
+                let p = if urgent || fill > 80.0 { 5 } else { 20 };
+                (b, p, true)
+            } else if fg_recent && !urgent {
+                // Foreground reads active recently: keep sweeps modest so read latency stays low.
+                let b = if fill > 75.0 {
+                    4 * 1024 * 1024
+                } else if fill >= 40.0 {
+                    2 * 1024 * 1024
+                } else {
+                    512 * 1024
+                };
+                let p = if fill > 75.0 { 0 } else { 5 };
+                (b, p, true)
             } else {
-                (128 * 1024, if smr_slow { 40 } else { 15 })
+                // HDD is idle (or under write backpressure): stream large elevator-sorted sweeps
+                // at full native HDD speed with zero artificial sleep so dirty data drains fast
+                // and sustained writes never hit a 0 MB/s cliff.
+                let b = if urgent || fill > 60.0 {
+                    16 * 1024 * 1024
+                } else if fill >= 20.0 {
+                    8 * 1024 * 1024
+                } else {
+                    4 * 1024 * 1024
+                };
+                (b, 0u64, false)
             };
-            let batch_bytes = if smr_slow { (batch_bytes / 2).max(65536) } else { batch_bytes };
+
+            // Cap background batch to at most half the journal ring so the writer can keep
+            // streaming into the other half (double-buffering) instead of hitting StorageFull.
+            let half_ring = (ctx.journal.capacity() / 2) as usize;
+            let batch_bytes = if half_ring >= 256 * 1024 {
+                batch_bytes.min(half_ring)
+            } else {
+                batch_bytes
+            };
 
             let t0 = Instant::now();
-            match ctx.flush_one_batch(batch_bytes, true) {
+            match ctx.flush_one_batch(batch_bytes, !urgent) {
                 Ok(true) => {
-                    // Pace bandwidth roughly between flusher_min_bw_pct and flusher_max_bw_pct.
-                    let bw_pct = if fill > 85.0 {
-                        pol.flusher_max_bw_pct
-                    } else if fill >= 40.0 {
-                        (pol.flusher_min_bw_pct + pol.flusher_max_bw_pct) / 2
-                    } else {
-                        pol.flusher_min_bw_pct
-                    }
-                    .clamp(10, 100);
-                    let io_ms = t0.elapsed().as_millis() as u64;
-                    let duty_sleep = io_ms * (100 - bw_pct as u64) / bw_pct as u64;
-                    let sleep_ms = pause_ms.max(duty_sleep).min(100);
-                    if sleep_ms > 0 && !stop.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                    if pace_bw {
+                        let bw_pct = if fill > 80.0 {
+                            pol.flusher_max_bw_pct
+                        } else if fill >= 40.0 {
+                            (pol.flusher_min_bw_pct + pol.flusher_max_bw_pct) / 2
+                        } else {
+                            pol.flusher_min_bw_pct
+                        }
+                        .clamp(10, 100);
+                        let io_ms = t0.elapsed().as_millis() as u64;
+                        let duty_sleep = io_ms * (100 - bw_pct as u64) / bw_pct as u64;
+                        let sleep_ms = pause_ms.max(duty_sleep).min(60);
+                        if sleep_ms > 0 && !stop.load(Ordering::SeqCst) && !ctx.urgent.load(Ordering::Relaxed) {
+                            Self::wait_interruptible(&ctx, &stop, Duration::from_millis(sleep_ms));
+                        }
                     }
                 }
                 Ok(false) => {
-                    std::thread::sleep(Duration::from_millis(5));
+                    Self::wait_interruptible(&ctx, &stop, Duration::from_millis(5));
                 }
                 Err(_) => {
-                    std::thread::sleep(Duration::from_millis(25));
+                    Self::wait_interruptible(&ctx, &stop, Duration::from_millis(25));
                 }
             }
         }
@@ -286,7 +454,10 @@ impl TrickleFlusher {
 
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.wake.1.notify_all();
+        {
+            let _g = self.ctx.wake.0.lock();
+            self.ctx.wake.1.notify_all();
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -296,7 +467,10 @@ impl TrickleFlusher {
 impl Drop for TrickleFlusher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.wake.1.notify_all();
+        {
+            let _g = self.ctx.wake.0.lock();
+            self.ctx.wake.1.notify_all();
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

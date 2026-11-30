@@ -6,7 +6,7 @@
 ; page, instead of Sleep() polling loops that froze the window on "Preparing to install".
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.4.0"
 #endif
 
 #define AppName "OpenWinCache"
@@ -150,6 +150,18 @@ procedure InitializeWizard();
 begin
   BusyPage := CreateOutputProgressPage('Preparing OpenWinCache',
     'Setup is stopping the running OpenWinCache service so it can be updated.');
+  { TOutputProgressWizardPage labels default to single-line AutoSize without WordWrap, which
+    clips longer messages at the right edge of the wizard. Enable wrapping with DPI-scaled height. }
+  BusyPage.Msg1Label.AutoSize := False;
+  BusyPage.Msg1Label.WordWrap := True;
+  BusyPage.Msg1Label.Width := BusyPage.SurfaceWidth;
+  BusyPage.Msg1Label.Height := ScaleY(22);
+  BusyPage.Msg2Label.AutoSize := False;
+  BusyPage.Msg2Label.WordWrap := True;
+  BusyPage.Msg2Label.Width := BusyPage.SurfaceWidth;
+  BusyPage.Msg2Label.Top := BusyPage.Msg1Label.Top + BusyPage.Msg1Label.Height + ScaleY(4);
+  BusyPage.Msg2Label.Height := ScaleY(54);
+  BusyPage.ProgressBar.Top := BusyPage.Msg2Label.Top + BusyPage.Msg2Label.Height + ScaleY(12);
 end;
 
 { Runs right before files are copied: closes the tray/UI and cleanly stops any older OpenWinCache
@@ -168,8 +180,8 @@ begin
     Exit;
   end;
 
-  ShowBusy('Stopping OpenWinCache...',
-    'Saving any pending writes to your hard drive. This usually takes a few seconds, but can take a minute or two after heavy write activity.');
+  ShowBusy('Stopping OpenWinCache service...',
+    'Saving any pending writes and safely disconnecting the cache. This usually takes a few seconds, or longer right after heavy write activity.');
   try
     PinServiceStopped();
     ExtractTemporaryFile('openwincache-cli.exe');

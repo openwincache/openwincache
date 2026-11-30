@@ -1508,6 +1508,103 @@ fn sync_policy_to_ui(a: &AppWindow, profile: WorkloadProfile, pol: &EnginePolicy
 
 thread_local! {
     static UI_SHARED: std::cell::RefCell<Option<UiSharedState>> = const { std::cell::RefCell::new(None) };
+    static SPEEDUP_SMOOTHER: std::cell::RefCell<SpeedupSmoother> = std::cell::RefCell::new(SpeedupSmoother::new());
+}
+
+/// Smooths the dashboard "Speed-up" tile over a rolling window and refreshes its text on a calm
+/// cadence (every 8 seconds after the first reading) so it displays a stable average / range
+/// instead of jittering every half second.
+struct SpeedupSmoother {
+    samples: std::collections::VecDeque<f64>,
+    last_published_at: Option<Instant>,
+    published_ready: bool,
+    has_numeric_display: bool,
+}
+
+impl SpeedupSmoother {
+    const MAX_SAMPLES: usize = 32;
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(8);
+
+    fn new() -> Self {
+        SpeedupSmoother {
+            samples: std::collections::VecDeque::with_capacity(Self::MAX_SAMPLES),
+            last_published_at: None,
+            published_ready: false,
+            has_numeric_display: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.samples.clear();
+        self.last_published_at = None;
+        self.published_ready = false;
+        self.has_numeric_display = false;
+    }
+
+    fn observe(&mut self, hdd_us: u64, ssd_us: u64, now: Instant) -> Option<String> {
+        if hdd_us == 0 || ssd_us == 0 {
+            if !self.has_numeric_display && !self.published_ready {
+                self.published_ready = true;
+                return Some("Ready".into());
+            }
+            return None;
+        }
+        let ratio = (hdd_us as f64 / ssd_us.max(1) as f64).clamp(1.0, 999.0);
+        if self.samples.len() >= Self::MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(ratio);
+
+        let due = match self.last_published_at {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= Self::REFRESH_INTERVAL,
+        };
+        if !due {
+            return None;
+        }
+        self.last_published_at = Some(now);
+        self.has_numeric_display = true;
+        Some(Self::format_summary(&self.samples))
+    }
+
+    fn format_summary(samples: &std::collections::VecDeque<f64>) -> String {
+        let mut sorted: Vec<f64> = samples.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let n = sorted.len();
+        if n == 0 {
+            return "Ready".into();
+        }
+        if n < 4 {
+            let avg = sorted.iter().sum::<f64>() / n as f64;
+            return if avg >= 10.0 {
+                format!("~{avg:.0}x faster")
+            } else {
+                format!("~{avg:.1}x faster")
+            };
+        }
+        // Interquartile range (25th..=75th percentile) resists one-off latency spikes while
+        // giving the user a realistic, steady speed-up range.
+        let lo_idx = n / 4;
+        let hi_idx = ((n * 3) / 4).min(n - 1);
+        let lo = sorted[lo_idx];
+        let hi = sorted[hi_idx];
+        let core = &sorted[lo_idx..=hi_idx];
+        let avg = core.iter().sum::<f64>() / core.len() as f64;
+
+        if avg >= 10.0 {
+            let lo_r = lo.round().max(1.0);
+            let hi_r = hi.round().max(lo_r);
+            if hi_r - lo_r >= 2.0 {
+                format!("{lo_r:.0}\u{2013}{hi_r:.0}x faster")
+            } else {
+                format!("~{:.0}x faster", avg.round().max(1.0))
+            }
+        } else if hi - lo >= 0.8 {
+            format!("{lo:.1}\u{2013}{hi:.1}x faster")
+        } else {
+            format!("~{avg:.1}x faster")
+        }
+    }
 }
 
 fn launch_sandbox_child(
@@ -1929,6 +2026,7 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
             let was_connected = a.get_connected();
             a.set_connected(false);
             a.set_mode_badge("Disconnected".into());
+            SPEEDUP_SMOOTHER.with(|s| s.borrow_mut().reset());
             if !a.get_sandbox_launching() {
                 let keep_existing_error =
                     !was_connected && !is_error && a.get_status_visible() && a.get_status_severity() == "critical";
@@ -2245,16 +2343,12 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     )
                     .into(),
                 );
-                let speedup = if t.hdd_latency_ewma_us > 0 && t.ssd_latency_ewma_us > 0 {
-                    format!(
-                        "{:.1}x faster",
-                        (t.hdd_latency_ewma_us as f64 / t.ssd_latency_ewma_us.max(1) as f64)
-                            .max(1.0)
-                    )
-                } else {
-                    "Ready".into()
-                };
-                a.set_latency_speedup_text(speedup.into());
+                let now = Instant::now();
+                if let Some(speedup) = SPEEDUP_SMOOTHER.with(|s| {
+                    s.borrow_mut().observe(t.hdd_latency_ewma_us, t.ssd_latency_ewma_us, now)
+                }) {
+                    a.set_latency_speedup_text(speedup.into());
+                }
                 a.set_latency_text(
                     format!(
                         "HDD EWMA: {} us  |  SSD EWMA: {} us",
@@ -2957,5 +3051,50 @@ fn wire_updater_callbacks(
         app.on_open_repo_url(move || {
             spawn_open_url(updater::REPO_URL.to_string());
         });
+    }
+}
+
+#[cfg(test)]
+mod speedup_tests {
+    use super::*;
+
+    #[test]
+    fn speedup_smoother_publishes_immediately_then_holds_for_interval_and_shows_range() {
+        let mut sm = SpeedupSmoother::new();
+        let t0 = Instant::now();
+
+        // No latency yet -> "Ready" once, then silent
+        assert_eq!(sm.observe(0, 0, t0), Some("Ready".into()));
+        assert_eq!(sm.observe(0, 0, t0 + Duration::from_secs(1)), None);
+
+        // First real measurement publishes immediately
+        let first = sm.observe(15_000, 1_000, t0 + Duration::from_secs(2));
+        assert_eq!(first, Some("~15x faster".into()));
+
+        // Rapid fluctuations inside the 8-second refresh window do NOT jitter the UI
+        for i in 1..=7 {
+            let hdd = if i % 2 == 0 { 22_000 } else { 10_000 };
+            assert_eq!(sm.observe(hdd, 1_000, t0 + Duration::from_secs(2 + i)), None);
+        }
+
+        // After 8 seconds, emits a calm interquartile range rather than a jumpy single tick
+        let next = sm
+            .observe(18_000, 1_000, t0 + Duration::from_secs(10))
+            .expect("should refresh after 8s");
+        assert!(next.contains('\u{2013}') && next.ends_with("x faster"), "unexpected range: {next}");
+    }
+
+    #[test]
+    fn speedup_smoother_collapses_tight_window_to_single_average() {
+        let mut sm = SpeedupSmoother::new();
+        let t0 = Instant::now();
+        let _ = sm.observe(12_000, 1_000, t0);
+        for i in 1..=7 {
+            assert_eq!(sm.observe(12_000 + (i % 2) * 200, 1_000, t0 + Duration::from_secs(i)), None);
+        }
+        let summary = sm
+            .observe(12_100, 1_000, t0 + Duration::from_secs(8))
+            .expect("refresh due after 8s");
+        assert_eq!(summary, "~12x faster");
     }
 }

@@ -659,3 +659,77 @@ fn contiguous_multiblock_read_coalesces_ssd_hits_and_slices_exact_bytes() {
     assert_eq!(slice_got, slice_exp);
     eng.shutdown().unwrap();
 }
+
+#[test]
+fn multiblock_cold_miss_coalesces_hdd_read_and_promotes_without_second_hdd_read() {
+    let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
+    for b in 0..8u64 {
+        hdd.write_at(b * 65536, &vec![(b as u8).wrapping_add(0x40); 65536]).unwrap();
+    }
+    // Use MediaAndVideo so sequential cold reads promote on the first touch.
+    let eng = CacheEngine::new(
+        hdd.clone(),
+        ssd,
+        EngineConfig {
+            policy: EnginePolicy::for_profile(WorkloadProfile::MediaAndVideo),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hdd_reads_before = hdd.stats().reads();
+    let mut buf = vec![0u8; 256 * 1024]; // 4 contiguous cold blocks
+    eng.read(0, &mut buf).unwrap();
+    // 4 contiguous cold blocks must be fetched in ONE coalesced HDD read!
+    assert_eq!(
+        hdd.stats().reads() - hdd_reads_before,
+        1,
+        "4 contiguous miss blocks should coalesce into 1 HDD read"
+    );
+    wait_for_promos(&eng);
+    // Subsequent warm read must hit SSD with 0 HDD reads.
+    let hdd_after_promo = hdd.stats().reads();
+    let mut warm = vec![0u8; 256 * 1024];
+    eng.read(0, &mut warm).unwrap();
+    assert_eq!(warm, buf);
+    assert_eq!(hdd.stats().reads(), hdd_after_promo);
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn clean_shutdown_when_buffer_empty_skips_redundant_hdd_flush_and_index_rewrite() {
+    let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
+    hdd.write_at(0, &[0x55u8; 65536]).unwrap();
+
+    let eng = CacheEngine::new(
+        hdd.clone(),
+        ssd.clone(),
+        EngineConfig {
+            cache_mode: CacheMode::WriteBack,
+            fg_idle_gap: Duration::from_millis(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut b = vec![0u8; 65536];
+    eng.read(0, &mut b).unwrap();
+    wait_for_promos(&eng);
+    assert!(eng.checkpoint_read_index().unwrap());
+
+    // Nothing dirty and index already checkpointed clean -> shutdown must skip HDD flush & HDD seeks!
+    let hdd_flushes_before = hdd.stats().flushes();
+    let hdd_reads_before = hdd.stats().reads();
+    let ssd_bytes_before = ssd.stats().bytes_written();
+    eng.shutdown().unwrap();
+    assert_eq!(hdd.stats().flushes(), hdd_flushes_before, "clean shutdown must not flush idle HDD");
+    assert_eq!(hdd.stats().reads(), hdd_reads_before, "clean shutdown with no writes must reuse cached HDD hash");
+    // Only sketch + superblock written (NOT a full index rewrite)
+    let ssd_delta = ssd.stats().bytes_written() - ssd_bytes_before;
+    assert!(ssd_delta <= 64 * 1024, "expected only sketch+superblock write, got {ssd_delta} bytes");
+
+    // Reopen must still reload the persisted read cache cleanly!
+    let eng2 = CacheEngine::new(hdd, ssd, EngineConfig::default()).unwrap();
+    assert!(eng2.was_clean_start());
+    assert!(eng2.was_index_reloaded());
+    assert_eq!(eng2.telemetry().cache_used_bytes, 65536);
+    eng2.shutdown().unwrap();
+}

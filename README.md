@@ -4,22 +4,23 @@
 
 OpenWinCache uses a slice of spare space on your fast SSD as an intelligent cache for a slower secondary hard drive (such as a large game drive, media library, or project drive) on Windows 10 and Windows 11.
 
-> **Early Preview (v0.1 Alpha)**
-> OpenWinCache is in active early development. You can safely try the **Virtual Sandbox** today without touching any of your real drives or changing anything on your Windows system. Support for real physical hard drives is not yet recommended for important data.
+> **Beta Preview (v0.4 Beta)**
+> OpenWinCache is in active beta testing. You can install the Windows Setup wizard from [GitHub Releases](https://github.com/openwincache/openwincache/releases), or try the **Virtual Sandbox** from source without touching any real drives. While in beta, always keep backups of important data on any drive you accelerate.
 
 ---
 
 ## Why Use OpenWinCache?
 
-- **Faster load times on big hard drives:** Games, apps, and files you open often are automatically served from your SSD instead of waiting on a spinning hard drive.
-- **No risky changes to your hard drive:** Your secondary drive stays standard Windows NTFS. Your files are always yours, and turning off caching restores normal direct access.
+- **Faster load times on big hard drives:** Games, apps, and files you open often are automatically served from your SSD instead of waiting on a spinning hard drive, and your warm cache is remembered across restarts.
+- **Faster, smoother file writing (Write-Back mode):** Optional Write-Back mode absorbs bursts on your SSD and writes them to the hard drive in large, smooth sequential sweeps so transfers stay fast without sudden stalls.
+- **No risky changes to your hard drive:** Your secondary drive stays standard Windows NTFS. Your files are always yours, and turning off caching or uninstalling restores normal direct access.
 - **Simple presets that fit how you use your PC:**
   - **Balanced** *(default)* — Learns what you open most often and keeps it fast.
   - **Gaming & Apps** — Prioritizes game assets, shaders, and app files while letting one-time large file copies pass through without pushing out your favorites.
   - **Media & Video** — Smooths out video playback and scrubbing with sequential read-ahead.
   - **Custom** — Fine-tune everything or pin/exclude specific folders and file types.
-- **Zero background performance tax:** The desktop dashboard only runs when you open it. Closing the window shuts down the interface completely so your graphics card and games are never affected.
-- **Free & Open Source (GPLv3):** No subscriptions, no ads, and no hidden drivers.
+- **Easy tray icon & built-in updates:** A tiny system-tray icon shows cache status at a glance, the dashboard checks for and installs updates right inside the app, and closing the window shuts down the UI completely so your GPU and games are never affected.
+- **Free & Open Source (GPLv3):** No subscriptions, no ads, and no hidden kernel drivers.
 
 ---
 
@@ -56,6 +57,7 @@ When running in production (`openwincache-svc --service`), you no longer need to
 
 Other built-in commands:
 - `cargo test-all` — Runs all automated tests, loopback iSCSI checks, speed benchmarks, and crash-recovery verification.
+- `cargo run --release -p openwincache-cli -- perf-bench` — Runs the engine, unbuffered IOCP `CacheFileStore`, loopback iSCSI, and sustained Write-Back throughput & shutdown benchmark suite.
 - `cargo dist` — Builds the final standalone `.exe` binaries in `target\release\`.
 - `cargo installer` — Builds release binaries and packages a Windows Setup wizard (`target\installer\OpenWinCache-<version>-x64-Setup.exe`) using [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`), including automatic Windows Service setup, seamless upgrades, and safe HDD restoration on uninstall.
 - `cargo app` — *(Admin / VM testing only)* Builds and runs the real Windows Service + UI end-user workflow (starting in the Setup Wizard, or pass `-- --physical-disk <N> --cache-file <path>` to pre-configure), then stops & deletes the service and brings the disk back Online when you close the window.

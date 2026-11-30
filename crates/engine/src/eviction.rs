@@ -1,5 +1,6 @@
 //! Sharded S3-FIFO read-cache index with probation (small) queue, main queue and ghost list.
 
+use crate::aligned::AlignedBuffer;
 use crate::superblock::{INDEX_ENTRY_BYTES, INDEX_HEADER_BYTES};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -505,23 +506,27 @@ impl S3FifoCache {
     }
 
     /// Serializes all resident entries in FIFO order (`small` then `main`) into a 4 KiB-aligned
-    /// buffer suitable for direct unbuffered SSD persistence.
+    /// `AlignedBuffer` suitable for zero-copy direct unbuffered SSD persistence.
     ///
     /// Returns `(aligned_bytes, crc32c, entry_count)`.
-    pub fn serialize_index(&self, generation: u64) -> (Vec<u8>, u32, usize) {
+    pub fn serialize_index_aligned(&self, generation: u64) -> (AlignedBuffer, u32, usize) {
         let st = self.state.lock();
-        let cap_entries = st.small_count.saturating_add(st.main_count).min(self.total_slots);
-        let mut raw = Vec::with_capacity(
-            INDEX_HEADER_BYTES as usize + cap_entries * INDEX_ENTRY_BYTES as usize,
-        );
-        raw.resize(INDEX_HEADER_BYTES as usize, 0);
+        let max_entries = st.small_count.saturating_add(st.main_count).min(self.total_slots);
+        let max_len = (INDEX_HEADER_BYTES as usize + max_entries * INDEX_ENTRY_BYTES as usize)
+            .div_ceil(4096)
+            * 4096;
+        let mut raw = AlignedBuffer::new(max_len);
 
         let mut count = 0usize;
         let mut small_written = 0usize;
         let mut main_written = 0usize;
+        let mut pos = INDEX_HEADER_BYTES as usize;
 
         let mut emit = |q: &VecDeque<(u64, u64)>, q_id: u8, counter: &mut usize| {
             for &(b, t) in q {
+                if count >= max_entries {
+                    break;
+                }
                 let g = self.shards[shard_of(b)].read();
                 let Some(e) = g.get(&b) else { continue };
                 if e.ticket != t || e.queue.load(Ordering::Relaxed) != q_id {
@@ -533,10 +538,11 @@ impl S3FifoCache {
                     | ((e.pinned as u32) << 1)
                     | ((freq & 0x3) << 2)
                     | ((pin_cr & 0x3) << 4);
-                raw.extend_from_slice(&b.to_le_bytes());
-                raw.extend_from_slice(&e.slot.to_le_bytes());
-                raw.extend_from_slice(&e.content_crc.to_le_bytes());
-                raw.extend_from_slice(&meta.to_le_bytes());
+                raw[pos..pos + 8].copy_from_slice(&b.to_le_bytes());
+                raw[pos + 8..pos + 12].copy_from_slice(&e.slot.to_le_bytes());
+                raw[pos + 12..pos + 16].copy_from_slice(&e.content_crc.to_le_bytes());
+                raw[pos + 16..pos + 20].copy_from_slice(&meta.to_le_bytes());
+                pos += INDEX_ENTRY_BYTES as usize;
                 count += 1;
                 *counter += 1;
             }
@@ -556,12 +562,25 @@ impl S3FifoCache {
         raw[40..48].copy_from_slice(&(main_written as u64).to_le_bytes());
 
         let mut crc = crc32c::crc32c(&raw[0..60]);
-        crc = crc32c::crc32c_append(crc, &raw[INDEX_HEADER_BYTES as usize..]);
+        crc = crc32c::crc32c_append(crc, &raw[INDEX_HEADER_BYTES as usize..pos]);
         raw[60..64].copy_from_slice(&crc.to_le_bytes());
 
-        let aligned_len = raw.len().div_ceil(4096) * 4096;
-        raw.resize(aligned_len, 0);
+        let aligned_len = pos.div_ceil(4096) * 4096;
+        if aligned_len < raw.len() {
+            let mut trimmed = AlignedBuffer::new(aligned_len);
+            trimmed[..pos].copy_from_slice(&raw[..pos]);
+            return (trimmed, crc, count);
+        }
         (raw, crc, count)
+    }
+
+    /// Serializes all resident entries in FIFO order (`small` then `main`) into a 4 KiB-aligned
+    /// `Vec<u8>` buffer.
+    ///
+    /// Returns `(aligned_bytes, crc32c, entry_count)`.
+    pub fn serialize_index(&self, generation: u64) -> (Vec<u8>, u32, usize) {
+        let (buf, crc, count) = self.serialize_index_aligned(generation);
+        (buf.to_vec(), crc, count)
     }
 
     /// Reconstructs an `S3FifoCache` from a previously serialized index buffer.
