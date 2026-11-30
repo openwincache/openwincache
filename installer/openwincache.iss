@@ -89,6 +89,9 @@ const
 
 var
   BusyPage: TOutputProgressWizardPage;
+  UpgradeStoppedOffline: Boolean;
+  ServiceStartedPostInstall: Boolean;
+  ExtractedCliExe: string;
 
 function ScExe(): string;
 begin
@@ -130,11 +133,18 @@ begin
 end;
 
 { Runs `openwincache-cli.exe service stop`, which stops the service through the SCM and waits for
-  STOPPED (pending writes are flushed by the service's own stop path). Exit codes: 0 stopped or
-  not installed, 2 timed out, anything else = error. }
-function StopServiceWithCli(const CliExe: string): Integer;
+  STOPPED (pending writes are flushed by the service's own stop path). When KeepOffline is True
+  (in-place upgrade), signals the service to keep the target HDD offline across the brief binary
+  swap so the warm persistent cache reloads instantaneously without bouncing the drive Online.
+  Exit codes: 0 stopped or not installed, 2 timed out, anything else = error. }
+function StopServiceWithCli(const CliExe: string; KeepOffline: Boolean): Integer;
+var
+  Args: string;
 begin
-  if not Exec(CliExe, 'service stop --timeout ' + STOP_TIMEOUT_SECS, '', SW_HIDE, ewWaitUntilTerminated, Result) then
+  Args := 'service stop --timeout ' + STOP_TIMEOUT_SECS;
+  if KeepOffline then
+    Args := Args + ' --keep-offline';
+  if not Exec(CliExe, Args, '', SW_HIDE, ewWaitUntilTerminated, Result) then
     Result := -1;
 end;
 
@@ -186,7 +196,9 @@ begin
     PinServiceStopped();
     ExtractTemporaryFile('openwincache-cli.exe');
     CliExe := ExpandConstant('{tmp}\openwincache-cli.exe');
-    Code := StopServiceWithCli(CliExe);
+    ExtractedCliExe := CliExe;
+    UpgradeStoppedOffline := True;
+    Code := StopServiceWithCli(CliExe, True);
     CloseDesktopApps(True);
     if Code = 2 then
       Result := 'The OpenWinCache service is still saving pending writes to your hard drive. ' +
@@ -228,6 +240,29 @@ begin
   RunHidden(ScExe(), 'sdset "' + SVC_NAME + '" "' + SVC_SDDL + '"', Code);
   { Returns once the service process is up; startup itself continues in the background. }
   RunHidden(ScExe(), 'start "' + SVC_NAME + '"', Code);
+  ServiceStartedPostInstall := True;
+end;
+
+{ Safety net: if an in-place upgrade stopped the service with --keep-offline and then failed or
+  aborted before post-install restarted it, restart the service (or restore the HDD Online) so
+  the user's drive is never left stranded offline. }
+procedure DeinitializeSetup();
+var
+  Code: Integer;
+begin
+  if UpgradeStoppedOffline and (not ServiceStartedPostInstall) then
+  begin
+    if ServiceExists(SVC_NAME) then
+    begin
+      RunHidden(ScExe(), 'config "' + SVC_NAME + '" start= auto', Code);
+      RunHidden(ScExe(), 'failure "' + SVC_NAME + '" reset= 86400 actions= restart/2000/restart/5000/restart/10000', Code);
+      RunHidden(ScExe(), 'start "' + SVC_NAME + '"', Code);
+      if Code = 0 then
+        Exit;
+    end;
+    if (ExtractedCliExe <> '') and FileExists(ExtractedCliExe) then
+      RunHidden(ExtractedCliExe, 'recover --from-config --confirm-physical-disk', Code);
+  end;
 end;
 
 { The tray runs as the signed-in (unelevated) user and owns the per-user autostart setting. }
@@ -286,7 +321,7 @@ begin
 
       { 2. Stop the service cleanly and wait until STOPPED before removing it. }
       if FileExists(CliExe) then
-        StopServiceWithCli(CliExe)
+        StopServiceWithCli(CliExe, False)
       else
         RunHidden(ScExe(), 'stop "' + SVC_NAME + '"', Code);
       RunHidden(ScExe(), 'delete "' + SVC_NAME + '"', Code);

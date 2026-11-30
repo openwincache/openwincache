@@ -26,12 +26,18 @@ pub fn load_config(path: &Path) -> Result<Option<SetupConfig>> {
 }
 
 /// Atomically writes `SetupConfig` to `path` via a sibling temp file + rename.
+/// Skips disk I/O if the existing file already matches the serialized config byte-for-byte.
 pub fn save_config(path: &Path, cfg: &SetupConfig) -> Result<()> {
+    let json = serde_json::to_string_pretty(cfg)?;
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == json {
+            return Ok(());
+        }
+    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create config dir {}", parent.display()))?;
     }
-    let json = serde_json::to_string_pretty(cfg)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json)
         .with_context(|| format!("failed to write temp config {}", tmp.display()))?;

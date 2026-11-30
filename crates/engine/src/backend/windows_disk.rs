@@ -7,6 +7,7 @@
 
 use crate::backend::iocp::{wide, AlignedIo, IocpFile, OpenOptions};
 use crate::engine::compute_hdd_fingerprint;
+use crate::rules::{query_usn_journal_handle, UsnState};
 use crate::traits::{BlockDevice, CacheStore};
 use openwincache_protocol::{
     DiskInfo, PartitionInfo, SetupConfig, VolumeInfo, OPENCACHE_GPT_TYPE_GUID,
@@ -779,6 +780,30 @@ pub fn flush_volume(letter: &str) -> io::Result<()> {
     }
     let h = OwnedHandle(open_rw_meta(&format!(r"\\.\{l}"))?);
     unsafe { FlushFileBuffers(h.0) }.map_err(werr)
+}
+
+/// Flushes a mounted volume, attempts a best-effort `FSCTL_LOCK_VOLUME`, captures its NTFS USN
+/// journal position *while locked* (preventing races between USN capture and iSCSI logout), and
+/// cleanly dismounts the volume (`FSCTL_DISMOUNT_VOLUME`) if locked before releasing the handle
+/// so `LogoutIScsiTarget` succeeds cleanly without surprise-removal `$LogFile` replay.
+///
+/// Volume operations never touch a `PhysicalDrive` directly.
+pub fn flush_dismount_and_query_usn(
+    letter: &str,
+    query_usn: bool,
+) -> io::Result<(bool, Option<io::Result<UsnState>>)> {
+    let l = letter.trim().trim_end_matches('\\');
+    if l.len() != 2 || !l.ends_with(':') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad drive letter {letter:?}")));
+    }
+    let h = OwnedHandle(open_rw_meta(&format!(r"\\.\{l}"))?);
+    unsafe { FlushFileBuffers(h.0) }.map_err(werr)?;
+    let locked = ioctl(h.0, FSCTL_LOCK_VOLUME, None, &mut []).is_ok();
+    let usn = if query_usn { Some(query_usn_journal_handle(h.0)) } else { None };
+    if locked {
+        let _ = ioctl(h.0, FSCTL_DISMOUNT_VOLUME, None, &mut []);
+    }
+    Ok((locked, usn))
 }
 
 fn open_rw_meta(path: &str) -> io::Result<HANDLE> {

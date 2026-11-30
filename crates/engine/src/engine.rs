@@ -90,6 +90,50 @@ pub fn store_has_dirty_journal(ssd: Arc<dyn CacheStore>) -> io::Result<bool> {
     Ok(j.has_dirty())
 }
 
+/// Returns the up to 4 byte offsets (each 4 KiB wide) sampled by [`compute_hdd_state_hash`].
+fn hdd_state_sample_offsets(cap: u64) -> ([u64; 4], usize) {
+    let mut sample_offsets = [0u64; 4];
+    let mut n = 0usize;
+    if cap >= 4096 {
+        sample_offsets[n] = 0;
+        n += 1;
+    }
+    if cap >= 8192 {
+        sample_offsets[n] = 4096;
+        n += 1;
+    }
+    if cap >= 2 * 1024 * 1024 {
+        sample_offsets[n] = 1024 * 1024;
+        n += 1;
+    }
+    if cap >= 16 * 1024 {
+        let tail = (cap / 4096).saturating_sub(1) * 4096;
+        if sample_offsets[..n].iter().all(|&o| o != tail) {
+            sample_offsets[n] = tail;
+            n += 1;
+        }
+    }
+    (sample_offsets, n)
+}
+
+/// Returns `true` if the byte range `[offset, offset + len)` overlaps any 4 KiB region sampled
+/// by [`compute_hdd_state_hash`]. Used to avoid unnecessary full-platter HDD seeks when writes
+/// only touch normal file data far from partition/VBR/GPT headers.
+fn overlaps_hdd_state_samples(cap: u64, offset: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = offset.saturating_add(len);
+    let (offsets, n) = hdd_state_sample_offsets(cap);
+    for &s in &offsets[..n] {
+        let s_end = s.saturating_add(4096);
+        if offset < s_end && end > s {
+            return true;
+        }
+    }
+    false
+}
+
 /// Computes a fast, deterministic 64-bit state hash of key metadata regions on `hdd`
 /// (MBR/protective MBR, GPT header, standard 1 MiB partition VBR, and backup GPT header).
 ///
@@ -106,35 +150,27 @@ pub fn compute_hdd_state_hash(hdd: &dyn BlockDevice) -> io::Result<u64> {
     };
     feed(&mut h, &cap.to_le_bytes());
 
-    let mut sample_offsets: [Option<u64>; 4] = [None; 4];
-    let mut n = 0usize;
-    if cap >= 4096 {
-        sample_offsets[n] = Some(0);
-        n += 1;
-    }
-    if cap >= 8192 {
-        sample_offsets[n] = Some(4096);
-        n += 1;
-    }
-    if cap >= 2 * 1024 * 1024 {
-        sample_offsets[n] = Some(1024 * 1024);
-        n += 1;
-    }
-    if cap >= 16 * 1024 {
-        let tail = (cap / 4096).saturating_sub(1) * 4096;
-        if sample_offsets[..n].iter().all(|&o| o != Some(tail)) {
-            sample_offsets[n] = Some(tail);
-            n += 1;
-        }
-    }
-
+    let (sample_offsets, n) = hdd_state_sample_offsets(cap);
     let mut buf = AlignedBuffer::new(4096);
-    for off in sample_offsets[..n].iter().flatten() {
-        hdd.read_at(*off, &mut buf)?;
+    for &off in &sample_offsets[..n] {
+        hdd.read_at(off, &mut buf)?;
         feed(&mut h, &off.to_le_bytes());
         feed(&mut h, &buf);
     }
     Ok(h.max(1))
+}
+
+/// Diagnostic outcome explaining why startup reloaded or discarded the persisted read-cache index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexReloadReason {
+    Reloaded,
+    FreshLayout,
+    NoPersistedIndex,
+    UncleanAfterWrite,
+    DirtyJournal,
+    HddStateChanged,
+    ExternalStateMismatch,
+    CorruptOrInvalidIndex,
 }
 
 #[derive(Clone, Debug)]
@@ -144,9 +180,15 @@ pub struct EngineConfig {
     pub policy: EnginePolicy,
     pub iscsi_endpoint: String,
     pub fg_idle_gap: Duration,
-    /// Optional OS-level external volume state token (e.g. NTFS USN journal hash) captured before
-    /// offlining the HDD. Must match the token persisted on shutdown to reload the read-cache index.
+    /// Optional OS-level external volume state token (e.g. NTFS USN journal hash or offline-reboot
+    /// sentinel) captured before offlining the HDD. Must match the token persisted on shutdown to
+    /// reload the read-cache index.
     pub external_state_token: u64,
+    /// Optional token stamped into the running superblock and periodic checkpoints once this engine
+    /// holds exclusive ownership of the offline HDD (e.g. `TOKEN_OFFLINE_REBOOT`), so a read-only
+    /// crash after a manual restart still reloads cleanly on the next boot. Defaults to
+    /// `external_state_token` when `None`.
+    pub running_state_token: Option<u64>,
     /// Interval between background read-cache index checkpoints (`Duration::ZERO` disables).
     pub checkpoint_interval: Duration,
 }
@@ -160,7 +202,8 @@ impl Default for EngineConfig {
             iscsi_endpoint: "127.0.0.1:3260".into(),
             fg_idle_gap: Duration::from_millis(15),
             external_state_token: 0,
-            checkpoint_interval: Duration::from_secs(300),
+            running_state_token: None,
+            checkpoint_interval: Duration::from_secs(1800),
         }
     }
 }
@@ -237,8 +280,10 @@ pub struct CacheEngine {
     ckpt_thread: Mutex<Option<JoinHandle<()>>>,
     ckpt_lock: Mutex<()>,
     index_dirty: AtomicBool,
+    index_mutations: AtomicU64,
     writes_since_checkpoint: AtomicBool,
     write_epoch: AtomicU64,
+    hdd_sample_epoch: AtomicU64,
     hdd_needs_flush: AtomicBool,
     cached_hdd_state: Mutex<(u64, u64)>,
     external_state_token: AtomicU64,
@@ -249,6 +294,7 @@ pub struct CacheEngine {
     started_at: Instant,
     was_clean_start: bool,
     was_index_reloaded: bool,
+    index_reload_reason: IndexReloadReason,
     shut_down: AtomicBool,
     pub iscsi_sessions: AtomicUsize,
 }
@@ -344,7 +390,7 @@ impl CacheEngine {
             other => other,
         };
 
-        let (mut sb, was_clean_start, journal, sketch, read_cache, was_index_reloaded) = match loaded {
+        let (mut sb, was_clean_start, journal, sketch, read_cache, was_index_reloaded, index_reload_reason) = match loaded {
             Some(old)
                 if old.version == SB_VERSION
                     && old.block_size as u64 == block_size
@@ -373,16 +419,22 @@ impl CacheEngine {
                 let crash_or_clean_ok = clean || (old.index_flags & IDX_FLAG_CRASH_SAFE) != 0;
                 let hdd_unchanged = old.hdd_state_hash != 0 && old.hdd_state_hash == cur_hdd_state;
                 let ext_token_ok = cfg.external_state_token == old.external_state_token;
-                let can_reload = index_valid
-                    && crash_or_clean_ok
-                    && hdd_unchanged
-                    && ext_token_ok
-                    && !journal.has_dirty()
-                    && old.index_entries > 0
-                    && old.index_active_slot <= 1
-                    && old.index_size >= 8192;
+                let journal_dirty = journal.has_dirty();
+                let reject_reason = if !index_valid || old.index_entries == 0 || old.index_active_slot > 1 || old.index_size < 8192 {
+                    Some(IndexReloadReason::NoPersistedIndex)
+                } else if journal_dirty {
+                    Some(IndexReloadReason::DirtyJournal)
+                } else if !crash_or_clean_ok {
+                    Some(IndexReloadReason::UncleanAfterWrite)
+                } else if !hdd_unchanged {
+                    Some(IndexReloadReason::HddStateChanged)
+                } else if !ext_token_ok {
+                    Some(IndexReloadReason::ExternalStateMismatch)
+                } else {
+                    None
+                };
 
-                let restored = if can_reload {
+                let restored = if reject_reason.is_none() {
                     let need = (INDEX_HEADER_BYTES
                         .saturating_add(old.index_entries.saturating_mul(INDEX_ENTRY_BYTES)))
                     .div_ceil(4096)
@@ -409,8 +461,9 @@ impl CacheEngine {
                 };
 
                 match restored {
-                    Some(rc) => (old, clean, journal, sketch, Arc::new(rc), true),
+                    Some(rc) => (old, clean, journal, sketch, Arc::new(rc), true, IndexReloadReason::Reloaded),
                     None => {
+                        let reason = reject_reason.unwrap_or(IndexReloadReason::CorruptOrInvalidIndex);
                         let mut sb_cold = old;
                         sb_cold.index_flags = 0;
                         sb_cold.index_active_slot = IDX_SLOT_NONE;
@@ -420,7 +473,7 @@ impl CacheEngine {
                             sb_cold.total_read_slots as usize,
                             cfg.policy.probation_ratio_pct,
                         ));
-                        (sb_cold, clean, journal, sketch, rc, false)
+                        (sb_cold, clean, journal, sketch, rc, false, reason)
                     }
                 }
             }
@@ -441,20 +494,22 @@ impl CacheEngine {
                     fresh.total_read_slots as usize,
                     cfg.policy.probation_ratio_pct,
                 ));
-                (fresh, false, journal, template_sketch, rc, false)
+                (fresh, false, journal, template_sketch, rc, false, IndexReloadReason::FreshLayout)
             }
         };
 
         // Mark unclean while running (preserving valid crash-safe read index until the first write)
-        // and stamp HDD identity + state hash.
+        // and stamp HDD identity + running offline token so a read-only crash after a manual restart
+        // still reloads cleanly on the next boot.
+        let active_token = cfg.running_state_token.unwrap_or(cfg.external_state_token);
         sb.flags = if cfg.cache_mode == CacheMode::WriteBack { FLAG_WRITE_BACK } else { 0 };
         if hdd_fp != 0 {
             sb.hdd_fingerprint = hdd_fp;
         }
         sb.hdd_capacity = hdd_cap;
+        sb.external_state_token = active_token;
         if !was_index_reloaded {
             sb.hdd_state_hash = cur_hdd_state;
-            sb.external_state_token = cfg.external_state_token;
         }
         sb_mgr.write(&mut sb)?;
         let journal = Arc::new(journal);
@@ -539,17 +594,20 @@ impl CacheEngine {
             ckpt_thread: Mutex::new(None),
             ckpt_lock: Mutex::new(()),
             index_dirty: AtomicBool::new(false),
+            index_mutations: AtomicU64::new(0),
             writes_since_checkpoint: AtomicBool::new(!was_index_reloaded),
             write_epoch: AtomicU64::new(0),
+            hdd_sample_epoch: AtomicU64::new(0),
             hdd_needs_flush: AtomicBool::new(false),
             cached_hdd_state: Mutex::new((0, cur_hdd_state)),
-            external_state_token: AtomicU64::new(cfg.external_state_token),
+            external_state_token: AtomicU64::new(active_token),
             policy_decay_gb: AtomicU64::new(cfg.policy.decay_interval_gb),
             policy_readahead: AtomicU32::new(cfg.policy.readahead_blocks),
             telemetry: TelemetryCounters::default(),
             started_at: Instant::now(),
             was_clean_start,
             was_index_reloaded,
+            index_reload_reason,
             shut_down: AtomicBool::new(false),
             iscsi_sessions: AtomicUsize::new(0),
         });
@@ -575,6 +633,10 @@ impl CacheEngine {
             let eng_ckpt = Arc::downgrade(&engine);
             let interval = cfg.checkpoint_interval;
             let ct = std::thread::Builder::new().name("owc-ckpt".into()).spawn(move || {
+                // Minimum block churn (~32 MiB @ 64 KiB blocks) before rewriting the full
+                // multi-MB read-cache index during steady-state operation, minimizing SSD wear.
+                const MIN_PERIODIC_MUTATIONS: u64 = 512;
+                let mut last_seen_write_epoch = 0u64;
                 loop {
                     {
                         let mut stop = ckpt_wake.0.lock();
@@ -590,7 +652,17 @@ impl CacheEngine {
                     if eng.shut_down.load(Ordering::SeqCst) {
                         break;
                     }
+                    let cur_write_epoch = eng.write_epoch.load(Ordering::Relaxed);
+                    let writes_idle = cur_write_epoch == last_seen_write_epoch;
+                    last_seen_write_epoch = cur_write_epoch;
+                    let resident = eng.read_cache.resident_blocks();
+                    let mutations = eng.index_mutations.load(Ordering::Relaxed);
+                    let restore_crash_safety = eng.writes_since_checkpoint.load(Ordering::Acquire)
+                        && writes_idle
+                        && resident >= 64;
                     if eng.index_dirty.load(Ordering::Relaxed)
+                        && resident > 0
+                        && (mutations >= MIN_PERIODIC_MUTATIONS || restore_crash_safety)
                         && !eng.journal.has_dirty()
                         && eng.flusher_ctx.fg_reads_in_flight.load(Ordering::Relaxed) == 0
                     {
@@ -620,6 +692,10 @@ impl CacheEngine {
     pub fn was_index_reloaded(&self) -> bool {
         self.was_index_reloaded
     }
+    /// Diagnostic reason why startup reloaded or discarded the persisted read-cache index.
+    pub fn index_reload_reason(&self) -> IndexReloadReason {
+        self.index_reload_reason
+    }
     /// Sets the OS-level volume state token (e.g., NTFS USN journal hash) to persist on the next
     /// checkpoint or clean shutdown.
     pub fn set_external_state_token(&self, token: u64) {
@@ -629,8 +705,11 @@ impl CacheEngine {
     /// Clears `IDX_FLAG_CRASH_SAFE` in the superblock before the very first write/unmap after a
     /// checkpoint so a sudden crash mid-interval can never reload pre-write cached blocks.
     /// Fast path is a single Acquire load (`O(1)`, zero locks, zero I/O on subsequent writes).
-    fn fence_persisted_index_for_write(&self) -> io::Result<()> {
+    fn fence_persisted_index_for_write(&self, touches_hdd_sample: bool) -> io::Result<()> {
         self.write_epoch.fetch_add(1, Ordering::SeqCst);
+        if touches_hdd_sample {
+            self.hdd_sample_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.index_dirty.store(true, Ordering::Relaxed);
         if self.writes_since_checkpoint.load(Ordering::Acquire) {
             return Ok(());
@@ -644,10 +723,10 @@ impl CacheEngine {
         Ok(())
     }
 
-    /// Returns the HDD metadata state hash, avoiding a full-platter seek if no writes have
-    /// occurred since the hash was last computed while the engine exclusively owned the HDD.
+    /// Returns the HDD metadata state hash, avoiding full-platter HDD seeks whenever no write or
+    /// unmap touched the 4 sampled 4 KiB header/VBR/tail regions.
     fn current_hdd_state_hash(&self) -> io::Result<u64> {
-        let ep = self.write_epoch.load(Ordering::SeqCst);
+        let ep = self.hdd_sample_epoch.load(Ordering::SeqCst);
         {
             let g = self.cached_hdd_state.lock();
             if g.0 == ep && g.1 != 0 {
@@ -655,7 +734,10 @@ impl CacheEngine {
             }
         }
         let h = compute_hdd_state_hash(self.hdd.as_ref())?;
-        *self.cached_hdd_state.lock() = (ep, h);
+        let mut g = self.cached_hdd_state.lock();
+        if self.hdd_sample_epoch.load(Ordering::SeqCst) == ep {
+            *g = (ep, h);
+        }
         Ok(h)
     }
 
@@ -704,6 +786,7 @@ impl CacheEngine {
 
         self.writes_since_checkpoint.store(false, Ordering::Release);
         self.index_dirty.store(false, Ordering::Relaxed);
+        self.index_mutations.store(0, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -833,6 +916,7 @@ impl CacheEngine {
         });
         if committed {
             self.index_dirty.store(true, Ordering::Relaxed);
+            self.index_mutations.fetch_add(1, Ordering::Relaxed);
             self.telemetry.promotions.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
@@ -1201,10 +1285,11 @@ impl CacheEngine {
         if data.is_empty() {
             return Ok(());
         }
-        if offset.checked_add(data.len() as u64).map_or(true, |e| e > self.hdd.capacity_bytes()) {
+        let cap = self.hdd.capacity_bytes();
+        if offset.checked_add(data.len() as u64).map_or(true, |e| e > cap) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "write beyond disk capacity"));
         }
-        self.fence_persisted_index_for_write()?;
+        self.fence_persisted_index_for_write(overlaps_hdd_state_samples(cap, offset, data.len() as u64))?;
         let b0 = offset / self.block_size;
         let b1 = (offset + data.len() as u64 - 1) / self.block_size;
 
@@ -1214,6 +1299,7 @@ impl CacheEngine {
                 for b in b0..=b1 {
                     self.bump_version(b);
                     if self.read_cache.invalidate(b) {
+                        self.index_mutations.fetch_add(1, Ordering::Relaxed);
                         self.telemetry.write_hits.fetch_add(1, Ordering::Relaxed);
                     } else {
                         self.telemetry.write_misses.fetch_add(1, Ordering::Relaxed);
@@ -1232,7 +1318,9 @@ impl CacheEngine {
                 // Re-invalidate after write in case a promotion raced past version check.
                 for b in b0..=b1 {
                     self.bump_version(b);
-                    self.read_cache.invalidate(b);
+                    if self.read_cache.invalidate(b) {
+                        self.index_mutations.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Ok(())
             }
@@ -1298,7 +1386,9 @@ impl CacheEngine {
                 self.telemetry.write_hits.fetch_add(1, Ordering::Relaxed);
                 for b in b0..=b1 {
                     self.bump_version(b);
-                    self.read_cache.invalidate(b);
+                    if self.read_cache.invalidate(b) {
+                        self.index_mutations.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 if fua {
                     let t0 = Instant::now();
@@ -1331,7 +1421,10 @@ impl CacheEngine {
         if valid.is_empty() {
             return Ok(0);
         }
-        self.fence_persisted_index_for_write()?;
+        let touches_sample = valid
+            .iter()
+            .any(|&(off, len)| overlaps_hdd_state_samples(cap, off, len));
+        self.fence_persisted_index_for_write(touches_sample)?;
 
         // Discard pending dirty journal overlays first so the flusher skips writing freed blocks.
         let discarded = self.journal.discard_ranges(&valid);
@@ -1354,7 +1447,10 @@ impl CacheEngine {
                     self.bump_version(b);
                 }
             }
-            self.read_cache.invalidate_range(b0, b1, |b| self.bump_version(b));
+            let invalidated = self.read_cache.invalidate_range(b0, b1, |b| self.bump_version(b));
+            if invalidated > 0 {
+                self.index_mutations.fetch_add(invalidated as u64, Ordering::Relaxed);
+            }
         }
 
         // Wake the flusher if we discarded dirty overlays so it can promptly reclaim journal ring
@@ -1443,6 +1539,7 @@ impl CacheEngine {
         self.read_cache.clear();
         self.journal.reset_empty();
         self.index_dirty.store(false, Ordering::Relaxed);
+        self.index_mutations.store(0, Ordering::Relaxed);
         self.writes_since_checkpoint.store(true, Ordering::Release);
         let mut sb = self.flusher_ctx.sb_state.lock();
         sb.journal_head = self.journal.head_l();
@@ -1973,6 +2070,7 @@ impl CacheEngine {
                 });
                 if committed {
                     self.index_dirty.store(true, Ordering::Relaxed);
+                    self.index_mutations.fetch_add(1, Ordering::Relaxed);
                     self.telemetry.promotions.fetch_add(1, Ordering::Relaxed);
                     blocks_warmed += 1;
                     if evicted {
@@ -2013,8 +2111,13 @@ impl CacheEngine {
     }
 
     pub fn pause_flusher(&self, paused: bool) {
-        self.flusher_ctx.paused.store(paused, Ordering::Relaxed);
-        if !paused {
+        let effective = if paused {
+            true
+        } else {
+            *self.cache_mode.read() != CacheMode::WriteBack
+        };
+        self.flusher_ctx.paused.store(effective, Ordering::Relaxed);
+        if !effective {
             self.flusher_ctx.notify_flusher();
         }
     }
@@ -2091,15 +2194,20 @@ impl CacheEngine {
         }
         self.flush_all_dirty()?;
 
-        // Persist frequency sketch into a 4 KiB-aligned buffer (zero bounce copy).
+        // Persist frequency sketch into a 4 KiB-aligned buffer (zero bounce copy), skipping
+        // the up-to-512 KiB write entirely on idle restarts when the on-disk sketch is unchanged.
         let mut need_ssd_flush = false;
-        let sk_bytes = self.sketch.to_bytes();
-        let aligned = sk_bytes.len().div_ceil(4096) * 4096;
-        if aligned as u64 <= self.flusher_ctx.sb_state.lock().sketch_size {
-            let mut padded = AlignedBuffer::new(aligned);
-            padded[..sk_bytes.len()].copy_from_slice(&sk_bytes);
-            self.ssd.write_at(self.sketch_offset, &padded)?;
-            need_ssd_flush = true;
+        let total_reads = self.telemetry.read_hits.load(Ordering::Relaxed)
+            + self.telemetry.read_misses.load(Ordering::Relaxed);
+        if !self.was_clean_start || total_reads > 0 {
+            let sk_bytes = self.sketch.to_bytes();
+            let aligned = sk_bytes.len().div_ceil(4096) * 4096;
+            if aligned as u64 <= self.flusher_ctx.sb_state.lock().sketch_size {
+                let mut padded = AlignedBuffer::new(aligned);
+                padded[..sk_bytes.len()].copy_from_slice(&sk_bytes);
+                self.ssd.write_at(self.sketch_offset, &padded)?;
+                need_ssd_flush = true;
+            }
         }
 
         // Persist read-cache index to the inactive A/B half before committing FLAG_CLEAN_SHUTDOWN,

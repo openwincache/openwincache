@@ -13,5 +13,5 @@ pub mod sketch;
 pub mod superblock;
 pub mod traits;
 
-pub use engine::{CacheEngine, EngineConfig};
+pub use engine::{CacheEngine, EngineConfig, IndexReloadReason};
 pub use traits::{BlockDevice, CacheStore};

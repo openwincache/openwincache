@@ -230,6 +230,9 @@ impl FlusherContext {
 
             // Invalidate read-cache blocks covered by the flushed writes.
             for item in &batch.items {
+                if item.data.is_empty() {
+                    continue;
+                }
                 let b0 = item.hdd_offset / self.block_size;
                 let b1 = (item.hdd_offset + item.data.len() as u64 - 1) / self.block_size;
                 for b in b0..=b1 {
@@ -261,6 +264,9 @@ impl FlusherContext {
         if write_to_read && !raw_hits.is_empty() {
             let mut promo_blocks: Vec<u64> = Vec::with_capacity(raw_hits.len());
             for (off, len) in raw_hits {
+                if len == 0 {
+                    continue;
+                }
                 let b0 = off / self.block_size;
                 let b1 = (off + len as u64 - 1) / self.block_size;
                 for b in b0..=b1 {
@@ -340,7 +346,7 @@ impl TrickleFlusher {
                 if !stop.load(Ordering::SeqCst)
                     && (ctx.paused.load(Ordering::Relaxed) || !ctx.journal.has_dirty())
                 {
-                    ctx.wake.1.wait_for(&mut g, Duration::from_millis(25));
+                    ctx.wake.1.wait_for(&mut g, Duration::from_millis(500));
                 }
                 ctx.flusher_sleeping.store(false, Ordering::Release);
                 continue;

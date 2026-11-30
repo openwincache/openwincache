@@ -138,6 +138,10 @@ enum Cmd {
         /// Seconds to wait for the service to reach the requested state
         #[arg(long, default_value_t = 180)]
         timeout: u64,
+        /// Keep the target physical HDD offline across `stop` (used by in-place upgrades so the
+        /// warm read cache reloads instantaneously without bouncing the drive Online/Offline)
+        #[arg(long)]
+        keep_offline: bool,
     },
     /// End-to-end RFC 3720 loopback iSCSI verification (Discovery + Login + SCSI R/W/FUA/Sync)
     IscsiTest {
@@ -259,7 +263,12 @@ fn print_telemetry(t: &openwincache_protocol::TelemetrySnapshot) {
 
 /// Exit codes: 0 = requested state reached, 1 = error, 2 = timed out, 3 = service not installed
 /// (`status` exits 0 whenever the query itself succeeds). Used by the installer.
-fn run_service_action(action: ServiceAction, timeout: Duration) -> Result<()> {
+fn run_service_action(
+    action: ServiceAction,
+    timeout: Duration,
+    keep_offline: bool,
+    pipe: &str,
+) -> Result<()> {
     use openwincache_protocol::svcctl::{self, ServiceState, SERVICE_NAME};
     let state = svcctl::query(SERVICE_NAME)?;
     match action {
@@ -288,6 +297,11 @@ fn run_service_action(action: ServiceAction, timeout: Duration) -> Result<()> {
             if state == ServiceState::NotInstalled {
                 println!("{SERVICE_NAME}: not installed");
                 return Ok(());
+            }
+            if keep_offline && state == ServiceState::Running {
+                // Best-effort hint for in-place upgrades; ignored gracefully when upgrading from
+                // older service builds that predate `PrepareForUpgrade`.
+                let _ = pipe::request(pipe, &IpcRequest::PrepareForUpgrade, Duration::from_secs(2));
             }
             let st = svcctl::stop_and_wait(SERVICE_NAME, timeout)?;
             println!("{SERVICE_NAME}: {}", st.label());
@@ -512,7 +526,9 @@ fn main() -> Result<()> {
                 println!("{m}");
             }
         }
-        Cmd::Service { action, timeout } => run_service_action(action, Duration::from_secs(timeout))?,
+        Cmd::Service { action, timeout, keep_offline } => {
+            run_service_action(action, Duration::from_secs(timeout), keep_offline, &pipe)?;
+        }
         Cmd::IscsiTest { addr } => run_iscsi_test(addr)?,
         Cmd::Bench { addr, workload } => run_bench(addr, workload)?,
         Cmd::PerfBench => run_perf_bench()?,

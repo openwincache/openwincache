@@ -364,6 +364,10 @@ pub enum IpcRequest {
     FlushDirty,
     ResetCache,
     ResizeCache { new_size_bytes: u64 },
+    /// Tells the service that an in-place upgrade is about to stop and immediately restart it,
+    /// so the physical HDD should remain offline across the brief stop (preserving the warm cache
+    /// without bouncing the drive Online/Offline). Auto-expires if no stop follows.
+    PrepareForUpgrade,
     Shutdown,
 }
 
@@ -459,6 +463,7 @@ mod tests {
         assert!(!IpcRequest::ListVolumes.requires_admin());
         assert!(!IpcRequest::ListPartitions.requires_admin());
         assert!(IpcRequest::Shutdown.requires_admin());
+        assert!(IpcRequest::PrepareForUpgrade.requires_admin());
         assert!(IpcRequest::SetProfile(WorkloadProfile::Balanced).requires_admin());
         assert!(IpcRequest::ApplySetup(SetupConfig::default()).requires_admin());
         assert!(IpcRequest::DeactivateSetup.requires_admin());

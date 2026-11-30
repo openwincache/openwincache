@@ -89,6 +89,10 @@ pub fn build_handler(
                 }
             }
         }
+        IpcRequest::PrepareForUpgrade => {
+            runtime.prepare_for_upgrade();
+            IpcResponse::Ok("Prepared for in-place upgrade (target disk will remain offline across stop).".into())
+        }
         IpcRequest::Shutdown => {
             shutdown_flag.store(true, Ordering::SeqCst);
             IpcResponse::Ok("Shutting down.".into())
@@ -283,6 +287,12 @@ mod tests {
 
         // Extension rule is drive-agnostic -> Ok
         match handler(IpcRequest::AddRule(CacheRuleKind::ExcludeExtension("mkv".into()))) {
+            IpcResponse::Ok(_) => {}
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        // PrepareForUpgrade hint returns Ok
+        match handler(IpcRequest::PrepareForUpgrade) {
             IpcResponse::Ok(_) => {}
             other => panic!("expected Ok, got {other:?}"),
         }

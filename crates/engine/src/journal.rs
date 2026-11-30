@@ -275,7 +275,7 @@ impl WriteBackJournal {
             st.by_block.entry(b).or_default().push(seq);
         }
         st.dirty_bytes += len as u64;
-        self.has_overlays.store(true, Ordering::Release);
+        self.has_overlays.store(true, Ordering::SeqCst);
     }
 
     /// Crash recovery: rebuilds the overlay set by scanning forward from the persisted head.

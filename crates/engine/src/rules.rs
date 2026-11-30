@@ -856,30 +856,62 @@ pub fn query_file_extents(path: &Path, cluster: u64) -> io::Result<Vec<(u64, u64
     out.map(|_| result)
 }
 
+fn open_volume_read(path: &str) -> io::Result<HANDLE> {
+    let w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            0x8000_0000, // GENERIC_READ (required for volume-level FSCTLs such as FSCTL_QUERY_USN_JOURNAL)
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            HANDLE::default(),
+        )
+    }
+    .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsnState {
     pub journal_id: u64,
     pub next_usn: i64,
 }
 
-/// Queries the volume's NTFS USN change journal position; a changed `next_usn` means rules
-/// should be re-resolved with [`RuleEngine::refresh`].
-pub fn poll_usn_journal(volume_root: &str) -> io::Result<UsnState> {
-    let v = format!(r"\\.\{}", volume_root.trim_end_matches('\\'));
-    let h = open_attr(Path::new(&v))?;
+/// Queries the NTFS USN change journal on an already-open volume `HANDLE` (opened with at least
+/// `GENERIC_READ`).
+pub fn query_usn_journal_handle(h: HANDLE) -> io::Result<UsnState> {
     let mut out = [0u8; 80];
     let mut ret = 0u32;
     let r = unsafe {
-        DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, None, 0, Some(out.as_mut_ptr() as *mut c_void), out.len() as u32, Some(&mut ret), None)
+        DeviceIoControl(
+            h,
+            FSCTL_QUERY_USN_JOURNAL,
+            None,
+            0,
+            Some(out.as_mut_ptr() as *mut c_void),
+            out.len() as u32,
+            Some(&mut ret),
+            None,
+        )
     };
-    unsafe {
-        let _ = CloseHandle(h);
-    }
     r.map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
     Ok(UsnState {
         journal_id: u64::from_le_bytes(out[0..8].try_into().unwrap()),
         next_usn: i64::from_le_bytes(out[16..24].try_into().unwrap()),
     })
+}
+
+/// Queries the volume's NTFS USN change journal position; a changed `next_usn` means rules
+/// should be re-resolved with [`RuleEngine::refresh`].
+pub fn poll_usn_journal(volume_root: &str) -> io::Result<UsnState> {
+    let v = format!(r"\\.\{}", volume_root.trim_end_matches('\\'));
+    let h = open_volume_read(&v)?;
+    let res = query_usn_journal_handle(h);
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    res
 }
 
 #[cfg(test)]

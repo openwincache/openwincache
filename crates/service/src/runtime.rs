@@ -6,9 +6,10 @@ use openwincache_engine::backend::virtual_dev::{
     Backing, VirtualCacheConfig, VirtualCacheStore, VirtualDisk, VirtualDiskConfig,
 };
 use openwincache_engine::backend::windows_disk::{
-    check_cache_file_free_space, flush_volume, list_disk_volume_mounts, list_partitions, list_physical_disks,
-    list_volumes, match_target_hdd, physical_access_allowed, volume_partition_offset,
-    CacheFileStore, DedicatedPartitionStore, PhysicalDiskBackend, DEFAULT_MIN_FREE_BYTES,
+    check_cache_file_free_space, flush_dismount_and_query_usn, list_disk_volume_mounts,
+    list_partitions, list_physical_disks, list_volumes, match_target_hdd, physical_access_allowed,
+    volume_partition_offset, CacheFileStore, DedicatedPartitionStore, PhysicalDiskBackend,
+    DEFAULT_MIN_FREE_BYTES,
 };
 use openwincache_engine::iscsi::{IscsiTargetServer, DEFAULT_TARGET_IQN};
 use openwincache_engine::rules::{poll_usn_journal, UsnState};
@@ -73,6 +74,9 @@ pub struct ServiceRuntime {
     sandbox_defaults: SandboxDefaults,
     op_lock: Mutex<()>,
     state: Mutex<RuntimeState>,
+    /// Deadline until which an upcoming SCM stop keeps the physical HDD offline (set by
+    /// `IpcRequest::PrepareForUpgrade` right before an in-place upgrade stops the service).
+    upgrade_keep_offline_until: Mutex<Option<Instant>>,
 }
 
 impl ServiceRuntime {
@@ -93,7 +97,22 @@ impl ServiceRuntime {
                 config: None,
                 last_error: None,
             }),
+            upgrade_keep_offline_until: Mutex::new(None),
         })
+    }
+
+    /// Marks that an in-place software upgrade is about to stop and restart this service, so the
+    /// physical HDD stays offline across the brief stop (preserving the warm read cache without
+    /// bouncing the disk Online/Offline). Auto-expires after 10 minutes if no stop follows.
+    pub fn prepare_for_upgrade(&self) {
+        *self.upgrade_keep_offline_until.lock() = Some(Instant::now() + Duration::from_secs(600));
+    }
+
+    fn take_upgrade_keep_offline(&self) -> bool {
+        self.upgrade_keep_offline_until
+            .lock()
+            .take()
+            .is_some_and(|deadline| Instant::now() <= deadline)
     }
 
     pub fn mode(&self) -> ServiceMode {
@@ -151,20 +170,20 @@ impl ServiceRuntime {
             let _ = t.join();
         }
         if inst.ms_session.is_some() {
-            // Push anything Windows still caches for the cached drive(s) through the iSCSI disk
-            // into the engine BEFORE logout, so even a forced teardown (SCM stop / OS shutdown
-            // with files still open) never drops NTFS metadata that was only in RAM.
-            for letter in &cached_letters {
-                if let Err(e) = flush_volume(letter) {
-                    tracing::warn!(drive = %letter, error = %e, "volume flush before iSCSI logout failed");
-                }
-            }
+            // Flush and best-effort lock+dismount cached NTFS volumes BEFORE iSCSI logout so
+            // Windows never drops metadata still in RAM, logout succeeds cleanly without surprise
+            // removal, and (when bringing the HDD back Online) the USN token is captured atomically
+            // while the volume is locked and quiescent.
             if keep_hdd_offline {
+                for letter in &cached_letters {
+                    if let Err(e) = flush_dismount_and_query_usn(letter, false) {
+                        tracing::warn!(drive = %letter, error = %e, "volume flush before iSCSI logout failed");
+                    }
+                }
                 inst.engine.set_external_state_token(TOKEN_OFFLINE_REBOOT);
             } else {
-                // Disk will be brought back Online; capture NTFS USN journal position so the next
-                // start can safely reload the cache if no external writes occurred while stopped.
-                let token = compute_volumes_usn_token(&cached_letters).unwrap_or(TOKEN_UNKNOWN_ONLINE);
+                let token = flush_dismount_and_compute_usn_token(&cached_letters)
+                    .unwrap_or(TOKEN_UNKNOWN_ONLINE);
                 inst.engine.set_external_state_token(token);
             }
         }
@@ -204,7 +223,7 @@ impl ServiceRuntime {
             if keep_hdd_offline {
                 tracing::info!(
                     disk_num,
-                    "OS shutdown/reboot detected (PRESHUTDOWN); keeping physical HDD offline so persistent cache reloads cleanly on next boot"
+                    "keeping physical HDD offline across reboot/upgrade for instant persistent cache reload"
                 );
             } else if let Err(e) = recovery::restore_physical_hdd(disk_num) {
                 tracing::warn!(error = %e, disk_num, "failed to restore physical HDD Online");
@@ -435,7 +454,16 @@ impl ServiceRuntime {
 
         // Snapshot the HDD's mounted drive letters and partition offsets BEFORE taking it offline.
         let was_already_offline = matched.is_offline;
-        let pre_mounts = list_disk_volume_mounts(disk_num).unwrap_or_default();
+        let mut pre_mounts = list_disk_volume_mounts(disk_num).unwrap_or_default();
+        if !was_already_offline && pre_mounts.is_empty() && !cfg.target_drive_letters.is_empty() {
+            // Disk was brought Online very recently (e.g. quick Exit -> Relaunch); wait briefly
+            // for Windows MountMgr to finish mounting drive letters before querying USN state.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while pre_mounts.is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(150));
+                pre_mounts = list_disk_volume_mounts(disk_num).unwrap_or_default();
+            }
+        }
         let target_drives: Vec<String> = if !pre_mounts.is_empty() {
             pre_mounts.iter().map(|(l, _)| l.clone()).collect()
         } else {
@@ -447,10 +475,10 @@ impl ServiceRuntime {
         cfg.target_drive_letters = target_drives.clone();
 
         // Compute external volume state token BEFORE taking the HDD offline:
-        // - If already offline (normal OS reboot after PRESHUTDOWN): Windows never mounted the HDD,
-        //   so TOKEN_OFFLINE_REBOOT matches the shutdown token for instant 100% reload.
-        // - If Online (service was manually stopped): hash NTFS USN journal state across mounted
-        //   volumes; if untouched, cache reloads cleanly, otherwise non-matching token resets cold.
+        // - If already offline (OS reboot after PRESHUTDOWN or in-place upgrade): Windows never
+        //   mounted the HDD, so TOKEN_OFFLINE_REBOOT matches the shutdown token for 100% reload.
+        // - If Online (service was manually stopped via Exit): hash NTFS USN journal state across
+        //   mounted volumes; if untouched, cache reloads cleanly, otherwise resets cold safely.
         let external_state_token = if was_already_offline {
             TOKEN_OFFLINE_REBOOT
         } else {
@@ -491,12 +519,17 @@ impl ServiceRuntime {
                     iscsi_endpoint: format!("127.0.0.1:{port}"),
                     fg_idle_gap: Duration::from_millis(25),
                     external_state_token,
-                    checkpoint_interval: Duration::from_secs(300),
+                    // Once running, the physical HDD is offline; stamp TOKEN_OFFLINE_REBOOT into
+                    // the live superblock and checkpoints so a read-only crash after a manual
+                    // restart still reloads cleanly on the next boot.
+                    running_state_token: Some(TOKEN_OFFLINE_REBOOT),
+                    checkpoint_interval: Duration::from_secs(1800),
                 },
             )?;
             let tel = engine.telemetry();
             tracing::info!(
                 reloaded = engine.was_index_reloaded(),
+                reload_reason = ?engine.index_reload_reason(),
                 clean_start = engine.was_clean_start(),
                 was_already_offline,
                 used_mib = tel.cache_used_bytes / (1024 * 1024),
@@ -736,12 +769,13 @@ impl ServiceRuntime {
     }
 
     /// Shuts down the running cache instance cleanly. When `is_os_shutdown` is `true`
-    /// (`SERVICE_CONTROL_PRESHUTDOWN` during Windows reboot/shutdown), the physical HDD is kept
-    /// offline across reboot so Windows cannot modify it out-of-band and the persistent cache
-    /// reloads instantly on next boot.
+    /// (`SERVICE_CONTROL_PRESHUTDOWN` during Windows reboot/shutdown) or `prepare_for_upgrade()`
+    /// was signaled for an imminent in-place update, the physical HDD is kept offline so Windows
+    /// cannot modify it out-of-band and the persistent cache reloads instantly on next start.
     pub fn shutdown_with_reboot_hint(&self, is_os_shutdown: bool) {
         let _op = self.op_lock.lock();
-        let keep_offline = is_os_shutdown && self.mode == ServiceMode::Production;
+        let keep_for_upgrade = self.take_upgrade_keep_offline();
+        let keep_offline = (is_os_shutdown || keep_for_upgrade) && self.mode == ServiceMode::Production;
         let _ = self.stop_running_locked(true, keep_offline);
     }
 }
@@ -750,22 +784,20 @@ const TOKEN_UNKNOWN_ONLINE: u64 = 0;
 const TOKEN_OFFLINE_REBOOT: u64 = 1;
 const TOKEN_UNVERIFIABLE_ONLINE: u64 = u64::MAX;
 
-/// Hashes the current NTFS USN journal state `(journal_id, next_usn)` across all mounted `drives`.
-/// Returns `None` if `drives` is empty or any volume does not expose an NTFS USN journal.
-fn compute_volumes_usn_token(drives: &[String]) -> Option<u64> {
-    if drives.is_empty() {
-        return None;
-    }
+fn normalize_sorted_drives(drives: &[String]) -> Vec<String> {
     let mut sorted: Vec<String> = drives
         .iter()
         .filter_map(|d| normalize_drive_letter(d))
         .collect();
-    if sorted.is_empty() {
-        return None;
-    }
     sorted.sort();
     sorted.dedup();
+    sorted
+}
 
+fn hash_volume_usns(entries: &[(&str, UsnState)]) -> Option<u64> {
+    if entries.is_empty() {
+        return None;
+    }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let feed = |hash: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -773,9 +805,7 @@ fn compute_volumes_usn_token(drives: &[String]) -> Option<u64> {
             *hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
     };
-    for letter in &sorted {
-        let root = format!("{letter}\\");
-        let usn = poll_usn_journal(&root).ok()?;
+    for &(letter, usn) in entries {
         feed(&mut h, letter.as_bytes());
         feed(&mut h, &usn.journal_id.to_le_bytes());
         feed(&mut h, &usn.next_usn.to_le_bytes());
@@ -786,6 +816,58 @@ fn compute_volumes_usn_token(drives: &[String]) -> Option<u64> {
         0 | 1 | u64::MAX => 2,
         v => v,
     })
+}
+
+/// Flushes, best-effort locks + dismounts each volume in `drives`, and captures the deterministic
+/// NTFS USN journal token *while locked* so no writes race between USN capture and iSCSI logout.
+fn flush_dismount_and_compute_usn_token(drives: &[String]) -> Option<u64> {
+    let sorted = normalize_sorted_drives(drives);
+    if sorted.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<(&str, UsnState)> = Vec::with_capacity(sorted.len());
+    let mut all_usn_ok = true;
+    for letter in &sorted {
+        match flush_dismount_and_query_usn(letter, true) {
+            Ok((_locked, Some(Ok(usn)))) => entries.push((letter.as_str(), usn)),
+            Ok((_locked, Some(Err(e)))) => {
+                tracing::warn!(drive = %letter, error = %e, "USN journal unavailable on stop; next start will warm fresh");
+                all_usn_ok = false;
+            }
+            Ok((_locked, None)) => {
+                all_usn_ok = false;
+            }
+            Err(e) => {
+                tracing::warn!(drive = %letter, error = %e, "volume flush before iSCSI logout failed");
+                all_usn_ok = false;
+            }
+        }
+    }
+    if !all_usn_ok {
+        return None;
+    }
+    hash_volume_usns(&entries)
+}
+
+/// Hashes the current NTFS USN journal state `(journal_id, next_usn)` across all mounted `drives`.
+/// Returns `None` if `drives` is empty or any volume does not expose an NTFS USN journal.
+fn compute_volumes_usn_token(drives: &[String]) -> Option<u64> {
+    let sorted = normalize_sorted_drives(drives);
+    if sorted.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<(&str, UsnState)> = Vec::with_capacity(sorted.len());
+    for letter in &sorted {
+        let root = format!("{letter}\\");
+        match poll_usn_journal(&root) {
+            Ok(usn) => entries.push((letter.as_str(), usn)),
+            Err(e) => {
+                tracing::warn!(drive = %letter, error = %e, "USN journal query failed on start; cache will start cold");
+                return None;
+            }
+        }
+    }
+    hash_volume_usns(&entries)
 }
 
 /// Periodically checks the cached NTFS volume(s)' USN change journal and re-resolves Pin/Exclude

@@ -733,3 +733,200 @@ fn clean_shutdown_when_buffer_empty_skips_redundant_hdd_flush_and_index_rewrite(
     assert_eq!(eng2.telemetry().cache_used_bytes, 65536);
     eng2.shutdown().unwrap();
 }
+
+#[test]
+fn relaunch_after_online_stop_then_readonly_crash_reloads_with_running_state_token() {
+    use openwincache_engine::IndexReloadReason;
+    const TOKEN_OFFLINE: u64 = 1;
+    const TOKEN_USN_1: u64 = 0xABCD_1234_5678_9001;
+    const TOKEN_USN_2: u64 = 0xABCD_1234_5678_9999;
+
+    let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
+    for b in 0..8u64 {
+        hdd.write_at(b * 65536, &vec![(b as u8) + 0x30; 65536]).unwrap();
+    }
+
+    // Session 1: warm cache, simulate Exit (HDD brought Online with USN token TOKEN_USN_1).
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig {
+                external_state_token: TOKEN_OFFLINE,
+                running_state_token: Some(TOKEN_OFFLINE),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(eng.index_reload_reason(), IndexReloadReason::FreshLayout);
+        let mut buf = vec![0u8; 65536];
+        for _ in 0..2 {
+            for b in 0..8u64 {
+                eng.read(b * 65536, &mut buf).unwrap();
+            }
+            wait_for_promos(&eng);
+        }
+        eng.set_external_state_token(TOKEN_USN_1);
+        eng.shutdown().unwrap();
+    }
+
+    // Session 2: relaunch sees matching TOKEN_USN_1, reloads, stamps running_state_token = TOKEN_OFFLINE,
+    // and then crashes without shutdown during read-only use.
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig {
+                external_state_token: TOKEN_USN_1,
+                running_state_token: Some(TOKEN_OFFLINE),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(eng.was_index_reloaded());
+        assert_eq!(eng.index_reload_reason(), IndexReloadReason::Reloaded);
+        assert_eq!(eng.telemetry().cache_used_bytes, 8 * 65536);
+        drop(eng); // read-only crash while physical HDD is offline
+    }
+
+    // Session 3 (reboot after crash): HDD remained offline -> TOKEN_OFFLINE matches running token -> reloads!
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig {
+                external_state_token: TOKEN_OFFLINE,
+                running_state_token: Some(TOKEN_OFFLINE),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!eng.was_clean_start());
+        assert!(eng.was_index_reloaded());
+        assert_eq!(eng.index_reload_reason(), IndexReloadReason::Reloaded);
+        assert_eq!(eng.telemetry().cache_used_bytes, 8 * 65536);
+        eng.set_external_state_token(TOKEN_USN_1);
+        eng.shutdown().unwrap();
+    }
+
+    // Session 4: if external USN changed while Online, startup refuses reload with ExternalStateMismatch.
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig {
+                external_state_token: TOKEN_USN_2,
+                running_state_token: Some(TOKEN_OFFLINE),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!eng.was_index_reloaded());
+        assert_eq!(eng.index_reload_reason(), IndexReloadReason::ExternalStateMismatch);
+        eng.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn data_writes_away_from_metadata_samples_avoid_hdd_hash_seeks_and_idle_shutdown_skips_sketch() {
+    use openwincache_engine::IndexReloadReason;
+    let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
+    hdd.write_at(0, &[0x11u8; 65536]).unwrap();
+    hdd.write_at(2 * 1024 * 1024, &[0x22u8; 65536]).unwrap();
+
+    // Session 1: warm block 0, write to offset 2 MiB (far from 0 / 4096 / 1 MiB / tail),
+    // verify checkpoint and shutdown perform ZERO extra HDD reads!
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig {
+                cache_mode: CacheMode::WriteThrough,
+                checkpoint_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut buf = vec![0u8; 65536];
+        eng.read(0, &mut buf).unwrap();
+        wait_for_promos(&eng);
+
+        eng.write(2 * 1024 * 1024, &[0x33u8; 4096], false).unwrap();
+        let hdd_reads_before = hdd.stats().reads();
+        assert!(eng.checkpoint_read_index().unwrap());
+        assert_eq!(
+            hdd.stats().reads(),
+            hdd_reads_before,
+            "checkpoint after non-metadata write must not seek HDD"
+        );
+        eng.shutdown().unwrap();
+        assert_eq!(
+            hdd.stats().reads(),
+            hdd_reads_before,
+            "shutdown after non-metadata write must not seek HDD"
+        );
+    }
+
+    // Session 2: reload cleanly with 0 reads, call pause_flusher(false) in WriteThrough mode,
+    // and shut down idle -> skips both index rewrite AND sketch rewrite (only 4 KiB superblock)!
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig {
+                cache_mode: CacheMode::WriteThrough,
+                checkpoint_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(eng.was_clean_start());
+        assert!(eng.was_index_reloaded());
+        assert_eq!(eng.index_reload_reason(), IndexReloadReason::Reloaded);
+        eng.pause_flusher(false);
+
+        let ssd_written_before = ssd.stats().bytes_written();
+        eng.shutdown().unwrap();
+        let delta = ssd.stats().bytes_written() - ssd_written_before;
+        assert_eq!(delta, 4096, "idle shutdown should write only 1 superblock (4 KiB), wrote {delta}");
+    }
+
+    // Session 3: write overlapping offset 0 (metadata sample!) MUST refresh hdd_state_hash so
+    // Session 4 still reloads cleanly and serves the updated data.
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig {
+                cache_mode: CacheMode::WriteThrough,
+                checkpoint_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(eng.was_index_reloaded());
+        eng.write(0, &[0x99u8; 4096], false).unwrap();
+        let mut buf = vec![0u8; 65536];
+        eng.read(65536, &mut buf).unwrap();
+        wait_for_promos(&eng);
+        eng.shutdown().unwrap();
+    }
+
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig {
+                cache_mode: CacheMode::WriteThrough,
+                checkpoint_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(eng.was_index_reloaded(), "updated hdd_state_hash must allow reload");
+        let mut buf = vec![0u8; 4096];
+        eng.read(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0x99));
+        eng.shutdown().unwrap();
+    }
+}
