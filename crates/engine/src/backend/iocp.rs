@@ -289,6 +289,14 @@ impl AlignedIo {
             return Ok(());
         }
         let s = self.sector;
+        let align = self.file.align.max(1);
+        // Zero-alloc / zero-copy fast path when offset, length, and buffer address are already aligned.
+        if offset % s == 0
+            && (buf.len() as u64) % s == 0
+            && (buf.as_ptr() as usize) % align == 0
+        {
+            return self.file.read_at_raw(offset, buf);
+        }
         let start = offset / s * s;
         let end = (offset + buf.len() as u64).div_ceil(s) * s;
         let mut bounce = AlignedBuffer::new((end - start) as usize);
@@ -303,6 +311,14 @@ impl AlignedIo {
             return Ok(());
         }
         let s = self.sector;
+        let align = self.file.align.max(1);
+        // Zero-alloc / zero-copy fast path when offset, length, and buffer address are already aligned.
+        if offset % s == 0
+            && (buf.len() as u64) % s == 0
+            && (buf.as_ptr() as usize) % align == 0
+        {
+            return self.file.write_at_raw(offset, buf);
+        }
         let start = offset / s * s;
         let end = (offset + buf.len() as u64).div_ceil(s) * s;
         let mut bounce = AlignedBuffer::new((end - start) as usize);

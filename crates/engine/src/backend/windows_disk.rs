@@ -971,13 +971,16 @@ impl CacheFileStore {
         // Enable SeManageVolumePrivilege BEFORE CreateFileW so SetFileValidData succeeds
         // without triggering multi-GB NTFS zero-filling.
         enable_manage_volume_privilege();
+        let existing = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let file = IocpFile::open(
             &path.to_string_lossy(),
             OpenOptions { share: 0, creation: 4 /* OPEN_ALWAYS */, no_buffering: true, delete_on_close, ..Default::default() },
             4096,
             2,
         )?;
-        set_file_size(file.raw_handle(), size)?;
+        if existing != size {
+            set_file_size(file.raw_handle(), size)?;
+        }
         Ok(CacheFileStore { io: AlignedIo::new(file, 4096), size })
     }
 

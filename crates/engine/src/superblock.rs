@@ -7,9 +7,23 @@ use std::sync::Arc;
 
 pub const SB_SIZE: usize = 4096;
 pub const SB_MAGIC: &[u8; 8] = b"OWC1SB\0\0";
-pub const SB_VERSION: u32 = 1;
+pub const SB_VERSION_V1: u32 = 1;
+pub const SB_VERSION: u32 = 2;
 pub const FLAG_CLEAN_SHUTDOWN: u32 = 1;
 pub const FLAG_WRITE_BACK: u32 = 2;
+
+/// Read-cache index flags stored in `Superblock::index_flags`.
+pub const IDX_FLAG_VALID: u64 = 1;
+/// Set when no HDD writes have occurred since the active read-cache index was persisted,
+/// allowing safe reload even after an unclean crash (power loss / BSOD) during read-only use.
+pub const IDX_FLAG_CRASH_SAFE: u64 = 2;
+/// Sentinel for `index_active_slot` when no persisted read-cache index is present.
+pub const IDX_SLOT_NONE: u64 = u64::MAX;
+
+/// Size in bytes of each serialized read-cache index entry (`block: u64`, `slot: u32`, `crc: u32`, `meta: u32`).
+pub const INDEX_ENTRY_BYTES: u64 = 20;
+/// Size in bytes of the read-cache index header.
+pub const INDEX_HEADER_BYTES: u64 = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Superblock {
@@ -19,6 +33,10 @@ pub struct Superblock {
     pub total_read_slots: u64,
     pub sketch_offset: u64,
     pub sketch_size: u64,
+    /// Offset of the alternating A/B read-cache index region (`0` on legacy v1 superblocks).
+    pub index_offset: u64,
+    /// Total byte size of the A/B read-cache index region (`2 * index_half_size()`).
+    pub index_size: u64,
     pub journal_offset: u64,
     pub journal_size: u64,
     pub read_pool_offset: u64,
@@ -33,6 +51,20 @@ pub struct Superblock {
     pub hdd_fingerprint: u64,
     /// Capacity of the backing HDD in bytes (0 = legacy/unspecified).
     pub hdd_capacity: u64,
+    /// Active half of the A/B read-cache index (`0`, `1`, or `IDX_SLOT_NONE`).
+    pub index_active_slot: u64,
+    /// Monotonic generation of the active read-cache index (must match index header).
+    pub index_generation: u64,
+    /// CRC32C of the serialized active read-cache index bytes.
+    pub index_crc: u64,
+    /// Number of resident slot entries stored in the active read-cache index.
+    pub index_entries: u64,
+    /// Sampled metadata hash of the backing HDD at the time the index was persisted.
+    pub hdd_state_hash: u64,
+    /// Optional OS-level volume state token (e.g. NTFS USN journal hash) captured on clean stop.
+    pub external_state_token: u64,
+    /// Bitmask of `IDX_FLAG_*`.
+    pub index_flags: u64,
 }
 
 fn align_up(v: u64, a: u64) -> u64 {
@@ -40,14 +72,33 @@ fn align_up(v: u64, a: u64) -> u64 {
 }
 
 impl Superblock {
-    /// Computes a fresh layout. Returns `None` if the store is too small.
+    /// Byte size of one half (A or B) of the alternating read-cache index region.
+    pub fn index_half_size(&self) -> u64 {
+        self.index_size / 2
+    }
+
+    /// Byte offset in the `CacheStore` of index half `slot` (`0` or `1`).
+    pub fn index_slot_offset(&self, slot: u64) -> u64 {
+        self.index_offset + (slot & 1) * self.index_half_size()
+    }
+
+    /// Computes a fresh v2 layout including an A/B read-cache index region.
+    /// Returns `None` if the store is too small.
     pub fn layout(capacity: u64, block_size: u32, journal_pct: u8, sketch_size: u64) -> Option<Superblock> {
         let bs = block_size as u64;
         let sketch_offset = 2 * SB_SIZE as u64;
         let sketch_size = align_up(sketch_size, 4096);
-        let journal_offset = align_up(sketch_offset + sketch_size, 4096);
+        let index_offset = align_up(sketch_offset + sketch_size, 4096);
         let journal_size = (capacity * journal_pct as u64 / 100) / 4096 * 4096;
-        let read_pool_offset = align_up(journal_offset + journal_size, 4096);
+
+        // Upper bound on possible read slots to size each half of the A/B read-cache index.
+        let approx_pool = capacity.saturating_sub(index_offset.saturating_add(journal_size));
+        let est_slots = approx_pool / bs;
+        let half_index = align_up(INDEX_HEADER_BYTES + est_slots * INDEX_ENTRY_BYTES, 4096);
+        let index_size = half_index.checked_mul(2)?;
+
+        let journal_offset = align_up(index_offset.checked_add(index_size)?, 4096);
+        let read_pool_offset = align_up(journal_offset.checked_add(journal_size)?, 4096);
         if read_pool_offset + bs * 4 > capacity {
             return None;
         }
@@ -59,6 +110,8 @@ impl Superblock {
             total_read_slots: slots,
             sketch_offset,
             sketch_size,
+            index_offset,
+            index_size,
             journal_offset,
             journal_size,
             read_pool_offset,
@@ -69,6 +122,13 @@ impl Superblock {
             flags: 0,
             hdd_fingerprint: 0,
             hdd_capacity: 0,
+            index_active_slot: IDX_SLOT_NONE,
+            index_generation: 0,
+            index_crc: 0,
+            index_entries: 0,
+            hdd_state_hash: 0,
+            external_state_token: 0,
+            index_flags: 0,
         })
     }
 
@@ -80,18 +140,28 @@ impl Superblock {
         b[16..24].copy_from_slice(&self.generation.to_le_bytes());
         b[24..28].copy_from_slice(&self.block_size.to_le_bytes());
         let fields = [
-            self.total_read_slots,
-            self.sketch_offset,
-            self.sketch_size,
-            self.journal_offset,
-            self.journal_size,
-            self.read_pool_offset,
-            self.read_pool_size,
-            self.flushed_seq,
-            self.journal_head,
-            self.store_capacity,
-            self.hdd_fingerprint,
-            self.hdd_capacity,
+            self.total_read_slots,     // 32
+            self.sketch_offset,        // 40
+            self.sketch_size,          // 48
+            self.journal_offset,       // 56
+            self.journal_size,         // 64
+            self.read_pool_offset,     // 72
+            self.read_pool_size,       // 80
+            self.flushed_seq,          // 88
+            self.journal_head,         // 96
+            self.store_capacity,       // 104
+            self.hdd_fingerprint,      // 112
+            self.hdd_capacity,         // 120
+            // v2 extensions (128..200)
+            self.index_offset,         // 128
+            self.index_size,           // 136
+            self.index_active_slot,    // 144
+            self.index_generation,     // 152
+            self.index_crc,            // 160
+            self.index_entries,        // 168
+            self.hdd_state_hash,       // 176
+            self.external_state_token, // 184
+            self.index_flags,          // 192
         ];
         for (i, f) in fields.iter().enumerate() {
             let o = 32 + i * 8;
@@ -111,8 +181,13 @@ impl Superblock {
             return None;
         }
         let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let version = u32::from_le_bytes(b[8..12].try_into().unwrap());
+        if version != SB_VERSION_V1 && version != SB_VERSION {
+            return None;
+        }
+        let is_v2 = version >= SB_VERSION;
         let sb = Superblock {
-            version: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            version,
             flags: u32::from_le_bytes(b[12..16].try_into().unwrap()),
             generation: u64_at(16),
             block_size: u32::from_le_bytes(b[24..28].try_into().unwrap()),
@@ -128,10 +203,16 @@ impl Superblock {
             store_capacity: u64_at(104),
             hdd_fingerprint: u64_at(112),
             hdd_capacity: u64_at(120),
+            index_offset: if is_v2 { u64_at(128) } else { 0 },
+            index_size: if is_v2 { u64_at(136) } else { 0 },
+            index_active_slot: if is_v2 { u64_at(144) } else { IDX_SLOT_NONE },
+            index_generation: if is_v2 { u64_at(152) } else { 0 },
+            index_crc: if is_v2 { u64_at(160) } else { 0 },
+            index_entries: if is_v2 { u64_at(168) } else { 0 },
+            hdd_state_hash: if is_v2 { u64_at(176) } else { 0 },
+            external_state_token: if is_v2 { u64_at(184) } else { 0 },
+            index_flags: if is_v2 { u64_at(192) } else { 0 },
         };
-        if sb.version != SB_VERSION {
-            return None;
-        }
         Some(sb)
     }
 }
@@ -202,11 +283,30 @@ mod tests {
     #[test]
     fn layout_is_aligned_and_fits() {
         let sb = Superblock::layout(4 << 20, 65536, 12, 4096).unwrap();
+        assert_eq!(sb.version, SB_VERSION);
+        assert_eq!(sb.index_offset % 4096, 0);
+        assert_eq!(sb.index_size % 8192, 0);
+        assert!(sb.index_half_size() >= INDEX_HEADER_BYTES + sb.total_read_slots * INDEX_ENTRY_BYTES);
         assert_eq!(sb.journal_offset % 4096, 0);
         assert_eq!(sb.read_pool_offset % 4096, 0);
         assert!(sb.read_pool_offset + sb.read_pool_size <= 4 << 20);
         assert!(sb.total_read_slots > 0);
         assert!(Superblock::layout(40_000, 65536, 12, 4096).is_none());
+    }
+
+    #[test]
+    fn v2_index_fields_roundtrip() {
+        let mut sb = Superblock::layout(16 << 20, 65536, 12, 4096).unwrap();
+        sb.index_active_slot = 1;
+        sb.index_generation = 42;
+        sb.index_crc = 0xDEAD_BEEF;
+        sb.index_entries = 123;
+        sb.hdd_state_hash = 0x1234_5678_9ABC_DEF0;
+        sb.external_state_token = 0xCAFE_BABE_0000_0001;
+        sb.index_flags = IDX_FLAG_VALID | IDX_FLAG_CRASH_SAFE;
+        let enc = sb.encode();
+        let dec = Superblock::decode(&enc).expect("v2 decode");
+        assert_eq!(dec, sb);
     }
 
     #[test]

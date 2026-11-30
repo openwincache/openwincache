@@ -22,6 +22,13 @@ const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 
 static SCM_CTX: Mutex<Option<ScmState>> = Mutex::new(None);
 static CHECKPOINT: AtomicU32 = AtomicU32::new(1);
+static OS_SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if the SCM stop was triggered by `SERVICE_CONTROL_PRESHUTDOWN` (OS reboot/shutdown)
+/// rather than a manual `SERVICE_CONTROL_STOP`.
+pub fn is_os_shutdown() -> bool {
+    OS_SHUTDOWN_FLAG.load(Ordering::SeqCst)
+}
 
 struct ScmState {
     status_handle: isize,
@@ -74,6 +81,9 @@ unsafe extern "system" fn ctrl_handler(
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_PRESHUTDOWN => {
+            if control == SERVICE_CONTROL_PRESHUTDOWN {
+                OS_SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+            }
             let info = {
                 let guard = SCM_CTX.lock();
                 guard.as_ref().map(|st| {
@@ -181,6 +191,7 @@ pub fn register_engine_for_power(engine: Option<Arc<CacheEngine>>) {
 pub fn run_as_service(
     runner: impl FnOnce(Arc<AtomicBool>) -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
+    OS_SHUTDOWN_FLAG.store(false, Ordering::SeqCst);
     *SCM_CTX.lock() = Some(ScmState {
         status_handle: 0,
         stop_flag: Arc::new(AtomicBool::new(false)),

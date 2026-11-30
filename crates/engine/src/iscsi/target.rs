@@ -42,7 +42,7 @@ impl IscsiTargetServer {
                 while !stop_c.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ = stream.set_nodelay(true);
+                            tune_loopback_socket(&stream);
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                             let eng = engine.clone();
@@ -178,6 +178,7 @@ fn serve_connection(
         ttt_gen: AtomicU32::new(1),
     };
     let mut pending: VecDeque<Pdu> = VecDeque::new();
+    let mut read_buf: Vec<u8> = Vec::new();
 
     while !stop.load(Ordering::SeqCst) {
         let pdu = if let Some(p) = pending.pop_front() {
@@ -215,7 +216,7 @@ fn serve_connection(
                 }
             }
             OP_SCSI_CMD => {
-                if handle_scsi(&mut stream, &mut cs, &engine, &pdu, &stop, &mut pending).is_err() {
+                if handle_scsi(&mut stream, &mut cs, &engine, &pdu, &stop, &mut pending, &mut read_buf).is_err() {
                     break;
                 }
             }
@@ -335,15 +336,100 @@ fn handle_scsi(
     req: &Pdu,
     stop: &AtomicBool,
     pending: &mut VecDeque<Pdu>,
+    read_buf: &mut Vec<u8>,
 ) -> io::Result<()> {
     let lun = req.lun();
     let itt = req.itt();
     let expected_len = req.u32_at(20) as usize;
     let cdb: [u8; 16] = req.bhs[32..48].try_into().unwrap();
     let sector = engine.sector_size().max(512) as u64;
+    let action = scsi::parse_transfer(&cdb, sector);
+
+    // Zero-alloc / single-syscall hot path for standard LUN-0 SCSI READ commands.
+    if let ScsiAction::Read { offset, len } = action {
+        let lun_num = (lun >> 48) & 0x3FFF;
+        if lun_num == 0
+            && len > 0
+            && offset.checked_add(len as u64).is_some_and(|e| e <= engine.hdd_capacity())
+        {
+            let max_seg = cs.max_recv_seg.max(4096);
+            let send_len = len.min(expected_len);
+            let pad_len = (4 - (send_len % 4)) % 4;
+            // When the entire response fits in one Data-In PDU (all reads <= 256 KiB), reserve
+            // BHS_LEN bytes at the front of `read_buf` so we read directly into the payload slice
+            // and transmit [BHS | payload | pad] in ONE zero-copy `write_all` syscall!
+            if send_len <= max_seg {
+                let total_wire = BHS_LEN + send_len + pad_len;
+                let need = BHS_LEN + len.max(send_len + pad_len);
+                if read_buf.len() < need {
+                    read_buf.resize(need, 0);
+                }
+                if engine.read(offset, &mut read_buf[BHS_LEN..BHS_LEN + len]).is_ok() {
+                    let sn = cs.next_stat_sn();
+                    let mut p = Pdu::new(OP_DATA_IN);
+                    p.set_flags(0x81); // F + S
+                    p.set_lun(lun);
+                    p.set_itt(itt);
+                    p.set_u32_at(20, 0xFFFF_FFFF);
+                    p.set_u32_at(24, sn);
+                    p.set_u32_at(28, cs.exp_cmd_sn);
+                    p.set_u32_at(32, cs.max_cmd_sn());
+                    p.set_u32_at(36, 0);
+                    p.set_u32_at(40, 0);
+                    if expected_len > send_len {
+                        p.bhs[1] |= 0x04; // underflow
+                        p.set_u32_at(44, (expected_len - send_len) as u32);
+                    }
+                    p.bhs[4] = 0;
+                    p.bhs[5] = ((send_len >> 16) & 0xFF) as u8;
+                    p.bhs[6] = ((send_len >> 8) & 0xFF) as u8;
+                    p.bhs[7] = (send_len & 0xFF) as u8;
+                    read_buf[..BHS_LEN].copy_from_slice(&p.bhs);
+                    if pad_len > 0 {
+                        read_buf[BHS_LEN + send_len..total_wire].fill(0);
+                    }
+                    use std::io::Write;
+                    stream.write_all(&read_buf[..total_wire])?;
+                    return Ok(());
+                }
+            } else {
+                if read_buf.len() < len {
+                    read_buf.resize(len, 0);
+                }
+                if engine.read(offset, &mut read_buf[..len]).is_ok() {
+                    let data = &read_buf[..send_len];
+                    let mut off = 0usize;
+                    let mut dsn = 0u32;
+                    let sn = cs.next_stat_sn();
+                    while off < send_len {
+                        let chunk = (send_len - off).min(max_seg);
+                        let is_last = off + chunk == send_len;
+                        let mut p = Pdu::new(OP_DATA_IN);
+                        p.set_flags(if is_last { 0x81 } else { 0x00 }); // F + S on final PDU
+                        p.set_lun(lun);
+                        p.set_itt(itt);
+                        p.set_u32_at(20, 0xFFFF_FFFF);
+                        p.set_u32_at(24, sn);
+                        p.set_u32_at(28, cs.exp_cmd_sn);
+                        p.set_u32_at(32, cs.max_cmd_sn());
+                        p.set_u32_at(36, dsn);
+                        p.set_u32_at(40, off as u32);
+                        if is_last && expected_len > send_len {
+                            p.bhs[1] |= 0x04; // underflow
+                            p.set_u32_at(44, (expected_len - send_len) as u32);
+                        }
+                        p.write_with_data_to(&data[off..off + chunk], stream)?;
+                        off += chunk;
+                        dsn += 1;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
 
     let mut write_buf = Vec::new();
-    let data_out_len = match scsi::parse_transfer(&cdb, sector) {
+    let data_out_len = match action {
         ScsiAction::Write { len, .. } | ScsiAction::Unmap { param_len: len } => Some(len),
         _ => None,
     };
@@ -447,8 +533,7 @@ fn handle_scsi(
                 p.bhs[1] |= 0x04; // underflow
                 p.set_u32_at(44, (expected_len - send_len) as u32);
             }
-            p.data = data[off..off + chunk].to_vec();
-            p.write_to(stream)?;
+            p.write_with_data_to(&data[off..off + chunk], stream)?;
             off += chunk;
             dsn += 1;
         }
@@ -488,8 +573,7 @@ fn handle_scsi(
         din.set_u32_at(24, sn);
         din.set_u32_at(28, cs.exp_cmd_sn);
         din.set_u32_at(32, cs.max_cmd_sn());
-        din.data = res.data_in[..send_len].to_vec();
-        return din.write_to(stream);
+        return din.write_with_data_to(&res.data_in[..send_len], stream);
     }
 
     if !res.sense.is_empty() {

@@ -153,6 +153,8 @@ pub struct WriteBackJournal {
     block_size: u64,
     state: RwLock<JState>,
     append_lock: Mutex<()>,
+    /// Lock-free mirror of `!state.overlays.is_empty()` for zero-overhead fast paths on reads.
+    has_overlays: AtomicBool,
 }
 
 fn is_full(e: &io::Error) -> bool {
@@ -176,6 +178,7 @@ impl WriteBackJournal {
                 dirty_bytes: 0,
             }),
             append_lock: Mutex::new(()),
+            has_overlays: AtomicBool::new(false),
         }
     }
 
@@ -221,7 +224,7 @@ impl WriteBackJournal {
         self.state.read().next_seq
     }
     pub fn has_dirty(&self) -> bool {
-        !self.state.read().overlays.is_empty()
+        self.has_overlays.load(Ordering::Acquire)
     }
 
     fn encode_header(flags: u32, seq: u64, hdd_offset: u64, len: u32, rec_bytes: u32, data_crc: u32) -> [u8; HDR_LEN] {
@@ -272,6 +275,7 @@ impl WriteBackJournal {
             st.by_block.entry(b).or_default().push(seq);
         }
         st.dirty_bytes += len as u64;
+        self.has_overlays.store(true, Ordering::Release);
     }
 
     /// Crash recovery: rebuilds the overlay set by scanning forward from the persisted head.
@@ -483,6 +487,9 @@ impl WriteBackJournal {
     /// Overlays intersecting `[start, start+len)` in sequence order, clipped, with data read from the
     /// SSD. Marks the overlays as read-after-write (promotion filter).
     pub fn snapshot_overlays(&self, start: u64, len: u64) -> io::Result<Vec<(u64, Vec<u8>)>> {
+        if !self.has_overlays.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
         let s = self.state.read();
         if s.overlays.is_empty() {
             return Ok(Vec::new());
@@ -590,6 +597,7 @@ impl WriteBackJournal {
         }
         s.head_l = c.head_l;
         s.flushed_seq = c.flushed_seq;
+        self.has_overlays.store(!s.overlays.is_empty(), Ordering::Release);
         raw_hits
     }
 
@@ -598,6 +606,7 @@ impl WriteBackJournal {
         let mut s = self.state.write();
         debug_assert!(s.overlays.is_empty());
         s.head_l = s.tail_l;
+        self.has_overlays.store(false, Ordering::Release);
     }
 }
 

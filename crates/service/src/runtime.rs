@@ -126,7 +126,7 @@ impl ServiceRuntime {
         self.state.lock().last_error = err;
     }
 
-    fn stop_running_locked(&self, force: bool) -> Result<()> {
+    fn stop_running_locked(&self, force: bool, keep_hdd_offline: bool) -> Result<()> {
         let (taken, cached_letters) = {
             let mut st = self.state.lock();
             let letters = st
@@ -154,6 +154,14 @@ impl ServiceRuntime {
                     tracing::warn!(drive = %letter, error = %e, "volume flush before iSCSI logout failed");
                 }
             }
+            if keep_hdd_offline {
+                inst.engine.set_external_state_token(TOKEN_OFFLINE_REBOOT);
+            } else {
+                // Disk will be brought back Online; capture NTFS USN journal position so the next
+                // start can safely reload the cache if no external writes occurred while stopped.
+                let token = compute_volumes_usn_token(&cached_letters).unwrap_or(TOKEN_UNKNOWN_ONLINE);
+                inst.engine.set_external_state_token(token);
+            }
         }
         if let Some((api, sid)) = inst.ms_session.take() {
             if let Err(e) = api.logout_and_remove(DEFAULT_TARGET_IQN, &sid, force) {
@@ -176,7 +184,12 @@ impl ServiceRuntime {
             bail!("failed to flush pending writes cleanly ({e}); target disk left offline for data safety");
         }
         if let Some(disk_num) = inst.physical_disk {
-            if let Err(e) = recovery::restore_physical_hdd(disk_num) {
+            if keep_hdd_offline {
+                tracing::info!(
+                    disk_num,
+                    "OS shutdown/reboot detected (PRESHUTDOWN); keeping physical HDD offline so persistent cache reloads cleanly on next boot"
+                );
+            } else if let Err(e) = recovery::restore_physical_hdd(disk_num) {
                 tracing::warn!(error = %e, disk_num, "failed to restore physical HDD Online");
             }
         }
@@ -198,7 +211,7 @@ impl ServiceRuntime {
             if st.running.is_some() { st.config.clone() } else { None }
         };
 
-        self.stop_running_locked(false)?;
+        self.stop_running_locked(false, false)?;
 
         let res = match self.mode {
             ServiceMode::Sandbox => self.start_sandbox(&mut cfg),
@@ -326,6 +339,7 @@ impl ServiceRuntime {
                 policy: cfg.policy.clone(),
                 iscsi_endpoint: format!("127.0.0.1:{port}"),
                 fg_idle_gap: Duration::from_millis(15),
+                ..Default::default()
             },
         )?;
         let sandbox_drives = sandbox_disks(Some(cfg.target_hdd_disk))
@@ -402,6 +416,7 @@ impl ServiceRuntime {
         }
 
         // Snapshot the HDD's mounted drive letters and partition offsets BEFORE taking it offline.
+        let was_already_offline = matched.is_offline;
         let pre_mounts = list_disk_volume_mounts(disk_num).unwrap_or_default();
         let target_drives: Vec<String> = if !pre_mounts.is_empty() {
             pre_mounts.iter().map(|(l, _)| l.clone()).collect()
@@ -412,6 +427,17 @@ impl ServiceRuntime {
                 .collect()
         };
         cfg.target_drive_letters = target_drives.clone();
+
+        // Compute external volume state token BEFORE taking the HDD offline:
+        // - If already offline (normal OS reboot after PRESHUTDOWN): Windows never mounted the HDD,
+        //   so TOKEN_OFFLINE_REBOOT matches the shutdown token for instant 100% reload.
+        // - If Online (service was manually stopped): hash NTFS USN journal state across mounted
+        //   volumes; if untouched, cache reloads cleanly, otherwise non-matching token resets cold.
+        let external_state_token = if was_already_offline {
+            TOKEN_OFFLINE_REBOOT
+        } else {
+            compute_volumes_usn_token(&target_drives).unwrap_or(TOKEN_UNVERIFIABLE_ONLINE)
+        };
 
         // Clear any orphaned MSiSCSI session/target from a previous crash or interrupted teardown
         // BEFORE taking the physical HDD offline so Windows doesn't see duplicate disk signatures.
@@ -446,8 +472,19 @@ impl ServiceRuntime {
                     policy: cfg.policy.clone(),
                     iscsi_endpoint: format!("127.0.0.1:{port}"),
                     fg_idle_gap: Duration::from_millis(25),
+                    external_state_token,
+                    checkpoint_interval: Duration::from_secs(300),
                 },
             )?;
+            let tel = engine.telemetry();
+            tracing::info!(
+                reloaded = engine.was_index_reloaded(),
+                clean_start = engine.was_clean_start(),
+                was_already_offline,
+                used_mib = tel.cache_used_bytes / (1024 * 1024),
+                cap_mib = tel.cache_capacity_bytes / (1024 * 1024),
+                "OpenWinCache production engine initialized"
+            );
             if !pre_mounts.is_empty() {
                 engine.rules().set_volumes(
                     pre_mounts
@@ -586,7 +623,7 @@ impl ServiceRuntime {
             None
         };
 
-        self.stop_running_locked(false)?;
+        self.stop_running_locked(false, false)?;
 
         if let Some(ref cf) = cache_file_to_delete {
             match std::fs::remove_file(cf) {
@@ -675,9 +712,60 @@ impl ServiceRuntime {
     }
 
     pub fn shutdown(&self) {
-        let _op = self.op_lock.lock();
-        let _ = self.stop_running_locked(true);
+        self.shutdown_with_reboot_hint(false);
     }
+
+    /// Shuts down the running cache instance cleanly. When `is_os_shutdown` is `true`
+    /// (`SERVICE_CONTROL_PRESHUTDOWN` during Windows reboot/shutdown), the physical HDD is kept
+    /// offline across reboot so Windows cannot modify it out-of-band and the persistent cache
+    /// reloads instantly on next boot.
+    pub fn shutdown_with_reboot_hint(&self, is_os_shutdown: bool) {
+        let _op = self.op_lock.lock();
+        let keep_offline = is_os_shutdown && self.mode == ServiceMode::Production;
+        let _ = self.stop_running_locked(true, keep_offline);
+    }
+}
+
+const TOKEN_UNKNOWN_ONLINE: u64 = 0;
+const TOKEN_OFFLINE_REBOOT: u64 = 1;
+const TOKEN_UNVERIFIABLE_ONLINE: u64 = u64::MAX;
+
+/// Hashes the current NTFS USN journal state `(journal_id, next_usn)` across all mounted `drives`.
+/// Returns `None` if `drives` is empty or any volume does not expose an NTFS USN journal.
+fn compute_volumes_usn_token(drives: &[String]) -> Option<u64> {
+    if drives.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<String> = drives
+        .iter()
+        .filter_map(|d| normalize_drive_letter(d))
+        .collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort();
+    sorted.dedup();
+
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |hash: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for letter in &sorted {
+        let root = format!("{letter}\\");
+        let usn = poll_usn_journal(&root).ok()?;
+        feed(&mut h, letter.as_bytes());
+        feed(&mut h, &usn.journal_id.to_le_bytes());
+        feed(&mut h, &usn.next_usn.to_le_bytes());
+    }
+    // Keep values >= 2 distinct from TOKEN_UNKNOWN_ONLINE (0), TOKEN_OFFLINE_REBOOT (1),
+    // and TOKEN_UNVERIFIABLE_ONLINE (u64::MAX).
+    Some(match h {
+        0 | 1 | u64::MAX => 2,
+        v => v,
+    })
 }
 
 /// Periodically checks the cached NTFS volume(s)' USN change journal and re-resolves Pin/Exclude

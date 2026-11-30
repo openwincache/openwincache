@@ -72,33 +72,41 @@ fn clean_and_unclean_shutdown_behavior() {
     let (hdd, ssd) = mk_devs(8, 2, 0, 0, 0);
     hdd.write_at(0, &[1u8; 65536]).unwrap();
 
-    // First run + clean shutdown
+    // First run + clean shutdown persists the read-cache index
     {
         let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
         assert!(!eng.was_clean_start());
+        assert!(!eng.was_index_reloaded());
         let mut b = vec![0u8; 65536];
         eng.read(0, &mut b).unwrap();
         wait_for_promos(&eng);
         eng.shutdown().unwrap();
     }
 
-    // Second run sees clean_shutdown = true, read index starts cold (re-reads HDD once), then simulate unclean drop
+    // Second run sees clean_shutdown = true AND reloads the warm read cache with 0 HDD reads,
+    // then performs a write + simulates an unclean drop (BSOD/crash)
     {
         let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
         assert!(eng.was_clean_start());
-        assert_eq!(eng.telemetry().cache_used_bytes, 0, "read pool always starts cold");
+        assert!(eng.was_index_reloaded(), "clean restart should reload persisted read cache");
+        assert_eq!(eng.telemetry().cache_used_bytes, 65536);
+
+        let hdd_reads_before = hdd.stats().reads();
         let mut b = vec![0u8; 65536];
         eng.read(0, &mut b).unwrap();
         assert_eq!(b, [1u8; 65536]);
-        wait_for_promos(&eng);
-        // Drop WITHOUT calling shutdown() -> simulates BSOD/crash
+        assert_eq!(hdd.stats().reads(), hdd_reads_before, "reloaded block must hit SSD with 0 HDD reads");
+
+        // Write invalidates + fences crash-safe flag, then drop WITHOUT calling shutdown()
+        eng.write(0, &[5u8; 65536], false).unwrap();
         drop(eng);
     }
 
-    // Update HDD directly (simulating out-of-band or stale scenario) -> third run must see unclean start and NOT serve stale data
+    // Update HDD directly -> third run must see unclean start + fenced index and NOT serve stale data
     hdd.write_at(0, &[9u8; 65536]).unwrap();
     let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
     assert!(!eng.was_clean_start());
+    assert!(!eng.was_index_reloaded());
     let mut b = vec![0u8; 65536];
     eng.read(0, &mut b).unwrap();
     assert_eq!(b, [9u8; 65536]);
@@ -432,5 +440,222 @@ fn async_prewarm_cancel_stops_promptly_and_keeps_already_cached_blocks() {
     assert_eq!(buf, [0xCCu8; 65536]);
     assert_eq!(hdd.stats().reads(), hdd_before, "already-warmed data must remain cached after cancel");
 
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn persistent_cache_file_reloads_after_restart_with_zero_hdd_reads() {
+    use openwincache_engine::backend::windows_disk::CacheFileStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("persist_test.owc");
+    let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+        capacity_bytes: 8 * 1024 * 1024,
+        sector_size: 512,
+        backing: Backing::Memory,
+        ..Default::default()
+    })
+    .unwrap();
+    hdd.set_fingerprint(0xF00D_1234);
+    for b in 0..16u64 {
+        hdd.write_at(b * 65536, &vec![(b as u8).wrapping_add(0x20); 65536]).unwrap();
+    }
+
+    // Session 1: open real CacheFileStore, warm 16 blocks, shut down cleanly (file stays on disk)
+    {
+        let store: Arc<dyn openwincache_engine::CacheStore> =
+            Arc::new(CacheFileStore::open(&cache_path, 4 * 1024 * 1024, 0, false).unwrap());
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            store,
+            EngineConfig { external_state_token: 1, ..Default::default() },
+        )
+        .unwrap();
+        // Read twice (or pre-warm) so Balanced profile's sequential filter promotes all 16 blocks
+        let mut buf = vec![0u8; 65536];
+        for _ in 0..2 {
+            for b in 0..16u64 {
+                eng.read(b * 65536, &mut buf).unwrap();
+            }
+            wait_for_promos(&eng);
+        }
+        assert_eq!(eng.telemetry().cache_used_bytes, 16 * 65536);
+        eng.shutdown().unwrap();
+    }
+
+    // Session 2: reopen the exact same CacheFileStore -> cache reloads immediately, 0 HDD reads!
+    {
+        let store: Arc<dyn openwincache_engine::CacheStore> =
+            Arc::new(CacheFileStore::open(&cache_path, 4 * 1024 * 1024, 0, false).unwrap());
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            store,
+            EngineConfig { external_state_token: 1, ..Default::default() },
+        )
+        .unwrap();
+        assert!(eng.was_clean_start());
+        assert!(eng.was_index_reloaded());
+        assert_eq!(eng.telemetry().cache_used_bytes, 16 * 65536);
+
+        let hdd_before = hdd.stats().reads();
+        let mut buf = vec![0u8; 65536];
+        for b in 0..16u64 {
+            eng.read(b * 65536, &mut buf).unwrap();
+            assert_eq!(buf[0], (b as u8).wrapping_add(0x20));
+        }
+        assert_eq!(hdd.stats().reads(), hdd_before, "all 16 blocks must be served from reloaded cache file");
+        eng.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn periodic_checkpoint_survives_readonly_crash_but_fences_after_write() {
+    let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
+    for b in 0..8u64 {
+        hdd.write_at(b * 65536, &vec![(b as u8) + 10; 65536]).unwrap();
+    }
+
+    // 1. Warm blocks -> trigger checkpoint -> crash (drop WITHOUT shutdown) during read-only use
+    {
+        let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
+        let mut buf = vec![0u8; 65536];
+        for _ in 0..2 {
+            for b in 0..8u64 {
+                eng.read(b * 65536, &mut buf).unwrap();
+            }
+            wait_for_promos(&eng);
+        }
+        assert!(eng.checkpoint_read_index().unwrap(), "checkpoint should commit");
+        drop(eng); // simulates BSOD / power loss with zero writes after checkpoint
+    }
+
+    // 2. Restart after read-only crash -> checkpointed index reloads safely!
+    {
+        let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
+        assert!(!eng.was_clean_start());
+        assert!(eng.was_index_reloaded(), "read-only crash must safely reload last checkpoint");
+        assert_eq!(eng.telemetry().cache_used_bytes, 8 * 65536);
+
+        let hdd_before = hdd.stats().reads();
+        let mut buf = vec![0u8; 65536];
+        eng.read(3 * 65536, &mut buf).unwrap();
+        assert_eq!(buf[0], 13);
+        assert_eq!(hdd.stats().reads(), hdd_before);
+
+        // Now perform a write and crash BEFORE the next checkpoint
+        eng.write(3 * 65536, &vec![0xEEu8; 65536], false).unwrap();
+        drop(eng);
+    }
+
+    // 3. Restart after post-write crash -> stale checkpoint MUST be refused, serving fresh HDD data!
+    {
+        let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
+        assert!(!eng.was_index_reloaded(), "crash after write must not reload pre-write checkpoint");
+        assert_eq!(eng.telemetry().cache_used_bytes, 0);
+        let mut buf = vec![0u8; 65536];
+        eng.read(3 * 65536, &mut buf).unwrap();
+        assert_eq!(buf[0], 0xEE);
+        eng.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn external_hdd_change_or_token_mismatch_or_reset_invalidates_persisted_index() {
+    let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
+    hdd.write_at(0, &[0x11u8; 65536]).unwrap();
+    hdd.write_at(65536, &[0x22u8; 65536]).unwrap();
+
+    // Warm & clean shutdown with external_state_token = 42
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig { external_state_token: 42, ..Default::default() },
+        )
+        .unwrap();
+        let mut b = vec![0u8; 65536];
+        eng.read(0, &mut b).unwrap();
+        eng.read(65536, &mut b).unwrap();
+        wait_for_promos(&eng);
+        eng.shutdown().unwrap();
+    }
+
+    // Reopen with a DIFFERENT external_state_token (simulating NTFS USN change while Online) -> cold!
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig { external_state_token: 99, ..Default::default() },
+        )
+        .unwrap();
+        assert!(!eng.was_index_reloaded());
+        assert_eq!(eng.telemetry().cache_used_bytes, 0);
+        // Re-warm and shut down cleanly with token 99
+        let mut b = vec![0u8; 65536];
+        eng.read(0, &mut b).unwrap();
+        wait_for_promos(&eng);
+        eng.shutdown().unwrap();
+    }
+
+    // Mutate sector 0 directly on HDD (simulating raw offline change) -> hdd_state_hash catches it!
+    hdd.write_at(0, &[0x77u8; 65536]).unwrap();
+    {
+        let eng = CacheEngine::new(
+            hdd.clone(),
+            ssd.clone(),
+            EngineConfig { external_state_token: 99, ..Default::default() },
+        )
+        .unwrap();
+        assert!(!eng.was_index_reloaded());
+        let mut b = vec![0u8; 65536];
+        eng.read(0, &mut b).unwrap();
+        assert_eq!(b[0], 0x77);
+        wait_for_promos(&eng);
+        // Reset cache -> shutdown -> next restart must stay cold
+        eng.reset_cache().unwrap();
+        eng.shutdown().unwrap();
+    }
+
+    let eng = CacheEngine::new(
+        hdd.clone(),
+        ssd.clone(),
+        EngineConfig { external_state_token: 99, ..Default::default() },
+    )
+    .unwrap();
+    assert!(!eng.was_index_reloaded());
+    assert_eq!(eng.telemetry().cache_used_bytes, 0);
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn contiguous_multiblock_read_coalesces_ssd_hits_and_slices_exact_bytes() {
+    let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
+    for b in 0..8u64 {
+        let mut block = vec![0u8; 65536];
+        for (i, byte) in block.iter_mut().enumerate() {
+            *byte = ((b as usize * 13 + i) & 0xFF) as u8;
+        }
+        hdd.write_at(b * 65536, &block).unwrap();
+    }
+
+    let eng = CacheEngine::new(hdd.clone(), ssd.clone(), EngineConfig::default()).unwrap();
+    // Pre-warm blocks 0..8 sequentially so they land in contiguous SSD slots
+    eng.rules().register_virtual_folder("V:\\Seq", vec![(0, 8 * 65536)]);
+    assert_eq!(eng.prewarm_folder("V:\\Seq").unwrap(), 8);
+
+    // Read 256 KiB (4 contiguous blocks) -> must coalesce into 1 single SSD read call!
+    let ssd_reads_before = ssd.stats().reads();
+    let hdd_reads_before = hdd.stats().reads();
+    let mut got = vec![0u8; 256 * 1024];
+    eng.read(0, &mut got).unwrap();
+    assert_eq!(hdd.stats().reads(), hdd_reads_before);
+    assert_eq!(ssd.stats().reads() - ssd_reads_before, 1, "4 contiguous blocks should coalesce into 1 SSD read");
+
+    // Verify unaligned multi-block slice across block boundaries (offset 512, len 150_000)
+    let mut slice_got = vec![0u8; 150_000];
+    let mut slice_exp = vec![0u8; 150_000];
+    eng.read(512, &mut slice_got).unwrap();
+    hdd.read_at(512, &mut slice_exp).unwrap();
+    assert_eq!(slice_got, slice_exp);
     eng.shutdown().unwrap();
 }

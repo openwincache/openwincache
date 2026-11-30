@@ -247,6 +247,6 @@ fn run_production(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
     }
 
     pipe_srv.shutdown();
-    runtime.shutdown();
+    runtime.shutdown_with_reboot_hint(args.service && scm::is_os_shutdown());
     Ok(())
 }
