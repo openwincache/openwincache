@@ -101,6 +101,7 @@ App / Game reads D:
 - **High-Throughput Adaptive Flusher (`flusher.rs`):**
   - Coalesces overlays in `seq` order in O(N) time into disjoint LBA-sorted 4 KiB-aligned runs up to **4 MiB** (`coalesce_batch_aligned`) and submits them via NCQ-pipelined `hdd.write_batch()`.
   - When the HDD has no active foreground reads, drains continuously in **4–16 MiB** sweeps (capped at half the journal ring for double-buffering) with zero artificial sleep and one `hdd.flush()` + superblock commit per sweep; `flush_all()` uses **32 MiB** sweeps.
+  - **Defer-write hold window (`defer_write_secs`, 0–300 s):** Optionally holds dirty overlays in the crash-safe SSD journal until the oldest live write reaches `defer_write_secs`, allowing repeated overwrites to coalesce into a single final HDD write and short-lived temporary files to be discarded via `UNMAP` before touching the HDD. Bypassed immediately under journal fill pressure (`>= 50%` fill, `>= 50%` `max_dirty_bytes`, or `urgent`), for crash-recovered overlays, and on explicit flush / mode switch / sleep / clean shutdown.
   - Yields immediately to foreground reads (`fg_reads_in_flight > 0` / `fg_idle_gap`), scales down when `hdd_latency_ewma_us` exceeds `smr_latency_threshold_us` (SMR drive protection), and coordinates backpressure smoothly via `urgent` + `space_wait` condvar instead of stalling foreground writers to 0 MB/s.
   - **Strict durability order:** (1) write coalesced aligned runs via `hdd.write_batch()` + `hdd.flush()`, (2) bump block versions + invalidate read cache, (3) persist `flushed_seq` + `journal_head` in the alternating superblock, (4) reclaim ring space (`journal.complete`), wake waiting writers, and promote `read_after_write` blocks when `write_to_read_promotion` is enabled.
 - **Crash Recovery:** Scans forward from `journal_head` verifying contiguous `seq_no`, header CRC32C, and payload CRC32C, rebuilding the dirty overlay index cleanly.
@@ -111,10 +112,10 @@ App / Game reads D:
 
 - **Sharded S3-FIFO (`eviction.rs`):** 64 `RwLock` shards for concurrent read hits with atomic per-entry hit counters (capped at 3), `small` probation queue (default 10%), `main` queue (90%), and `ghost` list for scan resistance.
 - **Decaying Frequency Sketch (`sketch.rs`):** 4-row 4-bit Count-Min Sketch with conservative increments and periodic halving based on total bytes read (`decay_interval_gb`).
-- **Workload Profiles (`seq_detect.rs`):**
-  - `Balanced`: caches sequential streams after repeated hits (`sequential_promotion_hits >= 2`).
-  - `GamingAndApps`: bypasses long sequential reads (`>= 256 KiB`) to preserve random asset hot sets and reduce SSD wear.
-  - `MediaAndVideo`: caches sequential streams (`hits >= 1`) with 4-block async read-ahead.
+- **Workload Profiles (`seq_detect.rs`, `protocol`):**
+  - `Balanced`: caches sequential streams after repeated hits (`sequential_promotion_hits >= 2`), 10 s defer-write delay.
+  - `GamingAndApps`: bypasses long sequential reads (`>= 256 KiB`) to preserve random asset hot sets and reduce SSD wear, 30 s defer-write delay.
+  - `MediaAndVideo`: caches sequential streams (`hits >= 1`) with 4-block async read-ahead, 0 s (immediate) defer-write delay.
   - `Custom`: arbitrary policy knobs.
 - **Rules & Pre-warming (`rules.rs`):**
   - Resolves NTFS file-to-volume extents via `FSCTL_GET_RETRIEVAL_POINTERS` and tracks volume updates via `FSCTL_QUERY_USN_JOURNAL` (or virtual extents in sandbox mode).

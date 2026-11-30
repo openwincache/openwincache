@@ -64,6 +64,33 @@ export global Fmt {
         if (gb <= 0) { return "Never"; }
         return gb + " GB read";
     }
+    public pure function defer-to-step(secs: int) -> int {
+        if (secs <= 2) { return 0; }
+        if (secs <= 7) { return 1; }
+        if (secs <= 12) { return 2; }
+        if (secs <= 22) { return 3; }
+        if (secs <= 45) { return 4; }
+        if (secs <= 90) { return 5; }
+        if (secs <= 210) { return 6; }
+        return 7;
+    }
+    public pure function step-to-defer(step: int) -> int {
+        if (step <= 0) { return 0; }
+        if (step == 1) { return 5; }
+        if (step == 2) { return 10; }
+        if (step == 3) { return 15; }
+        if (step == 4) { return 30; }
+        if (step == 5) { return 60; }
+        if (step == 6) { return 120; }
+        return 300;
+    }
+    public pure function fmt-defer(secs: int) -> string {
+        if (secs <= 0) { return "Off"; }
+        if (secs >= 60 && Math.mod(secs, 60) == 0) {
+            return (secs / 60) + " min";
+        }
+        return secs + " s";
+    }
 }
 
 // Scrollable page body with Settings-app padding and a readable max width.
@@ -323,6 +350,7 @@ export component PerformancePage inherits Page {
     in-out property <int> readahead-blocks: 0;
     in-out property <int> probation-pct: 10;
     in-out property <bool> write-to-read: true;
+    in-out property <int> defer-write-secs: 10;
     in-out property <int> decay-gb: 64;
 
     callback select-profile(string);
@@ -437,6 +465,26 @@ export component PerformancePage inherits Page {
             enabled: root.is-write-back;
             checked <=> root.write-to-read;
             toggled => { root.policy-dirty = true; }
+        }
+    }
+    SettingsCard {
+        icon: @image-url("icons/clock.svg");
+        title: "Defer-write delay";
+        enabled: root.is-write-back;
+        description: root.is-write-back
+            ? "Wait before flushing dirty writes to the hard drive so repeated changes merge and short-lived temp files are skipped. Flushes early if the write buffer fills up."
+            : "Applies in Write-back mode only. In Write-through mode, writes go straight to the hard drive.";
+        SliderTrailing {
+            enabled: root.is-write-back;
+            minimum: 0;
+            maximum: 7;
+            step: 1;
+            value: Fmt.defer-to-step(root.defer-write-secs);
+            value-text: Fmt.fmt-defer(root.defer-write-secs);
+            changed(v) => {
+                root.defer-write-secs = Fmt.step-to-defer(Math.round(v));
+                root.policy-dirty = true;
+            }
         }
     }
     SettingsCard {

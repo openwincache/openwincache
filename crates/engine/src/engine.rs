@@ -522,13 +522,16 @@ impl CacheEngine {
         let promo_pending = Arc::new(AtomicUsize::new(0));
         let promo_pending_flush = promo_pending.clone();
         let bv_for_flush = block_versions.clone();
+        let mut initial_policy = cfg.policy.clone();
+        initial_policy.defer_write_secs =
+            initial_policy.defer_write_secs.min(openwincache_protocol::MAX_DEFER_WRITE_SECS);
         let flusher_ctx = Arc::new(FlusherContext {
             hdd: hdd.clone(),
             journal: journal.clone(),
             read_cache: read_cache.clone(),
             sb_mgr: sb_mgr.clone(),
             sb_state: Mutex::new(sb.clone()),
-            policy: RwLock::new(cfg.policy.clone()),
+            policy: RwLock::new(initial_policy),
             block_size,
             fg_reads_in_flight: AtomicUsize::new(0),
             last_fg_read_ns: AtomicU64::new(0),
@@ -1456,7 +1459,11 @@ impl CacheEngine {
         // Wake the flusher if we discarded dirty overlays so it can promptly reclaim journal ring
         // space (with zero HDD writes when whole batches were discarded).
         if discarded > 0 {
-            self.flusher_ctx.notify_flusher();
+            if self.journal.dirty_bytes() == 0 {
+                self.flusher_ctx.wake_flusher();
+            } else {
+                self.flusher_ctx.notify_flusher();
+            }
         }
         Ok(discarded)
     }
@@ -1489,11 +1496,14 @@ impl CacheEngine {
 
     pub fn set_policy(&self, mut policy: EnginePolicy) -> WorkloadProfile {
         policy.block_size_kb = (self.block_size / 1024) as u32;
+        policy.defer_write_secs =
+            policy.defer_write_secs.min(openwincache_protocol::MAX_DEFER_WRITE_SECS);
         self.read_cache.set_probation_pct(policy.probation_ratio_pct);
         self.policy_decay_gb.store(policy.decay_interval_gb, Ordering::Relaxed);
         self.policy_readahead.store(policy.readahead_blocks, Ordering::Relaxed);
         let p = policy.detect_profile();
         *self.flusher_ctx.policy.write() = policy;
+        self.flusher_ctx.wake_flusher();
         p
     }
 
@@ -1504,6 +1514,7 @@ impl CacheEngine {
         self.policy_decay_gb.store(pol.decay_interval_gb, Ordering::Relaxed);
         self.policy_readahead.store(pol.readahead_blocks, Ordering::Relaxed);
         *self.flusher_ctx.policy.write() = pol.clone();
+        self.flusher_ctx.wake_flusher();
         pol
     }
 

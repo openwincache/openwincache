@@ -168,6 +168,12 @@ impl FlusherContext {
         }
     }
 
+    /// Unconditionally wakes the background flusher (even while holding in a defer-write window).
+    pub fn wake_flusher(&self) {
+        let _g = self.wake.0.lock();
+        self.wake.1.notify_all();
+    }
+
     /// Signals urgent high-pressure draining (e.g. journal >= 70% full or writer backpressure).
     pub fn signal_urgent(&self) {
         self.urgent.store(true, Ordering::SeqCst);
@@ -333,10 +339,26 @@ impl TrickleFlusher {
         ctx.flusher_sleeping.store(false, Ordering::Release);
     }
 
+    /// Sleeps during a defer-write hold window without marking `flusher_sleeping = true`, so
+    /// routine foreground writes do not churn-wake the flusher on every I/O while `signal_urgent`,
+    /// `wake_flusher` (policy/profile changes, full UNMAP), and `stop` still wake it immediately.
+    fn wait_defer(ctx: &FlusherContext, stop: &AtomicBool, dur: Duration) {
+        if dur.is_zero() || stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut g = ctx.wake.0.lock();
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        ctx.wake.1.wait_for(&mut g, dur);
+    }
+
     fn run(ctx: Arc<FlusherContext>, stop: Arc<AtomicBool>, fg_idle_gap: Duration) {
         const MICRO_COALESCE_NS: u64 = 4_000_000; // 4 ms micro-burst coalescing for tiny writes
         const MICRO_COALESCE_BYTES: u64 = 512 * 1024;
         const FG_RECENT_NS: u64 = 250_000_000; // 250 ms foreground-read contention window
+        const DEFER_HIGH_WATER_FILL_PCT: f64 = 50.0;
+        const DEFER_POLL_SLICE: Duration = Duration::from_millis(250);
 
         while !stop.load(Ordering::SeqCst) {
             if ctx.paused.load(Ordering::Relaxed) || !ctx.journal.has_dirty() {
@@ -352,6 +374,30 @@ impl TrickleFlusher {
                 continue;
             }
             let urgent = ctx.urgent.load(Ordering::Relaxed);
+            let fill = ctx.journal.fill_pct();
+            let pol = ctx.policy.read().clone();
+
+            // Defer-write hold window: hold dirty overlays in the crash-safe SSD journal until the
+            // oldest live write reaches `defer_write_secs`, so repeated overwrites coalesce into a
+            // single final HDD write and short-lived temp files drop via UNMAP before hitting HDD.
+            // Bypass immediately under pressure (urgent, >=50% journal fill, or >=50% max dirty),
+            // when all overlays were UNMAP'd (reclaim ring with 0 HDD writes), or after recovery.
+            if !urgent
+                && pol.defer_write_secs > 0
+                && fill < DEFER_HIGH_WATER_FILL_PCT
+                && ctx.journal.dirty_bytes() < pol.max_dirty_bytes / 2
+            {
+                if let Some(Some(oldest)) = ctx.journal.oldest_live_written_at() {
+                    let defer = Duration::from_secs(pol.defer_write_secs as u64);
+                    let elapsed = oldest.elapsed();
+                    if elapsed < defer {
+                        ctx.paused_for_fg.store(false, Ordering::Relaxed);
+                        Self::wait_defer(&ctx, &stop, (defer - elapsed).min(DEFER_POLL_SLICE));
+                        continue;
+                    }
+                }
+            }
+
             if !urgent && ctx.fg_reads_in_flight.load(Ordering::Relaxed) > 0 {
                 ctx.paused_for_fg.store(true, Ordering::Relaxed);
                 Self::wait_interruptible(&ctx, &stop, Duration::from_millis(2));
@@ -377,8 +423,6 @@ impl TrickleFlusher {
                 }
             }
 
-            let fill = ctx.journal.fill_pct();
-            let pol = ctx.policy.read().clone();
             let smr_slow =
                 ctx.hdd_latency_ewma_us.load(Ordering::Relaxed) > pol.smr_latency_threshold_us;
             let fg_recent = last_fg_ns > 0 && now_ns.saturating_sub(last_fg_ns) < FG_RECENT_NS;

@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub const REC_ALIGN: u64 = 4096;
 pub const HDR_LEN: usize = 64;
@@ -43,6 +44,9 @@ struct Overlay {
     segments: Vec<LiveSegment>,
     end_l: u64,
     read_after_write: AtomicBool,
+    /// Monotonic instant when this overlay was appended (`None` for crash-recovered overlays,
+    /// which are flushed immediately without waiting for `defer_write_secs`).
+    written_at: Option<Instant>,
 }
 
 impl Overlay {
@@ -227,6 +231,19 @@ impl WriteBackJournal {
         self.has_overlays.load(Ordering::Acquire)
     }
 
+    /// Returns the append timestamp of the oldest overlay that still has live (non-UNMAP'd) data.
+    ///
+    /// - `None`: no live dirty bytes remain (journal is empty or all overlays were UNMAP'd).
+    /// - `Some(None)`: oldest live overlay was crash-recovered and should flush immediately.
+    /// - `Some(Some(t))`: oldest live overlay was written at monotonic instant `t`.
+    pub fn oldest_live_written_at(&self) -> Option<Option<Instant>> {
+        let s = self.state.read();
+        s.overlays
+            .values()
+            .find(|ov| !ov.segments.is_empty())
+            .map(|ov| ov.written_at)
+    }
+
     fn encode_header(flags: u32, seq: u64, hdd_offset: u64, len: u32, rec_bytes: u32, data_crc: u32) -> [u8; HDR_LEN] {
         let mut h = [0u8; HDR_LEN];
         h[0..4].copy_from_slice(MAGIC);
@@ -260,13 +277,23 @@ impl WriteBackJournal {
         ))
     }
 
-    fn insert_overlay(&self, st: &mut JState, seq: u64, hdd_offset: u64, len: u32, data_off: u64, end_l: u64) {
+    fn insert_overlay(
+        &self,
+        st: &mut JState,
+        seq: u64,
+        hdd_offset: u64,
+        len: u32,
+        data_off: u64,
+        end_l: u64,
+        written_at: Option<Instant>,
+    ) {
         st.overlays.insert(
             seq,
             Overlay {
                 segments: vec![LiveSegment { hdd_offset, len, data_off }],
                 end_l,
                 read_after_write: AtomicBool::new(false),
+                written_at,
             },
         );
         let b0 = hdd_offset / self.block_size;
@@ -324,7 +351,7 @@ impl WriteBackJournal {
                     break;
                 }
                 let end_l = p + rb;
-                j.insert_overlay(&mut st, seq, hdd_off, len, base + phys + HDR_LEN as u64, end_l);
+                j.insert_overlay(&mut st, seq, hdd_off, len, base + phys + HDR_LEN as u64, end_l, None);
                 p = end_l;
                 expected += 1;
             }
@@ -378,7 +405,15 @@ impl WriteBackJournal {
         })?;
         let mut s = self.state.write();
         let end_l = tail + rec_bytes;
-        self.insert_overlay(&mut s, seq, hdd_offset, data.len() as u32, self.base + phys + HDR_LEN as u64, end_l);
+        self.insert_overlay(
+            &mut s,
+            seq,
+            hdd_offset,
+            data.len() as u32,
+            self.base + phys + HDR_LEN as u64,
+            end_l,
+            Some(Instant::now()),
+        );
         s.tail_l = end_l;
         s.next_seq = seq + 1;
         Ok(seq)

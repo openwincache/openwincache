@@ -930,3 +930,140 @@ fn data_writes_away_from_metadata_samples_avoid_hdd_hash_seeks_and_idle_shutdown
         eng.shutdown().unwrap();
     }
 }
+
+#[test]
+fn defer_write_holds_coalesces_overwrites_and_skips_unmapped_temps() {
+    let (hdd, ssd) = mk_devs(16, 8, 0, 0, 0);
+    let mut pol = EnginePolicy::for_profile(WorkloadProfile::Balanced);
+    pol.defer_write_secs = 2;
+    let eng = CacheEngine::new(
+        hdd.clone(),
+        ssd,
+        EngineConfig {
+            cache_mode: CacheMode::WriteBack,
+            policy: pol,
+            fg_idle_gap: Duration::from_millis(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Repeatedly overwrite block 0 (v1 -> v2 -> v3) and write a short-lived temp file at block 4.
+    eng.write(0, &vec![0x11u8; 65536], false).unwrap();
+    eng.write(4 * 65536, &vec![0xEEu8; 65536], false).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    eng.write(0, &vec![0x22u8; 65536], false).unwrap();
+    eng.write(0, &vec![0x33u8; 65536], false).unwrap();
+
+    // Still well inside the 2s defer window: nothing should have been flushed to HDD yet.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(hdd.stats().writes(), 0, "dirty writes must wait during defer-write window");
+    assert!(eng.telemetry().dirty_bytes > 0);
+
+    // Delete the short-lived temp file (block 4) via SCSI UNMAP before the timer expires.
+    let discarded = eng.unmap(&[(4 * 65536, 65536)]).unwrap();
+    assert_eq!(discarded, 65536);
+
+    // Wait for the 2s defer-write window to elapse and flush cleanly on its own.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while eng.telemetry().dirty_bytes > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(eng.telemetry().dirty_bytes, 0, "deferred dirty writes must flush after delay");
+
+    // All 3 overwrites to block 0 coalesced into a single 64 KiB HDD write, and UNMAP'd block 4
+    // never touched the HDD at all.
+    assert_eq!(
+        hdd.stats().bytes_written(),
+        65536,
+        "expected exactly one coalesced 64 KiB HDD write (not 3 overwrites or temp block)"
+    );
+    let mut b0 = vec![0u8; 65536];
+    let mut b4 = vec![0u8; 65536];
+    hdd.read_at(0, &mut b0).unwrap();
+    hdd.read_at(4 * 65536, &mut b4).unwrap();
+    assert!(b0.iter().all(|&x| x == 0x33), "final coalesced version must land on HDD");
+    assert!(b4.iter().all(|&x| x == 0), "UNMAP'd temp block must never touch HDD");
+
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn defer_write_wakes_on_policy_change_high_water_and_crash_recovery() {
+    let (hdd, ssd) = mk_devs(16, 4, 0, 0, 0);
+    let mut pol = EnginePolicy::for_profile(WorkloadProfile::Balanced);
+    pol.defer_write_secs = 60;
+    let eng = CacheEngine::new(
+        hdd.clone(),
+        ssd.clone(),
+        EngineConfig {
+            cache_mode: CacheMode::WriteBack,
+            policy: pol.clone(),
+            fg_idle_gap: Duration::from_millis(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Long 60s defer holds a small write, then switching to MediaAndVideo (0s) wakes immediately.
+    eng.write(0, &vec![0xAAu8; 65536], false).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(hdd.stats().writes(), 0, "60s defer must hold small write");
+
+    eng.set_profile(WorkloadProfile::MediaAndVideo);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while eng.telemetry().dirty_bytes > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(eng.telemetry().dirty_bytes, 0, "lowering defer delay via profile must wake flusher");
+
+    // 2. Restore 60s defer and exceed 50% of the ~490 KiB journal -> high-water mark flushes early.
+    eng.set_policy(pol.clone());
+    let jcap = eng.telemetry().journal_capacity_bytes;
+    let writes_before = hdd.stats().writes();
+    let chunk = vec![0xBBu8; 65536];
+    let blocks_to_half = ((jcap / 2) / 65536) + 2;
+    for b in 1..=blocks_to_half {
+        eng.write(b * 65536, &chunk, false).unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while hdd.stats().writes() == writes_before && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        hdd.stats().writes() > writes_before,
+        "high-water journal fill (>=50%) must bypass defer-write delay"
+    );
+    eng.flush_all_dirty().unwrap();
+
+    // 3. Crash-recovered overlays flush immediately on restart even when defer_write_secs is 60.
+    eng.pause_flusher(true);
+    eng.write(10 * 65536, &vec![0xCCu8; 65536], true).unwrap();
+    assert!(eng.telemetry().dirty_bytes >= 65536);
+    drop(eng);
+
+    let eng2 = CacheEngine::new(
+        hdd.clone(),
+        ssd,
+        EngineConfig {
+            cache_mode: CacheMode::WriteBack,
+            policy: pol,
+            fg_idle_gap: Duration::from_millis(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while eng2.telemetry().dirty_bytes > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        eng2.telemetry().dirty_bytes,
+        0,
+        "crash-recovered overlays must flush immediately without waiting for defer_write_secs"
+    );
+    let mut b10 = vec![0u8; 65536];
+    hdd.read_at(10 * 65536, &mut b10).unwrap();
+    assert!(b10.iter().all(|&x| x == 0xCC));
+    eng2.shutdown().unwrap();
+}

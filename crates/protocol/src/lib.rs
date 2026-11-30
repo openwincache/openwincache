@@ -32,6 +32,15 @@ pub enum WorkloadProfile {
     Custom,
 }
 
+/// Maximum configurable write-back defer-write delay (5 minutes).
+pub const MAX_DEFER_WRITE_SECS: u32 = 300;
+/// Default defer-write delay for the `Balanced` profile (and legacy configs missing the field).
+pub const DEFAULT_DEFER_WRITE_SECS: u32 = 10;
+
+fn default_defer_write_secs() -> u32 {
+    DEFAULT_DEFER_WRITE_SECS
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EnginePolicy {
     pub block_size_kb: u32,
@@ -46,6 +55,11 @@ pub struct EnginePolicy {
     pub flusher_min_bw_pct: u8,
     pub flusher_max_bw_pct: u8,
     pub smr_latency_threshold_us: u64,
+    /// Seconds to hold dirty writes in the SSD write-back journal before background flushing to
+    /// the HDD (`0` = flush immediately; clamped to `MAX_DEFER_WRITE_SECS`). High-water journal
+    /// fill, explicit flushes, mode switches, sleep, and clean shutdown always flush immediately.
+    #[serde(default = "default_defer_write_secs")]
+    pub defer_write_secs: u32,
 }
 
 impl EnginePolicy {
@@ -63,6 +77,7 @@ impl EnginePolicy {
             flusher_min_bw_pct: 40,
             flusher_max_bw_pct: 80,
             smr_latency_threshold_us: 200_000,
+            defer_write_secs: DEFAULT_DEFER_WRITE_SECS,
         };
         match p {
             WorkloadProfile::Balanced | WorkloadProfile::Custom => base,
@@ -71,6 +86,7 @@ impl EnginePolicy {
                 sequential_threshold_kb: 256,
                 sequential_promotion_hits: 1,
                 readahead_blocks: 0,
+                defer_write_secs: 30,
                 ..base
             },
             WorkloadProfile::MediaAndVideo => EnginePolicy {
@@ -78,6 +94,7 @@ impl EnginePolicy {
                 sequential_promotion_hits: 1,
                 readahead_blocks: 4,
                 decay_interval_gb: 256,
+                defer_write_secs: 0,
                 ..base
             },
         }
@@ -451,9 +468,38 @@ mod tests {
         for p in [WorkloadProfile::Balanced, WorkloadProfile::GamingAndApps, WorkloadProfile::MediaAndVideo] {
             assert_eq!(EnginePolicy::for_profile(p).detect_profile(), p);
         }
+        assert_eq!(EnginePolicy::for_profile(WorkloadProfile::Balanced).defer_write_secs, 10);
+        assert_eq!(EnginePolicy::for_profile(WorkloadProfile::GamingAndApps).defer_write_secs, 30);
+        assert_eq!(EnginePolicy::for_profile(WorkloadProfile::MediaAndVideo).defer_write_secs, 0);
+
         let mut c = EnginePolicy::for_profile(WorkloadProfile::Balanced);
         c.readahead_blocks = 9;
         assert_eq!(c.detect_profile(), WorkloadProfile::Custom);
+
+        let mut d = EnginePolicy::for_profile(WorkloadProfile::Balanced);
+        d.defer_write_secs = 60;
+        assert_eq!(d.detect_profile(), WorkloadProfile::Custom);
+    }
+
+    #[test]
+    fn legacy_engine_policy_json_defaults_defer_write_secs() {
+        let legacy = r#"{
+            "block_size_kb": 64,
+            "sequential_bypass": false,
+            "sequential_threshold_kb": 512,
+            "sequential_promotion_hits": 2,
+            "decay_interval_gb": 64,
+            "readahead_blocks": 0,
+            "probation_ratio_pct": 10,
+            "write_to_read_promotion": true,
+            "max_dirty_bytes": 4294967296,
+            "flusher_min_bw_pct": 40,
+            "flusher_max_bw_pct": 80,
+            "smr_latency_threshold_us": 200000
+        }"#;
+        let pol: EnginePolicy = serde_json::from_str(legacy).unwrap();
+        assert_eq!(pol.defer_write_secs, DEFAULT_DEFER_WRITE_SECS);
+        assert_eq!(pol.detect_profile(), WorkloadProfile::Balanced);
     }
 
     #[test]

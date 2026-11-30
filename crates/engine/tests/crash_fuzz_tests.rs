@@ -64,7 +64,7 @@ fn write_back_crash_fuzz_220_runs_zero_corruption() {
             EngineConfig {
                 service_mode: ServiceMode::Sandbox,
                 cache_mode: CacheMode::WriteBack,
-                policy: EnginePolicy::default(),
+                policy: EnginePolicy { defer_write_secs: 0, ..EnginePolicy::default() },
                 iscsi_endpoint: "127.0.0.1:0".into(),
                 fg_idle_gap: Duration::from_millis(0),
                 ..Default::default()

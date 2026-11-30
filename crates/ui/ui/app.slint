@@ -105,6 +105,7 @@ export component AppWindow inherits Window {
     in-out property <int> readahead-blocks: 0;
     in-out property <int> probation-pct: 10;
     in-out property <bool> write-to-read: true;
+    in-out property <int> defer-write-secs: 10;
     in-out property <int> decay-gb: 64;
 
     // Updates & release notes state
@@ -530,6 +531,7 @@ export component AppWindow inherits Window {
                 readahead-blocks <=> root.readahead-blocks;
                 probation-pct <=> root.probation-pct;
                 write-to-read <=> root.write-to-read;
+                defer-write-secs <=> root.defer-write-secs;
                 decay-gb <=> root.decay-gb;
 
                 select-profile(p) => { root.select-profile(p); }

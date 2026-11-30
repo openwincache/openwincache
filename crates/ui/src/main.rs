@@ -1052,6 +1052,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pol.readahead_blocks = a.get_readahead_blocks().max(0) as u32;
                 pol.probation_ratio_pct = a.get_probation_pct().clamp(1, 90) as u8;
                 pol.write_to_read_promotion = a.get_write_to_read();
+                pol.defer_write_secs = a
+                    .get_defer_write_secs()
+                    .clamp(0, openwincache_protocol::MAX_DEFER_WRITE_SECS as i32)
+                    as u32;
                 let _ = tx.send(UiCmd::Ipc(IpcRequest::SetPolicy(pol)));
             }
         });
@@ -1503,6 +1507,7 @@ fn sync_policy_to_ui(a: &AppWindow, profile: WorkloadProfile, pol: &EnginePolicy
     a.set_readahead_blocks(pol.readahead_blocks as i32);
     a.set_probation_pct(pol.probation_ratio_pct as i32);
     a.set_write_to_read(pol.write_to_read_promotion);
+    a.set_defer_write_secs(pol.defer_write_secs as i32);
     a.set_decay_gb(pol.decay_interval_gb as i32);
 }
 

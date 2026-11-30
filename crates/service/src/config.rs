@@ -1,7 +1,7 @@
 //! Persistent configuration loader/saver for `openwincache-svc` production mode.
 
 use anyhow::{Context, Result};
-use openwincache_protocol::SetupConfig;
+use openwincache_protocol::{EnginePolicy, SetupConfig, WorkloadProfile};
 use std::path::{Path, PathBuf};
 
 /// Default persistent config location (`%ProgramData%\OpenWinCache\config.json`).
@@ -16,8 +16,19 @@ pub fn default_config_path() -> PathBuf {
 pub fn load_config(path: &Path) -> Result<Option<SetupConfig>> {
     match std::fs::read_to_string(path) {
         Ok(raw) => {
-            let cfg: SetupConfig = serde_json::from_str(&raw)
+            let val: serde_json::Value = serde_json::from_str(&raw)
                 .with_context(|| format!("failed to parse config {}", path.display()))?;
+            let has_defer_field = val
+                .get("policy")
+                .and_then(|p| p.get("defer_write_secs"))
+                .is_some();
+            let mut cfg: SetupConfig = serde_json::from_value(val)
+                .with_context(|| format!("failed to parse config {}", path.display()))?;
+            // Preserve non-Custom profile identity when upgrading a pre-defer-write config.json.
+            if !has_defer_field && cfg.profile != WorkloadProfile::Custom {
+                cfg.policy.defer_write_secs =
+                    EnginePolicy::for_profile(cfg.profile).defer_write_secs;
+            }
             Ok(Some(cfg))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -86,5 +97,49 @@ mod tests {
         assert!(load_config(&path).unwrap().is_none());
         // Deleting a second time is a no-op
         delete_config(&path).unwrap();
+    }
+
+    #[test]
+    fn legacy_config_without_defer_write_inherits_profile_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        for (profile, expected_defer) in [
+            (WorkloadProfile::Balanced, 10),
+            (WorkloadProfile::GamingAndApps, 30),
+            (WorkloadProfile::MediaAndVideo, 0),
+        ] {
+            let cfg = SetupConfig {
+                profile,
+                policy: EnginePolicy::for_profile(profile),
+                ..Default::default()
+            };
+            let mut val = serde_json::to_value(&cfg).unwrap();
+            val.get_mut("policy")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("defer_write_secs");
+            std::fs::write(&path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+
+            let loaded = load_config(&path).unwrap().unwrap();
+            assert_eq!(loaded.policy.defer_write_secs, expected_defer);
+            assert_eq!(loaded.policy.detect_profile(), profile);
+        }
+
+        // Explicit defer_write_secs is always preserved verbatim.
+        let mut custom = SetupConfig {
+            profile: WorkloadProfile::Custom,
+            policy: EnginePolicy { defer_write_secs: 45, ..EnginePolicy::default() },
+            ..Default::default()
+        };
+        save_config(&path, &custom).unwrap();
+        let loaded = load_config(&path).unwrap().unwrap();
+        assert_eq!(loaded.policy.defer_write_secs, 45);
+        assert_eq!(loaded.policy.detect_profile(), WorkloadProfile::Custom);
+        custom.policy.defer_write_secs = 0;
+        save_config(&path, &custom).unwrap();
+        let loaded_zero = load_config(&path).unwrap().unwrap();
+        assert_eq!(loaded_zero.policy.defer_write_secs, 0);
     }
 }

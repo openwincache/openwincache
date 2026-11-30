@@ -104,6 +104,9 @@ enum Cmd {
         /// Keep newly written files in the read cache (Write-back mode only)
         #[arg(long)]
         write_to_read: Option<bool>,
+        /// Seconds to wait before flushing dirty writes to HDD (Write-back mode only; 0..300, 0 = immediate)
+        #[arg(long)]
+        defer_write_secs: Option<u32>,
         /// Usage history window in GB read before older popularity scores halve (0 disables)
         #[arg(long)]
         decay_gb: Option<u64>,
@@ -350,7 +353,15 @@ fn main() -> Result<()> {
                 println!("{msg}");
             }
         }
-        Cmd::Policy { seq_bypass, seq_threshold_kb, readahead, probation_pct, write_to_read, decay_gb } => {
+        Cmd::Policy {
+            seq_bypass,
+            seq_threshold_kb,
+            readahead,
+            probation_pct,
+            write_to_read,
+            defer_write_secs,
+            decay_gb,
+        } => {
             let mut cur = match send(&pipe, &IpcRequest::GetPolicy)? {
                 IpcResponse::Policy { policy, .. } => policy,
                 _ => EnginePolicy::default(),
@@ -360,6 +371,9 @@ fn main() -> Result<()> {
             if let Some(v) = readahead { cur.readahead_blocks = v; }
             if let Some(v) = probation_pct { cur.probation_ratio_pct = v; }
             if let Some(v) = write_to_read { cur.write_to_read_promotion = v; }
+            if let Some(v) = defer_write_secs {
+                cur.defer_write_secs = v.min(openwincache_protocol::MAX_DEFER_WRITE_SECS);
+            }
             if let Some(v) = decay_gb { cur.decay_interval_gb = v; }
             if let IpcResponse::Ok(msg) = send(&pipe, &IpcRequest::SetPolicy(cur))? {
                 println!("{msg}");
@@ -742,7 +756,7 @@ fn run_crash_fuzz(iterations: usize, hdd_mb: u64, cache_mb: u64) -> Result<()> {
             EngineConfig {
                 service_mode: ServiceMode::Sandbox,
                 cache_mode: CacheMode::WriteBack,
-                policy: EnginePolicy::default(),
+                policy: EnginePolicy { defer_write_secs: 0, ..EnginePolicy::default() },
                 iscsi_endpoint: "127.0.0.1:0".into(),
                 fg_idle_gap: Duration::from_millis(0),
                 ..Default::default()
@@ -1214,7 +1228,7 @@ fn run_perf_bench() -> Result<()> {
             EngineConfig {
                 service_mode: ServiceMode::Sandbox,
                 cache_mode: CacheMode::WriteBack,
-                policy: EnginePolicy::default(),
+                policy: EnginePolicy { defer_write_secs: 0, ..EnginePolicy::default() },
                 iscsi_endpoint: "127.0.0.1:0".into(),
                 fg_idle_gap: Duration::from_millis(15),
                 ..Default::default()
