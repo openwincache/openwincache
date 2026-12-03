@@ -1,0 +1,21 @@
+{
+  "name": "OpenWinCache",
+  "short_name": "OpenWinCache",
+  "description": "Free, open-source SSD caching for secondary hard drives on Windows 10 and Windows 11.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1E1E1E",
+  "theme_color": "#0067C0",
+  "icons": [
+    {
+      "src": "logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}

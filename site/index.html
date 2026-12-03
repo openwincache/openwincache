@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenWinCache | Free SSD Caching for Hard Drives on Windows 10 &amp; 11</title>
+  <meta name="description" content="Free, open-source SSD caching for secondary hard drives on Windows 10 and 11. Speed up games, apps, and large drives with read and write-back caching without formatting your drive.">
+  <meta name="keywords" content="OpenWinCache, SSD cache Windows 11, SSD cache Windows 10, PrimoCache alternative, AMD StoreMI alternative, Intel Optane alternative, use SSD as cache for HDD, write-back cache Windows, secondary drive accelerator">
+  <meta name="author" content="OpenWinCache">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+  <link rel="canonical" href="https://openwincache.github.io/">
+  <link rel="icon" href="logo.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#0067C0">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:site_name" content="OpenWinCache">
+  <meta property="og:title" content="OpenWinCache: Free SSD Caching for Hard Drives on Windows 10 &amp; 11">
+  <meta property="og:description" content="Speed up a secondary hard drive using spare space on your SSD. Free, open-source alternative to PrimoCache and AMD StoreMI with no drive formatting and no custom kernel drivers.">
+  <meta property="og:url" content="https://openwincache.github.io/">
+  <meta property="og:image" content="https://openwincache.github.io/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="OpenWinCache: Free SSD caching for secondary hard drives on Windows 10 and Windows 11">
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="OpenWinCache: Free SSD Caching for Hard Drives on Windows">
+  <meta name="twitter:description" content="Free, open-source SSD read and write-back caching for Windows 10 and 11 hard drives. Keeps NTFS intact, works with Secure Boot and anti-cheat.">
+  <meta name="twitter:image" content="https://openwincache.github.io/og-image.png">
+  <meta name="twitter:image:alt" content="OpenWinCache Windows SSD caching preview">
+
+  <!-- Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="styles.css">
+
+  <!-- Structured Data for Google -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "WebSite",
+    "name": "OpenWinCache",
+    "url": "https://openwincache.github.io/"
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "OpenWinCache",
+    "operatingSystem": "Windows 10, Windows 11",
+    "applicationCategory": "UtilitiesApplication",
+    "applicationSubCategory": "Disk and Storage Caching",
+    "softwareVersion": "0.5.0",
+    "description": "Free, open-source SSD caching software for secondary hard drives on Windows 10 and Windows 11 with persistent read caching, optional write-back defer-write delay, workload profiles, and per-folder rules.",
+    "featureList": [
+      "Persistent SSD read cache across restarts, sleep, and updates",
+      "Optional Write-Back mode with configurable defer-write delay (Off to 5 minutes)",
+      "No custom kernel drivers (compatible with Secure Boot, Memory Integrity, and anti-cheat)",
+      "Non-destructive caching that keeps standard Windows NTFS intact",
+      "Workload presets (Balanced, Gaming & apps, Media & video, Custom) and folder pin/exclude rules"
+    ],
+    "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+    "url": "https://openwincache.github.io/",
+    "downloadUrl": "https://github.com/openwincache/openwincache/releases/latest",
+    "screenshot": "https://openwincache.github.io/og-image.png",
+    "softwareRequirements": "Windows 10 or Windows 11 (64-bit)",
+    "publisher": {
+      "@type": "Organization",
+      "name": "OpenWinCache",
+      "url": "https://github.com/openwincache/openwincache",
+      "logo": "https://openwincache.github.io/logo.svg"
+    },
+    "sameAs": [
+      "https://github.com/openwincache/openwincache",
+      "https://github.com/openwincache/openwincache/releases"
+    ],
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "Can I cache my Windows C: boot drive?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "No. OpenWinCache only caches secondary hard drives (such as D: or E:) because Windows boots from C: before background services start. Most modern PCs already run Windows on an SSD and keep a larger hard drive for games and media, so you can store the cache file on C: and speed up your secondary drive."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Will this format my hard drive or lock my files?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "No. Your hard drive remains standard Windows NTFS. If you disable caching or uninstall OpenWinCache, your drive goes straight back to normal direct access with all your files intact."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Does it work with Secure Boot, Memory Integrity, and game anti-cheat?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. Because OpenWinCache does not install custom kernel drivers, Secure Boot, Windows security features, and anti-cheat software continue to work normally."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Is Write-Back mode safe if power goes out?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Pending writes are stored in a verified journal on your SSD and saved to the hard drive automatically on shutdown, sleep, or manual flush. Write-Through mode is still the safest choice if you do not have a UPS, and you should always keep backups of important files."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Why does Windows SmartScreen warn about the installer?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "OpenWinCache is a free community open-source project and does not have a paid EV code-signing certificate yet. If Windows shows 'Windows protected your PC', click More info and Run anyway. Every release is built publicly on GitHub Actions."
+        }
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="OpenWinCache home">
+        <img src="logo.svg" alt="OpenWinCache icon" width="30" height="30">
+        <span>OpenWinCache</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#how-it-works">How it works</a>
+        <a href="#features">Features</a>
+        <a href="#compare">Compare</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/openwincache/openwincache" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle light or dark theme" title="Toggle light or dark theme">
+          <svg class="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path>
+            <path d="M12 20v2"></path>
+            <path d="M4.93 4.93l1.41 1.41"></path>
+            <path d="M17.66 17.66l1.41 1.41"></path>
+            <path d="M2 12h2"></path>
+            <path d="M20 12h2"></path>
+            <path d="M4.93 19.07l1.41-1.41"></path>
+            <path d="M17.66 6.34l1.41-1.41"></path>
+          </svg>
+          <svg class="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <a class="btn btn-sm btn-primary js-download-link" href="https://github.com/openwincache/openwincache/releases/latest">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12"></path>
+            <path d="M7 10l5 5 5-5"></path>
+            <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path>
+          </svg>
+          <span>Download</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <section id="top" class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <h1>Make your hard drive feel like an SSD.</h1>
+          <p class="hero-lead">
+            OpenWinCache uses spare space on your SSD to speed up a secondary hard drive on Windows 10 and Windows 11. Your drive stays standard NTFS, with no formatting and no custom kernel drivers.
+          </p>
+
+          <div class="hero-cta">
+            <a class="btn btn-primary btn-lg js-download-link" href="https://github.com/openwincache/openwincache/releases/latest">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="2" y="2" width="9.2" height="9.2" rx="1"></rect>
+                <rect x="12.8" y="2" width="9.2" height="9.2" rx="1"></rect>
+                <rect x="2" y="12.8" width="9.2" height="9.2" rx="1"></rect>
+                <rect x="12.8" y="12.8" width="9.2" height="9.2" rx="1"></rect>
+              </svg>
+              <span>Download for Windows</span>
+            </a>
+            <a class="btn btn-secondary btn-lg" href="https://github.com/openwincache/openwincache" target="_blank" rel="noopener">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z"></path>
+              </svg>
+              <span>View source</span>
+            </a>
+          </div>
+
+          <p class="hero-meta">
+            <span id="release-meta">Windows 10 &amp; 11 (64-bit) · Free &amp; open source (GPLv3)</span>
+          </p>
+
+          <!-- Instant visual trust cues -->
+          <ul class="hero-signals" aria-label="Key highlights">
+            <li>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 2l7 3v6c0 5-3.5 9.5-7 11-3.5-1.5-7-6-7-11V5l7-3z"></path>
+                <polyline points="9 12 11 14 15 10"></polyline>
+              </svg>
+              <span>No custom kernel drivers</span>
+            </li>
+            <li>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4" y="3" width="16" height="18" rx="2"></rect>
+                <circle cx="12" cy="10" r="4"></circle>
+                <circle cx="12" cy="10" r="1"></circle>
+                <path d="M8 17h8"></path>
+              </svg>
+              <span>Keeps NTFS untouched</span>
+            </li>
+            <li>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="13 2 4 14 11 14 10 22 20 10 13 10 13 2"></polygon>
+              </svg>
+              <span>Any Intel or AMD PC</span>
+            </li>
+          </ul>
+        </div>
+
+        <!-- Visual Speed Comparison Chart -->
+        <div class="app-stage" aria-label="Typical speed comparison between a hard drive alone and OpenWinCache SSD caching">
+          <div class="speed-card">
+            <div class="speed-card-head">
+              <div class="speed-title-wrap">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.5 17a8.5 8.5 0 1 1 15 0"></path>
+                  <path d="M12 13l3.5-4"></path>
+                  <circle cx="12" cy="13" r="1"></circle>
+                </svg>
+                <div>
+                  <h2 class="speed-title">How much faster your drive gets</h2>
+                  <p class="speed-sub">Typical 7200 RPM hard drive vs. SSD cache on Windows</p>
+                </div>
+              </div>
+              <div class="speed-legend" aria-hidden="true">
+                <span class="legend-item"><i class="legend-dot legend-hdd"></i>HDD alone</span>
+                <span class="legend-item"><i class="legend-dot legend-ssd"></i>With OpenWinCache</span>
+              </div>
+            </div>
+
+            <div class="speed-groups">
+              <!-- Group 1: Game & app loading (random 4K reads) -->
+              <div class="speed-group">
+                <div class="speed-group-head">
+                  <span class="speed-group-name">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="4"></rect><line x1="6" y1="12" x2="10" y2="12"></line><line x1="8" y1="10" x2="8" y2="14"></line><circle cx="15.5" cy="10.5" r="0.8"></circle><circle cx="17.5" cy="13.5" r="0.8"></circle></svg>
+                    <span>Game &amp; app launches</span>
+                  </span>
+                  <span class="speed-gain">Up to 50x+ random read speed</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <span class="bar-label">HDD alone</span>
+                    <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-hdd" style="width: 4%;"></div></div>
+                    <span class="bar-val">~1 to 3 MB/s</span>
+                  </div>
+                  <div class="bar-row">
+                    <span class="bar-label bar-label-strong">OpenWinCache</span>
+                    <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-ssd" style="width: 96%;"></div></div>
+                    <span class="bar-val bar-val-strong">150 to 500+ MB/s</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Group 2: Large files & textures -->
+              <div class="speed-group">
+                <div class="speed-group-head">
+                  <span class="speed-group-name">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"></rect><polygon points="10 9 16 12 10 15 10 9"></polygon></svg>
+                    <span>Level loads &amp; media reads</span>
+                  </span>
+                  <span class="speed-gain">3x to 10x+ faster reads</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <span class="bar-label">HDD alone</span>
+                    <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-hdd" style="width: 18%;"></div></div>
+                    <span class="bar-val">~150 MB/s</span>
+                  </div>
+                  <div class="bar-row">
+                    <span class="bar-label bar-label-strong">OpenWinCache</span>
+                    <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-ssd" style="width: 90%;"></div></div>
+                    <span class="bar-val bar-val-strong">500 to 2,500+ MB/s</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Group 3: Write-Back burst saves -->
+              <div class="speed-group">
+                <div class="speed-group-head">
+                  <span class="speed-group-name">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 4 14 11 14 10 22 20 10 13 10 13 2"></polygon></svg>
+                    <span>File saves &amp; updates (Write-Back)</span>
+                  </span>
+                  <span class="speed-gain">Smooth SSD bursts</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <span class="bar-label">HDD alone</span>
+                    <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-hdd" style="width: 15%;"></div></div>
+                    <span class="bar-val">~120 MB/s</span>
+                  </div>
+                  <div class="bar-row">
+                    <span class="bar-label bar-label-strong">OpenWinCache</span>
+                    <div class="bar-track" aria-hidden="true"><div class="bar-fill bar-ssd" style="width: 84%;"></div></div>
+                    <span class="bar-val bar-val-strong">500 to 1,500+ MB/s</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="speed-footer">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"></rect><rect x="7" y="9" width="4" height="6" rx="0.5"></rect><rect x="13" y="9" width="4" height="6" rx="0.5"></rect><path d="M7 18v2M11 18v2M15 18v2"></path></svg>
+              <span>Illustrative comparison based on typical 7200 RPM HDD vs. SATA/NVMe SSD hardware on cached data.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- How it works: 3 clean steps with clear visual icons -->
+    <section id="how-it-works" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>Set up in three minutes</h2>
+          <p>The installer walks you through everything. No command line, no BIOS settings, and no wiping your hard drive.</p>
+        </div>
+
+        <ol class="steps-list">
+          <li class="step-row">
+            <div class="step-head-icons" aria-hidden="true">
+              <span class="step-num">1</span>
+              <span class="step-icon-chip">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2"></rect><rect x="7" y="9" width="4" height="6" rx="0.5"></rect><rect x="13" y="9" width="4" height="6" rx="0.5"></rect><path d="M7 18v2M11 18v2M15 18v2"></path></svg>
+              </span>
+            </div>
+            <div class="step-content">
+              <h3>Choose space on your SSD</h3>
+              <p>Pick how much spare space to dedicate on any NVMe or SATA SSD, either as a single file (even on <code>C:</code>) or a dedicated partition.</p>
+            </div>
+          </li>
+          <li class="step-row">
+            <div class="step-head-icons" aria-hidden="true">
+              <span class="step-num">2</span>
+              <span class="step-icon-chip">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"></rect><circle cx="12" cy="10" r="4"></circle><circle cx="12" cy="10" r="1"></circle><path d="M8 17h8"></path></svg>
+              </span>
+            </div>
+            <div class="step-content">
+              <h3>Pick your secondary hard drive</h3>
+              <p>Select your game drive, media archive, or project hard drive. Your existing files and NTFS layout stay untouched.</p>
+            </div>
+          </li>
+          <li class="step-row">
+            <div class="step-head-icons" aria-hidden="true">
+              <span class="step-num">3</span>
+              <span class="step-icon-chip">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 4 14 11 14 10 22 20 10 13 10 13 2"></polygon></svg>
+              </span>
+            </div>
+            <div class="step-content">
+              <h3>Use Windows as usual</h3>
+              <p>Frequently opened games, apps, and files move into your SSD cache automatically. You can turn off caching or uninstall anytime to return to normal direct access.</p>
+            </div>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- Features: Editorial 2-column rows with immediate visual icons -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>Built for real Windows desktops</h2>
+          <p>A free, open-source alternative to PrimoCache, AMD StoreMI, and Intel Optane that stays out of your way.</p>
+        </div>
+
+        <div class="feature-rows">
+          <article class="feature-row">
+            <div class="feature-head">
+              <span class="feature-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 4 14 11 14 10 22 20 10 13 10 13 2"></polygon></svg>
+              </span>
+              <h3>Faster load times that stay warm</h3>
+            </div>
+            <p>Games, shaders, apps, and files you open often are served from your SSD instead of waiting on a spinning disk. Large one-time copies will not push your favorite files out of the cache, and your warm cache is remembered after restarts, sleep, and updates.</p>
+          </article>
+
+          <article class="feature-row">
+            <div class="feature-head">
+              <span class="feature-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"></circle><polyline points="12 7.5 12 12 15 14"></polyline></svg>
+              </span>
+              <h3>Smoother writes with Write-Back and Defer-Write</h3>
+            </div>
+            <p>Optional Write-Back mode absorbs bursty writes on your SSD and saves them to your hard drive in smooth background sweeps. Set a defer-write delay from Off up to 5 minutes so repeated edits combine into a single write and temporary files skip the hard drive.</p>
+          </article>
+
+          <article class="feature-row">
+            <div class="feature-head">
+              <span class="feature-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l7 3v6c0 5-3.5 9.5-7 11-3.5-1.5-7-6-7-11V5l7-3z"></path><polyline points="9 12 11 14 15 10"></polyline></svg>
+              </span>
+              <h3>No custom kernel drivers</h3>
+            </div>
+            <p>OpenWinCache does not install custom kernel drivers or require test-signing mode. Secure Boot, Windows Memory Integrity, and game anti-cheat keep working normally, and it works on any Intel or AMD PC with any brand of SSD and hard drive.</p>
+          </article>
+
+          <article class="feature-row">
+            <div class="feature-head">
+              <span class="feature-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"></path><circle cx="15" cy="7" r="2"></circle><circle cx="9" cy="17" r="2"></circle></svg>
+              </span>
+              <h3>Profiles, folder rules, and zero game overhead</h3>
+            </div>
+            <p>Switch between Balanced, Gaming &amp; apps, Media &amp; video, or Custom profiles, and pin or exclude specific folders and file types. A small tray icon shows status at a glance, updates install from inside the app, and closing the window shuts down the UI completely while you game.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Comparison Table with visual check / cross cues -->
+    <section id="compare" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>How OpenWinCache compares</h2>
+          <p>An honest look at how OpenWinCache stacks up as a free alternative to PrimoCache, AMD StoreMI, and Windows Storage Spaces.</p>
+        </div>
+
+        <div class="table-wrap" role="region" aria-label="Feature comparison table" tabindex="0">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col">Feature</th>
+                <th scope="col" class="col-highlight">OpenWinCache</th>
+                <th scope="col">PrimoCache</th>
+                <th scope="col">AMD StoreMI</th>
+                <th scope="col">Storage Spaces</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Price &amp; license</th>
+                <td class="col-highlight"><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg><strong>Free (GPLv3)</strong></span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>Paid</span></td>
+                <td><span class="cell-tag cell-muted">Free (AMD only)</span></td>
+                <td><span class="cell-tag cell-muted">Built into Windows</span></td>
+              </tr>
+              <tr>
+                <th scope="row">Hardware support</th>
+                <td class="col-highlight"><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Any Intel/AMD, any drive</span></td>
+                <td><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Any Intel/AMD</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>AMD chipsets only</span></td>
+                <td><span class="cell-tag cell-muted">Any (wipes drives)</span></td>
+              </tr>
+              <tr>
+                <th scope="row">No custom kernel driver</th>
+                <td class="col-highlight"><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>None required</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>Kernel driver</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>Kernel driver</span></td>
+                <td><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Built-in OS driver</span></td>
+              </tr>
+              <tr>
+                <th scope="row">Keeps existing NTFS drive</th>
+                <td class="col-highlight"><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes</span></td>
+                <td><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes</span></td>
+                <td><span class="cell-tag cell-muted">Partial</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>No (new pool)</span></td>
+              </tr>
+              <tr>
+                <th scope="row">Persistent SSD read cache</th>
+                <td class="col-highlight"><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes</span></td>
+                <td><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes</span></td>
+                <td><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes</span></td>
+                <td><span class="cell-tag cell-muted">Tiered pools (CLI)</span></td>
+              </tr>
+              <tr>
+                <th scope="row">Write-Back + Defer-Write</th>
+                <td class="col-highlight"><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes (Off to 5 min)</span></td>
+                <td><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>Read-only (v2)</span></td>
+                <td><span class="cell-tag cell-muted">Limited</span></td>
+              </tr>
+              <tr>
+                <th scope="row">Pin or exclude folders</th>
+                <td class="col-highlight"><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>No</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>No</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>No</span></td>
+              </tr>
+              <tr>
+                <th scope="row">Caches Windows boot drive (<code>C:</code>)</th>
+                <td class="col-highlight"><span class="cell-tag cell-muted">No (secondary drives)</span></td>
+                <td><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes</span></td>
+                <td><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>No</span></td>
+              </tr>
+              <tr>
+                <th scope="row">RAM caching</th>
+                <td class="col-highlight"><span class="cell-tag cell-muted">No (uses OS file cache)</span></td>
+                <td><span class="cell-tag cell-yes"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 12 10 17 19 7"></polyline></svg>Yes</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>No</span></td>
+                <td><span class="cell-tag cell-no"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>No</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="table-footnote">
+          OpenWinCache is made for secondary drives like <code>D:</code> or <code>E:</code> (game libraries, media, and project drives). Your SSD cache file can still live on <code>C:</code>.
+        </p>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section id="faq" class="section">
+      <div class="container faq-container">
+        <div class="section-head">
+          <h2>Frequently asked questions</h2>
+          <p>Quick answers about drive safety, Windows compatibility, and what OpenWinCache supports. Still have questions? Ask in <a href="https://github.com/openwincache/openwincache/discussions" target="_blank" rel="noopener">GitHub Discussions</a>.</p>
+        </div>
+
+        <div class="faq-list">
+          <details open>
+            <summary>
+              <span class="faq-q">
+                <svg class="faq-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="2"></rect><rect x="3" y="14" width="18" height="6" rx="2"></rect><circle cx="7" cy="7" r="1"></circle><circle cx="7" cy="17" r="1"></circle></svg>
+                <span>Can I cache my Windows C: boot drive?</span>
+              </span>
+            </summary>
+            <p>No. OpenWinCache only caches secondary hard drives (such as <code>D:</code> or <code>E:</code>) because Windows boots from <code>C:</code> before background services start. Most modern PCs already run Windows on an SSD and keep a larger hard drive for games and media, so you can store the cache file on <code>C:</code> and speed up your secondary drive.</p>
+          </details>
+
+          <details>
+            <summary>
+              <span class="faq-q">
+                <svg class="faq-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"></rect><circle cx="12" cy="10" r="4"></circle><circle cx="12" cy="10" r="1"></circle><path d="M8 17h8"></path></svg>
+                <span>Will this format my hard drive or lock my files?</span>
+              </span>
+            </summary>
+            <p>No. Your hard drive remains standard Windows NTFS. If you disable caching or uninstall OpenWinCache, your drive goes straight back to normal direct access with all your files intact.</p>
+          </details>
+
+          <details>
+            <summary>
+              <span class="faq-q">
+                <svg class="faq-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l7 3v6c0 5-3.5 9.5-7 11-3.5-1.5-7-6-7-11V5l7-3z"></path><polyline points="9 12 11 14 15 10"></polyline></svg>
+                <span>Does it work with Secure Boot, Memory Integrity, and game anti-cheat?</span>
+              </span>
+            </summary>
+            <p>Yes. Because OpenWinCache does not install custom kernel drivers, Secure Boot, Windows security features, and anti-cheat software continue to work normally.</p>
+          </details>
+
+          <details>
+            <summary>
+              <span class="faq-q">
+                <svg class="faq-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><polyline points="12 7.5 12 12 15 14"></polyline></svg>
+                <span>Is Write-Back mode safe if power goes out?</span>
+              </span>
+            </summary>
+            <p>Pending writes are stored in a verified journal on your SSD and saved to the hard drive automatically on shutdown, sleep, or manual flush. Write-Through mode is still the safest choice if you do not have a UPS, and you should always keep backups of important files.</p>
+          </details>
+
+          <details>
+            <summary>
+              <span class="faq-q">
+                <svg class="faq-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"></path><path d="M7 10l5 5 5-5"></path><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path></svg>
+                <span>Why does Windows SmartScreen warn about the installer?</span>
+              </span>
+            </summary>
+            <p>OpenWinCache is a free community open-source project and does not have a paid EV code-signing certificate yet. If Windows shows "Windows protected your PC", click <strong>More info → Run anyway</strong>. Every release is built publicly on GitHub Actions.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Final Download Band -->
+    <section class="section download-band">
+      <div class="container download-inner">
+        <div>
+          <h2>Ready to speed up your hard drive?</h2>
+          <p>Download the Windows Setup wizard, or try the safe Virtual Sandbox from source without touching any real drives.</p>
+        </div>
+        <div class="download-actions">
+          <a class="btn btn-primary btn-lg js-download-link" href="https://github.com/openwincache/openwincache/releases/latest">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <rect x="2" y="2" width="9.2" height="9.2" rx="1"></rect>
+              <rect x="12.8" y="2" width="9.2" height="9.2" rx="1"></rect>
+              <rect x="2" y="12.8" width="9.2" height="9.2" rx="1"></rect>
+              <rect x="12.8" y="12.8" width="9.2" height="9.2" rx="1"></rect>
+            </svg>
+            <span>Download for Windows</span>
+          </a>
+          <a class="btn btn-secondary btn-lg" href="https://github.com/openwincache/openwincache/releases" target="_blank" rel="noopener">All releases</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="logo.svg" alt="" width="22" height="22">
+        <span>OpenWinCache · GNU GPLv3</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/openwincache/openwincache" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/openwincache/openwincache/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/openwincache/openwincache/discussions" target="_blank" rel="noopener">Discussions</a>
+        <a href="https://github.com/openwincache/openwincache/issues" target="_blank" rel="noopener">Issues</a>
+        <a href="https://github.com/openwincache/openwincache/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+        <a href="https://github.com/openwincache/openwincache/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
