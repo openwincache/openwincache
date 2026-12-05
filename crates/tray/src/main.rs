@@ -276,6 +276,11 @@ fn poll_status() -> Status {
                     };
                     running_status(&setup, tel.as_ref())
                 }
+                Ok(IpcResponse::SetupState(setup)) if setup.starting => st(
+                    Health::Attention,
+                    "OpenWinCache is starting…",
+                    "Waiting for your drives to be ready",
+                ),
                 Ok(IpcResponse::SetupState(setup)) if !setup.configured => {
                     st(Health::Attention, "OpenWinCache is not set up yet", "Click to choose a drive to speed up")
                 }

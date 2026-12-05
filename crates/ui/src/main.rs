@@ -1285,9 +1285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         updater_manual_req.clone(),
     );
 
-    // Intercept poll results to update Rust-side caches too
-    // (we pass cached_volumes/last_setup_cfg/wizard_initialized via global/static or clean helper)
-    // Wait: apply_poll runs on the UI thread; let's attach a small callback/sync via Arcs using a thread-local!
+    // `apply_poll` runs on the UI thread and reaches these Rust-side caches through a thread-local.
     UI_SHARED.with(|cell| {
         *cell.borrow_mut() = Some(UiSharedState {
             cached_volumes,
@@ -2183,6 +2181,7 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 clear_status(a);
             }
             a.set_configured(setup.configured && setup.running);
+            a.set_service_starting(setup.starting);
             a.set_mode_badge(
                 match setup.service_mode {
                     ServiceMode::Sandbox => "SANDBOX",
@@ -2208,7 +2207,7 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                         *init = true;
                     }
                     let mut last_err = shared.last_seen_setup_error.lock();
-                    let err_changed = if setup.running {
+                    let err_changed = if setup.running || setup.starting {
                         *last_err = None;
                         None
                     } else if *last_err != setup.last_error {

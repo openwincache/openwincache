@@ -264,6 +264,11 @@ fn translate_prewarm_fallback(lower: &str, raw: &str, allowed_drives: &[String])
 }
 
 fn translate_setup_error(lower: &str) -> String {
+    // Checked first: when present it is the most important thing for the user to know.
+    if lower.contains("target disk kept offline") {
+        return "Your hard drive was kept offline because the cache may still hold changes that haven't been saved to it yet. Reconnect the drive that holds the cache, then click Apply to finish saving them."
+            .into();
+    }
     if lower.contains("cache file path cannot be empty") {
         return "Please choose a folder for the cache file before continuing.".into();
     }
@@ -610,6 +615,14 @@ mod tests {
             serial_number: "VIRT-2".into(),
             disk_guid: "gpt:22222222-2222-2222-2222-222222222222".into(),
         }]
+    }
+
+    #[test]
+    fn kept_offline_error_wins_over_the_start_error() {
+        let raw = "target hard drive (Disk 2, Games HDD) could not be found; \
+                   target disk kept offline: the cache may hold write-back data that has not reached it yet";
+        let msg = translate_last_setup_error(raw);
+        assert!(msg.contains("kept offline"), "{msg}");
     }
 
     #[test]

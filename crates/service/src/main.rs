@@ -210,10 +210,9 @@ fn run_production(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
     } else if !args.await_setup {
         match config::load_config(&config_path) {
             Ok(Some(cfg)) => {
-                if let Err(e) = runtime.apply_setup(cfg) {
-                    tracing::error!(error = %e, "saved config failed to start; awaiting reconfiguration via UI");
-                    runtime.set_last_error(Some(format!("Saved configuration failed to start: {e}")));
-                }
+                let delays: Vec<Duration> =
+                    runtime::BOOT_RETRY_DELAYS_SECS.iter().map(|&s| Duration::from_secs(s)).collect();
+                runtime.start_saved_config(cfg, &delays);
             }
             Ok(None) => {
                 tracing::info!(

@@ -264,11 +264,16 @@ impl Default for SetupConfig {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SetupState {
+    /// A saved configuration exists (it may not be running yet, see `running` / `starting`).
     pub configured: bool,
     pub running: bool,
     pub service_mode: ServiceMode,
     pub config: Option<SetupConfig>,
     pub last_error: Option<String>,
+    /// The saved configuration failed to start at boot and the service is still retrying it
+    /// (e.g. drives not ready yet). The UI should wait rather than show the setup wizard.
+    #[serde(default)]
+    pub starting: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]

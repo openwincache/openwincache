@@ -11,14 +11,15 @@ use openwincache_engine::backend::windows_disk::{
     volume_partition_offset, CacheFileStore, DedicatedPartitionStore, PhysicalDiskBackend,
     DEFAULT_MIN_FREE_BYTES,
 };
+use openwincache_engine::engine::store_has_dirty_journal;
 use openwincache_engine::iscsi::{IscsiTargetServer, DEFAULT_TARGET_IQN};
 use openwincache_engine::rules::{poll_usn_journal, UsnState};
 use openwincache_engine::{BlockDevice, CacheEngine, CacheStore, EngineConfig};
 use openwincache_protocol::{
-    normalize_drive_letter, CacheBackendKind, DiskInfo, PartitionInfo, ServiceMode, SetupConfig,
+    normalize_drive_letter, CacheBackendKind, CacheMode, DiskInfo, PartitionInfo, ServiceMode, SetupConfig,
     SetupState, VolumeInfo, DEFAULT_ISCSI_PORT,
 };
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -63,9 +64,28 @@ struct RunningInstance {
 
 struct RuntimeState {
     running: Option<RunningInstance>,
+    /// The active or saved configuration. Kept even when it failed to start so the UI can show
+    /// what is configured (and why it isn't running) instead of a blank first-run wizard.
     config: Option<SetupConfig>,
     last_error: Option<String>,
+    /// A boot-time retry of the saved configuration is in progress.
+    starting: bool,
 }
+
+/// Seconds between background re-attempts of a saved configuration that failed to start at boot
+/// (disks, cache volumes and the iSCSI stack can take a while to be ready). ~3 minutes in total.
+pub const BOOT_RETRY_DELAYS_SECS: [u64; 12] = [2, 3, 5, 5, 10, 10, 15, 20, 30, 30, 30, 30];
+
+/// Background worker re-attempting the saved configuration after a failed boot start.
+struct BootRetry {
+    cancel: Arc<(Mutex<bool>, Condvar)>,
+    handle: JoinHandle<()>,
+}
+
+/// Error text used when a target HDD stays offline because the cache might still hold writes
+/// that never reached it (matched by the UI to explain the situation in plain English).
+const HDD_KEPT_OFFLINE: &str =
+    "target disk kept offline: the cache may hold write-back data that has not reached it yet";
 
 pub struct ServiceRuntime {
     mode: ServiceMode,
@@ -77,6 +97,12 @@ pub struct ServiceRuntime {
     /// Deadline until which an upcoming SCM stop keeps the physical HDD offline (set by
     /// `IpcRequest::PrepareForUpgrade` right before an in-place upgrade stops the service).
     upgrade_keep_offline_until: Mutex<Option<Instant>>,
+    boot_retry: Mutex<Option<BootRetry>>,
+    /// `(disk_number, external_state_token)` observed by a start attempt that took the HDD offline
+    /// and then failed, leaving it offline. The next attempt must reuse this token instead of
+    /// assuming the disk stayed offline since the last clean shutdown (`TOKEN_OFFLINE_REBOOT`),
+    /// or it could reload a read cache that Windows invalidated while the disk was Online.
+    kept_offline_token: Mutex<Option<(u32, u64)>>,
 }
 
 impl ServiceRuntime {
@@ -96,8 +122,11 @@ impl ServiceRuntime {
                 running: None,
                 config: None,
                 last_error: None,
+                starting: false,
             }),
             upgrade_keep_offline_until: Mutex::new(None),
+            boot_retry: Mutex::new(None),
+            kept_offline_token: Mutex::new(None),
         })
     }
 
@@ -139,6 +168,7 @@ impl ServiceRuntime {
             service_mode: self.mode,
             config: st.config.clone(),
             last_error: st.last_error.clone(),
+            starting: st.starting,
         }
     }
 
@@ -232,9 +262,157 @@ impl ServiceRuntime {
         Ok(())
     }
 
+    /// Cancels a pending boot retry (waiting for its in-flight attempt), then takes the operation
+    /// lock. User-initiated operations always win over background boot retries.
+    fn lock_user_op(&self) -> MutexGuard<'_, ()> {
+        self.cancel_boot_retry();
+        self.op_lock.lock()
+    }
+
+    fn cancel_boot_retry(&self) {
+        let Some(retry) = self.boot_retry.lock().take() else { return };
+        *retry.cancel.0.lock() = true;
+        retry.cancel.1.notify_all();
+        // Must not hold `op_lock` here: the worker takes it for each attempt.
+        let _ = retry.handle.join();
+        self.state.lock().starting = false;
+    }
+
     pub fn apply_setup(&self, cfg: SetupConfig) -> Result<String> {
-        let _op = self.op_lock.lock();
+        let _op = self.lock_user_op();
         self.apply_setup_locked(cfg)
+    }
+
+    /// Starts the configuration saved in `config.json` at service startup.
+    ///
+    /// If the first attempt fails (drives, cache volumes and the iSCSI stack are often not ready
+    /// right after boot) the configuration stays loaded and is retried in the background after
+    /// each of `retry_delays`. The target HDD stays offline between attempts so a cache persisted
+    /// across the reboot can still reload. If every attempt fails, the HDD is brought back Online
+    /// when that is safe and `last_error` explains why caching is paused.
+    pub fn start_saved_config(self: &Arc<Self>, cfg: SetupConfig, retry_delays: &[Duration]) {
+        let first_err = {
+            let _op = self.op_lock.lock();
+            match self.try_start_saved_locked(cfg.clone()) {
+                Ok(()) => return,
+                Err(e) => e,
+            }
+        };
+        if retry_delays.is_empty() {
+            let _op = self.op_lock.lock();
+            self.give_up_saved_start_locked(&cfg);
+            return;
+        }
+        tracing::warn!(
+            error = %first_err,
+            retries = retry_delays.len(),
+            "saved config failed to start; retrying in the background"
+        );
+        self.state.lock().starting = true;
+        let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_cancel = cancel.clone();
+        let rt = self.clone();
+        let delays = retry_delays.to_vec();
+        match std::thread::Builder::new()
+            .name("owc-boot-retry".into())
+            .spawn(move || rt.run_boot_retry(&cfg, &delays, &worker_cancel))
+        {
+            Ok(handle) => *self.boot_retry.lock() = Some(BootRetry { cancel, handle }),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to spawn boot retry worker");
+                self.state.lock().starting = false;
+            }
+        }
+    }
+
+    fn run_boot_retry(&self, cfg: &SetupConfig, delays: &[Duration], cancel: &(Mutex<bool>, Condvar)) {
+        let cancelled = || *cancel.0.lock();
+        for (attempt, delay) in delays.iter().enumerate() {
+            {
+                let mut c = cancel.0.lock();
+                if !*c {
+                    cancel.1.wait_for(&mut c, *delay);
+                }
+                if *c {
+                    return;
+                }
+            }
+            let _op = self.op_lock.lock();
+            if cancelled() {
+                return;
+            }
+            match self.try_start_saved_locked(cfg.clone()) {
+                Ok(()) => {
+                    tracing::info!(attempt = attempt + 2, "saved config started after boot retry");
+                    self.state.lock().starting = false;
+                    return;
+                }
+                Err(e) => tracing::warn!(attempt = attempt + 2, error = %e, "boot retry failed"),
+            }
+        }
+        let _op = self.op_lock.lock();
+        if !cancelled() {
+            self.give_up_saved_start_locked(cfg);
+        }
+    }
+
+    /// One start attempt of the saved configuration. Keeps the HDD offline on failure (the caller
+    /// decides when to give it back) and keeps `cfg` loaded either way.
+    fn try_start_saved_locked(&self, mut cfg: SetupConfig) -> Result<()> {
+        let res = self
+            .validate_config(&cfg)
+            .and_then(|()| self.start_instance(&mut cfg, false));
+        match res {
+            Ok(inst) => {
+                self.commit_started(inst, cfg);
+                Ok(())
+            }
+            Err(e) => {
+                let mut st = self.state.lock();
+                st.config = Some(cfg);
+                st.last_error = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    fn give_up_saved_start_locked(&self, cfg: &SetupConfig) {
+        let start_err = self.state.lock().last_error.clone().unwrap_or_default();
+        tracing::error!(error = %start_err, "saved config could not be started; awaiting the user");
+        let release_err = if self.mode == ServiceMode::Production {
+            self.release_offline_target(cfg).err()
+        } else {
+            None
+        };
+        let mut st = self.state.lock();
+        st.starting = false;
+        st.last_error = Some(match release_err {
+            Some(e) => format!("{start_err}; {e}"),
+            None => start_err,
+        });
+    }
+
+    fn start_instance(&self, cfg: &mut SetupConfig, restore_hdd_on_failure: bool) -> Result<RunningInstance> {
+        match self.mode {
+            ServiceMode::Sandbox => self.start_sandbox(cfg),
+            ServiceMode::Production => self.start_production(cfg, restore_hdd_on_failure),
+        }
+    }
+
+    /// Installs a freshly started instance and persists its (possibly re-resolved) config.
+    fn commit_started(&self, inst: RunningInstance, cfg: SetupConfig) {
+        if self.mode == ServiceMode::Production {
+            if let Some(ref path) = self.config_path {
+                if let Err(e) = config::save_config(path, &cfg) {
+                    tracing::warn!(error = %e, "failed to persist config.json");
+                }
+            }
+        }
+        let mut st = self.state.lock();
+        st.running = Some(inst);
+        st.config = Some(cfg);
+        st.last_error = None;
+        st.starting = false;
     }
 
     fn apply_setup_locked(&self, mut cfg: SetupConfig) -> Result<String> {
@@ -249,57 +427,34 @@ impl ServiceRuntime {
 
         self.stop_running_locked(false, false)?;
 
-        let res = match self.mode {
-            ServiceMode::Sandbox => self.start_sandbox(&mut cfg),
-            ServiceMode::Production => self.start_production(&mut cfg),
-        };
-
-        match res {
+        let err = match self.start_instance(&mut cfg, true) {
             Ok(inst) => {
                 let addr = inst.iscsi_addr.clone();
-                if self.mode == ServiceMode::Production {
-                    if let Some(ref path) = self.config_path {
-                        if let Err(e) = config::save_config(path, &cfg) {
-                            tracing::warn!(error = %e, "failed to persist config.json");
-                        }
-                    }
-                }
-                let mut st = self.state.lock();
-                st.running = Some(inst);
-                st.config = Some(cfg);
-                st.last_error = None;
-                Ok(format!("OpenWinCache active on iSCSI {addr}"))
+                self.commit_started(inst, cfg);
+                return Ok(format!("OpenWinCache active on iSCSI {addr}"));
             }
-            Err(e) => {
-                tracing::error!(error = %e, "apply_setup failed to start cache engine");
-                if let Some(mut rollback_cfg) = prev_cfg {
-                    tracing::warn!("attempting automatic rollback to previous working cache configuration");
-                    let rb = match self.mode {
-                        ServiceMode::Sandbox => self.start_sandbox(&mut rollback_cfg),
-                        ServiceMode::Production => self.start_production(&mut rollback_cfg),
-                    };
-                    match rb {
-                        Ok(inst) => {
-                            tracing::info!(
-                                iscsi = %inst.iscsi_addr,
-                                cache_gb = rollback_cfg.cache_size_gb,
-                                "rollback to previous cache configuration succeeded"
-                            );
-                            let mut st = self.state.lock();
-                            st.running = Some(inst);
-                            st.config = Some(rollback_cfg);
-                            st.last_error = None;
-                            return Err(e);
-                        }
-                        Err(rb_err) => {
-                            tracing::error!(error = %rb_err, "rollback to previous configuration also failed");
-                        }
-                    }
+            Err(e) => e,
+        };
+        tracing::error!(error = %err, "apply_setup failed to start cache engine");
+        if let Some(mut rollback_cfg) = prev_cfg {
+            tracing::warn!("attempting automatic rollback to previous working cache configuration");
+            match self.start_instance(&mut rollback_cfg, true) {
+                Ok(inst) => {
+                    tracing::info!(
+                        iscsi = %inst.iscsi_addr,
+                        cache_gb = rollback_cfg.cache_size_gb,
+                        "rollback to previous cache configuration succeeded"
+                    );
+                    self.commit_started(inst, rollback_cfg);
+                    return Err(err);
                 }
-                self.state.lock().last_error = Some(e.to_string());
-                Err(e)
+                Err(rb_err) => {
+                    tracing::error!(error = %rb_err, "rollback to previous configuration also failed");
+                }
             }
         }
+        self.state.lock().last_error = Some(err.to_string());
+        Err(err)
     }
 
     fn validate_config(&self, cfg: &SetupConfig) -> Result<()> {
@@ -422,7 +577,10 @@ impl ServiceRuntime {
         })
     }
 
-    fn start_production(&self, cfg: &mut SetupConfig) -> Result<RunningInstance> {
+    /// Starts the production cache on the saved/selected HDD. On failure after the HDD was taken
+    /// offline, it is brought back Online only when `restore_hdd_on_failure` is set and no
+    /// write-back data could be stranded; otherwise it stays offline for the next attempt.
+    fn start_production(&self, cfg: &mut SetupConfig, restore_hdd_on_failure: bool) -> Result<RunningInstance> {
         if self.is_scm_service {
             scm::bump_start_pending();
         }
@@ -479,8 +637,15 @@ impl ServiceRuntime {
         //   mounted the HDD, so TOKEN_OFFLINE_REBOOT matches the shutdown token for 100% reload.
         // - If Online (service was manually stopped via Exit): hash NTFS USN journal state across
         //   mounted volumes; if untouched, cache reloads cleanly, otherwise resets cold safely.
+        // - If a previous failed attempt took it offline, reuse what that attempt observed.
+        let carried_token = self
+            .kept_offline_token
+            .lock()
+            .take()
+            .filter(|&(disk, _)| disk == disk_num)
+            .map(|(_, token)| token);
         let external_state_token = if was_already_offline {
-            TOKEN_OFFLINE_REBOOT
+            carried_token.unwrap_or(TOKEN_OFFLINE_REBOOT)
         } else {
             compute_volumes_usn_token(&target_drives).unwrap_or(TOKEN_UNVERIFIABLE_ONLINE)
         };
@@ -493,6 +658,9 @@ impl ServiceRuntime {
 
         recovery::prepare_physical_hdd(disk_num)?;
 
+        // Set once the engine exists so a later attach failure can shut it down cleanly (draining
+        // write-back data to the HDD) instead of just dropping it.
+        let mut opened_engine: Option<Arc<CacheEngine>> = None;
         let init_res = (|| -> Result<RunningInstance> {
             let hdd: Arc<dyn BlockDevice> = Arc::new(PhysicalDiskBackend::open(disk_num)?);
             let ssd: Arc<dyn CacheStore> = match &cfg.cache_backend {
@@ -526,6 +694,7 @@ impl ServiceRuntime {
                     checkpoint_interval: Duration::from_secs(1800),
                 },
             )?;
+            opened_engine = Some(engine.clone());
             let tel = engine.telemetry();
             tracing::info!(
                 reloaded = engine.was_index_reloaded(),
@@ -617,16 +786,58 @@ impl ServiceRuntime {
             })
         })();
 
-        if init_res.is_err() {
-            if self.is_scm_service {
-                scm::register_engine_for_power(None);
-            }
-            if cfg.attach_msiscsi {
-                msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
-            }
-            let _ = recovery::restore_physical_hdd(disk_num);
+        let Err(err) = init_res else { return init_res };
+        if self.is_scm_service {
+            scm::register_engine_for_power(None);
         }
-        init_res
+        if cfg.attach_msiscsi {
+            msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
+        }
+        if let Some(engine) = opened_engine.take() {
+            // Stamp the token matching where the HDD is headed: if it stays offline, what this
+            // attempt observed still describes it (the next attempt carries the same token and
+            // reloads warm); if it goes back Online, Windows may change it, so never trust it.
+            engine.set_external_state_token(if restore_hdd_on_failure {
+                TOKEN_UNKNOWN_ONLINE
+            } else {
+                external_state_token
+            });
+            if let Err(e) = engine.shutdown() {
+                tracing::error!(error = %e, "failed to shut down cache engine after a failed start");
+            }
+        }
+        if restore_hdd_on_failure {
+            if let Err(e) = self.restore_hdd_if_safe(disk_num, cfg) {
+                tracing::warn!(error = %e, disk_num, "target HDD left offline after failed start");
+                *self.kept_offline_token.lock() = Some((disk_num, external_state_token));
+                return Err(anyhow::anyhow!("{err}; {e}"));
+            }
+        } else {
+            *self.kept_offline_token.lock() = Some((disk_num, external_state_token));
+        }
+        Err(err)
+    }
+
+    /// Brings `disk_num` back Online unless the cache store may still hold write-back data that
+    /// never reached it (letting Windows mount the stale filesystem would corrupt it on replay).
+    fn restore_hdd_if_safe(&self, disk_num: u32, cfg: &SetupConfig) -> Result<()> {
+        if cache_may_hold_unflushed_writes(cfg) {
+            bail!("{HDD_KEPT_OFFLINE}");
+        }
+        *self.kept_offline_token.lock() = None;
+        recovery::restore_physical_hdd(disk_num)?;
+        tracing::info!(disk_num, "target HDD brought back Online");
+        Ok(())
+    }
+
+    /// Gives the saved target HDD back to Windows when a start never completed and left it
+    /// offline. Succeeds without doing anything when the disk is Online or can't be found.
+    fn release_offline_target(&self, cfg: &SetupConfig) -> Result<()> {
+        let Ok(disks) = list_physical_disks() else { return Ok(()) };
+        match match_target_hdd(&disks, cfg) {
+            Ok(d) if d.is_offline => self.restore_hdd_if_safe(d.disk_number, cfg),
+            _ => Ok(()),
+        }
     }
 
     /// Best-effort refresh of production NTFS volume mappings when drive letters finish mounting
@@ -666,17 +877,27 @@ impl ServiceRuntime {
     }
 
     pub fn deactivate_with_cleanup(&self, delete_cache_file: bool) -> Result<()> {
-        let _op = self.op_lock.lock();
-        let cache_file_to_delete = if delete_cache_file && self.mode == ServiceMode::Production {
-            self.state.lock().config.as_ref().and_then(|c| match &c.cache_backend {
+        let _op = self.lock_user_op();
+        let (saved_cfg, was_running) = {
+            let st = self.state.lock();
+            (st.config.clone(), st.running.is_some())
+        };
+        let cache_file_to_delete = match (&saved_cfg, delete_cache_file, self.mode) {
+            (Some(c), true, ServiceMode::Production) => match &c.cache_backend {
                 CacheBackendKind::CacheFile { path } => Some(PathBuf::from(path)),
                 _ => None,
-            })
-        } else {
-            None
+            },
+            _ => None,
         };
 
-        self.stop_running_locked(false, false)?;
+        if was_running {
+            self.stop_running_locked(false, false)?;
+        } else if let (Some(cfg), ServiceMode::Production) = (&saved_cfg, self.mode) {
+            // A saved setup that never started may have left the HDD offline. Hand it back first
+            // (refusing if write-back data could be stranded) so forgetting the config never
+            // orphans an offline drive.
+            self.release_offline_target(cfg)?;
+        }
 
         if let Some(ref cf) = cache_file_to_delete {
             match std::fs::remove_file(cf) {
@@ -697,7 +918,7 @@ impl ServiceRuntime {
     }
 
     pub fn resize_cache(&self, new_size_bytes: u64) -> Result<String> {
-        let _op = self.op_lock.lock();
+        let _op = self.lock_user_op();
         let (mut cfg, is_running, cur_addr) = {
             let st = self.state.lock();
             let cfg = st
@@ -773,11 +994,61 @@ impl ServiceRuntime {
     /// was signaled for an imminent in-place update, the physical HDD is kept offline so Windows
     /// cannot modify it out-of-band and the persistent cache reloads instantly on next start.
     pub fn shutdown_with_reboot_hint(&self, is_os_shutdown: bool) {
-        let _op = self.op_lock.lock();
+        let _op = self.lock_user_op();
         let keep_for_upgrade = self.take_upgrade_keep_offline();
         let keep_offline = (is_os_shutdown || keep_for_upgrade) && self.mode == ServiceMode::Production;
-        let _ = self.stop_running_locked(true, keep_offline);
+        let (saved_cfg, was_running) = {
+            let st = self.state.lock();
+            (st.config.clone(), st.running.is_some())
+        };
+        if was_running {
+            if let Err(e) = self.stop_running_locked(true, keep_offline) {
+                tracing::error!(error = %e, "cache did not stop cleanly");
+            }
+        } else if let (Some(cfg), false, ServiceMode::Production) = (&saved_cfg, keep_offline, self.mode) {
+            // Manual stop while the saved setup never started (e.g. boot retries failed): give
+            // the drive back to Windows if a failed start left it offline.
+            if let Err(e) = self.release_offline_target(cfg) {
+                tracing::warn!(error = %e, "target HDD left offline on service stop");
+            }
+        }
     }
+}
+
+/// Returns `true` unless the cache store for `cfg` is known to hold no write-back data that is
+/// missing from the HDD. An unreachable store counts as "may hold data" in write-back mode.
+fn cache_may_hold_unflushed_writes(cfg: &SetupConfig) -> bool {
+    let unknown = cfg.cache_mode == CacheMode::WriteBack;
+    let store: Arc<dyn CacheStore> = match &cfg.cache_backend {
+        CacheBackendKind::CacheFile { path } => {
+            let path = Path::new(path);
+            match std::fs::metadata(path) {
+                // Open at its current size with no free-space reserve: never resizes the file.
+                Ok(meta) if meta.len() >= 1024 * 1024 => {
+                    match CacheFileStore::open(path, meta.len(), 0, false) {
+                        Ok(store) => Arc::new(store),
+                        Err(_) => return unknown,
+                    }
+                }
+                Ok(_) => return false,
+                // Missing file on a mounted volume: there is no cache data at all. If the volume
+                // itself is missing, the file may still exist once it comes back.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let volume_mounted = path.ancestors().last().is_some_and(Path::exists);
+                    return unknown && !volume_mounted;
+                }
+                Err(_) => return unknown,
+            }
+        }
+        CacheBackendKind::DedicatedPartition { disk_number, partition_number } => {
+            match DedicatedPartitionStore::open(*disk_number, Some(*partition_number)) {
+                Ok(store) => Arc::new(store),
+                Err(_) => return unknown,
+            }
+        }
+        CacheBackendKind::VirtualMemory | CacheBackendKind::VirtualTempFile => return false,
+    };
+    store_has_dirty_journal(store).unwrap_or(unknown)
 }
 
 const TOKEN_UNKNOWN_ONLINE: u64 = 0;
@@ -1207,6 +1478,96 @@ mod tests {
         assert!(st.last_error.is_none(), "healthy rolled-back instance must not leave stale wizard error");
         assert_eq!(st.config.as_ref().unwrap().cache_size_gb, 8);
 
+        drop(occupied);
+        rt.shutdown();
+    }
+
+    fn sandbox_runtime() -> Arc<ServiceRuntime> {
+        ServiceRuntime::new(
+            ServiceMode::Sandbox,
+            false,
+            None,
+            SandboxDefaults {
+                hdd_mb: 16,
+                cache_mb: 8,
+                hdd_latency_ms: 1,
+                ssd_latency_us: 10,
+                temp_file: false,
+                port: 0,
+            },
+        )
+    }
+
+    fn cfg_on_port(port: u16) -> SetupConfig {
+        SetupConfig {
+            cache_backend: CacheBackendKind::CacheFile { path: r"E:\OpenWinCache\cache.owc".into() },
+            target_hdd_disk: 2,
+            cache_size_gb: 8,
+            iscsi_port: port,
+            ..Default::default()
+        }
+    }
+
+    fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn saved_config_failing_at_boot_stays_configured_and_retries() {
+        // The iSCSI port is busy at "boot", like a dependency that isn't ready yet.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let rt = sandbox_runtime();
+
+        rt.start_saved_config(cfg_on_port(port), &[Duration::from_millis(50); 200]);
+        let st = rt.setup_state();
+        assert!(st.configured, "a saved config that failed to start must stay loaded");
+        assert!(!st.running);
+        assert!(st.starting, "UI must be told to wait instead of showing the wizard");
+        assert!(st.last_error.is_some());
+
+        drop(occupied); // dependency becomes ready
+        assert!(wait_until(|| rt.setup_state().running), "boot retry never recovered");
+        let st = rt.setup_state();
+        assert!(!st.starting);
+        assert!(st.last_error.is_none());
+        rt.shutdown();
+    }
+
+    #[test]
+    fn boot_retry_gives_up_with_config_and_error_kept() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let rt = sandbox_runtime();
+
+        rt.start_saved_config(cfg_on_port(port), &[Duration::from_millis(10); 3]);
+        assert!(wait_until(|| !rt.setup_state().starting), "boot retry never gave up");
+        let st = rt.setup_state();
+        assert!(st.configured && !st.running);
+        assert!(st.last_error.is_some());
+        assert_eq!(st.config.unwrap().iscsi_port, port);
+        rt.shutdown();
+    }
+
+    #[test]
+    fn user_apply_cancels_pending_boot_retry() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = occupied.local_addr().unwrap().port();
+        let rt = sandbox_runtime();
+
+        rt.start_saved_config(cfg_on_port(busy), &[Duration::from_secs(3600)]);
+        assert!(rt.setup_state().starting);
+        rt.apply_setup(cfg_on_port(0)).unwrap();
+        let st = rt.setup_state();
+        assert!(st.running && !st.starting);
+        assert!(rt.boot_retry.lock().is_none());
         drop(occupied);
         rt.shutdown();
     }

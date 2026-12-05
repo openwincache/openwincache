@@ -24,6 +24,8 @@ export component AppWindow inherits Window {
     in-out property <bool> connected: false;
     in-out property <bool> configured: false;
     in-out property <bool> show-wizard: false;
+    // The service is still retrying the saved setup after boot (drives not ready yet).
+    in-out property <bool> service-starting: false;
     in-out property <int> active-nav: 0; // 0=Home, 1=Performance, 2=Rules, 3=Storage
     in-out property <string> mode-badge: "Disconnected";
     in-out property <string> status-message: "";
@@ -196,18 +198,24 @@ export component AppWindow inherits Window {
         triggered => { root.status-visible = false; }
     }
 
+    // Connected, but the saved setup is still being started after boot: wait instead of
+    // offering the wizard (unless the user explicitly opened it).
+    property <bool> waiting-for-start: root.connected && root.service-starting && !root.show-wizard;
+
     // 1. Connecting / starting the service (or why it can't)
-    if !root.connected : DisconnectedView {
+    if !root.connected || root.waiting-for-start : DisconnectedView {
         width: root.width;
         height: root.height;
-        status-message: root.show-status ? root.status-message : "";
-        status-severity: root.status-severity;
+        status-message: root.waiting-for-start
+            ? "Getting your accelerated drive ready… Windows is still starting your drives."
+            : root.show-status ? root.status-message : "";
+        status-severity: root.waiting-for-start ? "info" : root.status-severity;
         busy: root.sandbox-launching;
         reconnect => { root.refresh-now(); }
     }
 
     // 2. First-run / reconfigure setup
-    if root.connected && (!root.configured || root.show-wizard) : SetupWizard {
+    if root.connected && !root.waiting-for-start && (!root.configured || root.show-wizard) : SetupWizard {
         width: root.width;
         height: root.height;
         mode-badge: root.mode-badge;

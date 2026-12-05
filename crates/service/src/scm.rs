@@ -23,6 +23,8 @@ const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 static SCM_CTX: Mutex<Option<ScmState>> = Mutex::new(None);
 static CHECKPOINT: AtomicU32 = AtomicU32::new(1);
 static OS_SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
+/// Set once `SERVICE_RUNNING` was reported; later start-pending bumps must not regress the status.
+static RUNNING_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` if the SCM stop was triggered by `SERVICE_CONTROL_PRESHUTDOWN` (OS reboot/shutdown)
 /// rather than a manual `SERVICE_CONTROL_STOP`.
@@ -129,6 +131,7 @@ pub fn notify_running() {
         guard.as_ref().map_or(0, |st| st.status_handle)
     };
     if h != 0 {
+        RUNNING_REPORTED.store(true, Ordering::SeqCst);
         set_status(
             h,
             SERVICE_RUNNING.0,
@@ -141,7 +144,14 @@ pub fn notify_running() {
 }
 
 /// Bumps the `SERVICE_START_PENDING` checkpoint during longer startup operations (e.g. MSiSCSI login).
+///
+/// No-op once the service reported `SERVICE_RUNNING`: a cache started later (setup wizard, boot
+/// retry) must never flip the status back to START_PENDING, which would stop the SCM from
+/// delivering STOP and PRESHUTDOWN (the HDD would then never be flushed cleanly at shutdown).
 pub fn bump_start_pending() {
+    if RUNNING_REPORTED.load(Ordering::SeqCst) {
+        return;
+    }
     let h = {
         let guard = SCM_CTX.lock();
         guard.as_ref().map_or(0, |st| st.status_handle)
@@ -192,6 +202,7 @@ pub fn run_as_service(
     runner: impl FnOnce(Arc<AtomicBool>) -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
     OS_SHUTDOWN_FLAG.store(false, Ordering::SeqCst);
+    RUNNING_REPORTED.store(false, Ordering::SeqCst);
     *SCM_CTX.lock() = Some(ScmState {
         status_handle: 0,
         stop_flag: Arc::new(AtomicBool::new(false)),

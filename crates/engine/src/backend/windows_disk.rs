@@ -103,11 +103,6 @@ fn open_read_or_query(path: &str) -> io::Result<HANDLE> {
     .map_err(werr)
 }
 
-/// Opens a query-only handle (access 0) on a device path.
-fn open_query(path: &str) -> io::Result<HANDLE> {
-    open_read_or_query(path)
-}
-
 fn ioctl(h: HANDLE, code: u32, input: Option<&[u8]>, out: &mut [u8]) -> io::Result<usize> {
     let mut ret = 0u32;
     unsafe {
@@ -405,7 +400,7 @@ fn windows_drive_letter() -> Option<char> {
 
 fn volume_extents(letter: char) -> Vec<(u32, u64, u64)> {
     let path = format!(r"\\.\{}:", letter);
-    let Ok(h) = open_query(&path) else { return vec![] };
+    let Ok(h) = open_read_or_query(&path) else { return vec![] };
     let h = OwnedHandle(h);
     let mut out = vec![0u8; 4096];
     match ioctl(h.0, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, &mut out) {
@@ -451,34 +446,70 @@ pub fn volume_partition_offset(drive_letter: &str) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "volume extent not found"))
 }
 
+/// Every mounted drive letter with the physical disks its volume spans, plus the Windows letter.
+/// Scanned once and shared so callers never re-probe `A:`..`Z:` for every disk.
+struct MountScan {
+    letters: Vec<(char, Vec<u32>)>,
+    windows_letter: Option<char>,
+}
+
+impl MountScan {
+    fn new() -> Self {
+        let letters = ('A'..='Z')
+            .filter(|l| Path::new(&format!("{l}:\\")).exists())
+            .map(|l| (l, volume_disks(l)))
+            .collect();
+        MountScan { letters, windows_letter: windows_drive_letter() }
+    }
+
+    fn letters_on(&self, disk_number: u32) -> impl Iterator<Item = char> + '_ {
+        self.letters
+            .iter()
+            .filter(move |(_, disks)| disks.contains(&disk_number))
+            .map(|(l, _)| *l)
+    }
+
+    /// Builds the protection facts for `disk_number`. `layout` is `None` when the partition table
+    /// could not be read.
+    fn disk_facts(
+        &self,
+        disk_number: u32,
+        layout: Option<&[PartitionEntry]>,
+        is_offline: bool,
+    ) -> DiskFacts {
+        let mut f = DiskFacts { disk_number, ..Default::default() };
+        for letter in self.letters_on(disk_number) {
+            if Some(letter) == self.windows_letter {
+                f.hosts_windows_dir = true;
+            }
+            match std::fs::metadata(format!("{letter}:\\pagefile.sys")) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => f.hosts_pagefile = true, // exists, or exists-but-inaccessible: be conservative
+            }
+        }
+        f.has_boot_or_system_partition = match layout {
+            Some(parts) => parts.iter().any(|p| {
+                p.mbr_boot_indicator || p.gpt_type.as_deref() == Some(EFI_SYSTEM_PARTITION_GUID)
+            }),
+            // Unreadable layout: stay conservative for Online disks. Windows refuses to offline its
+            // own boot/system/pagefile disk, so an Offline disk (e.g. the cached HDD kept offline
+            // across a reboot) can never be the running system disk and must stay selectable.
+            None => !is_offline,
+        };
+        f
+    }
+}
+
 pub fn probe_disk_facts(disk_number: u32) -> io::Result<DiskFacts> {
     require_physical()?;
-    let mut f = DiskFacts { disk_number, ..Default::default() };
-    let win = windows_drive_letter();
-    for letter in 'A'..='Z' {
-        if !Path::new(&format!("{}:\\", letter)).exists() {
-            continue;
+    let (layout, is_offline) = match open_read_or_query(&physical_path(disk_number)) {
+        Ok(raw) => {
+            let h = OwnedHandle(raw);
+            (read_layout_handle(h.0).ok().map(|b| parse_drive_layout(&b)), disk_is_offline(h.0))
         }
-        if !volume_disks(letter).contains(&disk_number) {
-            continue;
-        }
-        if Some(letter) == win {
-            f.hosts_windows_dir = true;
-        }
-        match std::fs::metadata(format!("{}:\\pagefile.sys", letter)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            _ => f.hosts_pagefile = true, // exists, or exists-but-inaccessible: be conservative
-        }
-    }
-    if let Ok(layout) = read_layout(disk_number) {
-        f.has_boot_or_system_partition = layout.iter().any(|p| {
-            p.mbr_boot_indicator || p.gpt_type.as_deref() == Some(EFI_SYSTEM_PARTITION_GUID)
-        });
-    } else {
-        // cannot tell -> be conservative
-        f.has_boot_or_system_partition = true;
-    }
-    Ok(f)
+        Err(_) => (None, false),
+    };
+    Ok(MountScan::new().disk_facts(disk_number, layout.as_deref(), is_offline))
 }
 
 pub fn is_protected_system_disk(disk_number: u32) -> io::Result<bool> {
@@ -489,21 +520,17 @@ fn physical_path(n: u32) -> String {
     format!(r"\\.\PhysicalDrive{}", n)
 }
 
-fn read_layout_raw(n: u32) -> io::Result<Vec<u8>> {
-    require_physical()?;
-    let h = OwnedHandle(open_read_or_query(&physical_path(n))?);
+fn read_layout_handle(h: HANDLE) -> io::Result<Vec<u8>> {
     let mut out = vec![0u8; 64 * 1024];
-    let len = ioctl(h.0, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, None, &mut out)?;
+    let len = ioctl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, None, &mut out)?;
     out.truncate(len);
     Ok(out)
 }
 
 fn read_layout(n: u32) -> io::Result<Vec<PartitionEntry>> {
-    Ok(parse_drive_layout(&read_layout_raw(n)?))
-}
-
-fn read_disk_guid(n: u32) -> String {
-    read_layout_raw(n).map(|b| parse_disk_guid(&b)).unwrap_or_default()
+    require_physical()?;
+    let h = OwnedHandle(open_read_or_query(&physical_path(n))?);
+    Ok(parse_drive_layout(&read_layout_handle(h.0)?))
 }
 
 fn disk_length(h: HANDLE) -> io::Result<u64> {
@@ -562,16 +589,7 @@ fn disk_is_ssd(h: HANDLE, bus_type: &str) -> bool {
 /// Requires physical access to be enabled.
 pub fn list_physical_disks() -> io::Result<Vec<DiskInfo>> {
     require_physical()?;
-    // Pre-scan mounted volume extents once instead of scanning A..Z inside every disk iteration.
-    let mut disk_letters: std::collections::HashMap<u32, Vec<String>> = std::collections::HashMap::new();
-    for l in 'A'..='Z' {
-        if Path::new(&format!("{}:\\", l)).exists() {
-            for dn in volume_disks(l) {
-                disk_letters.entry(dn).or_default().push(format!("{}:", l));
-            }
-        }
-    }
-
+    let mounts = MountScan::new();
     let mut out = Vec::new();
     for n in 0..MAX_PHYSICAL_DISK_PROBE {
         let Ok(h) = open_read_or_query(&physical_path(n)) else { continue };
@@ -580,24 +598,23 @@ pub fn list_physical_disks() -> io::Result<Vec<DiskInfo>> {
         if is_openwincache_virtual_disk(&desc.vendor, &desc.model) {
             continue;
         }
-        let size = disk_length(h.0).unwrap_or(0);
         let offline = disk_is_offline(h.0);
-        let is_ssd = disk_is_ssd(h.0, &desc.bus_type);
-        let disk_guid = read_disk_guid(n);
-        let letters = disk_letters.remove(&n).unwrap_or_default();
-        let protected = probe_disk_facts(n).map(|f| is_protected(&f)).unwrap_or(true);
+        // Read the partition table once: it yields both the disk GUID and the boot/ESP facts.
+        let layout_raw = read_layout_handle(h.0).ok();
+        let layout = layout_raw.as_deref().map(parse_drive_layout);
+        let facts = mounts.disk_facts(n, layout.as_deref(), offline);
         out.push(DiskInfo {
             disk_number: n,
             model: desc.model,
-            size_bytes: size,
-            is_system_or_boot: protected,
+            size_bytes: disk_length(h.0).unwrap_or(0),
+            is_system_or_boot: is_protected(&facts),
             is_offline: offline,
             is_virtual: false,
-            drive_letters: letters,
-            is_ssd,
+            drive_letters: mounts.letters_on(n).map(|l| format!("{l}:")).collect(),
+            is_ssd: disk_is_ssd(h.0, &desc.bus_type),
             bus_type: desc.bus_type,
             serial_number: desc.serial,
-            disk_guid,
+            disk_guid: layout_raw.as_deref().map(parse_disk_guid).unwrap_or_default(),
         });
     }
     Ok(out)
@@ -768,20 +785,6 @@ pub fn set_disk_offline(disk_number: u32, offline: bool) -> io::Result<()> {
     Err(last_err.unwrap_or_else(|| io::Error::other("failed to change disk offline state")))
 }
 
-/// Flushes NTFS data + metadata of the mounted volume `letter` (e.g. `"D:"`) to its disk.
-///
-/// Called before the loopback iSCSI session is torn down so anything Windows still holds in its
-/// file-system cache reaches the cache engine (and from there the HDD) while the disk exists.
-/// Volume flushes never touch a `PhysicalDrive` directly.
-pub fn flush_volume(letter: &str) -> io::Result<()> {
-    let l = letter.trim().trim_end_matches('\\');
-    if l.len() != 2 || !l.ends_with(':') {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad drive letter {letter:?}")));
-    }
-    let h = OwnedHandle(open_rw_meta(&format!(r"\\.\{l}"))?);
-    unsafe { FlushFileBuffers(h.0) }.map_err(werr)
-}
-
 /// Flushes a mounted volume, attempts a best-effort `FSCTL_LOCK_VOLUME`, captures its NTFS USN
 /// journal position *while locked* (preventing races between USN capture and iSCSI logout), and
 /// cleanly dismounts the volume (`FSCTL_DISMOUNT_VOLUME`) if locked before releasing the handle
@@ -839,7 +842,7 @@ impl PhysicalDiskBackend {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to open a system/boot/pagefile disk"));
         }
         let path = physical_path(disk_number);
-        let (capacity, sector, desc) = {
+        let (capacity, sector, desc, guid) = {
             let h = OwnedHandle(open_read_or_query(&path)?);
             let desc = disk_storage_descriptor(h.0);
             if is_openwincache_virtual_disk(&desc.vendor, &desc.model) {
@@ -848,9 +851,9 @@ impl PhysicalDiskBackend {
                     "refusing to open OpenWinCache's own virtual iSCSI disk as a backing HDD",
                 ));
             }
-            (disk_length(h.0)?, disk_sector_size(h.0), desc)
+            let guid = read_layout_handle(h.0).map(|b| parse_disk_guid(&b)).unwrap_or_default();
+            (disk_length(h.0)?, disk_sector_size(h.0), desc, guid)
         };
-        let guid = read_disk_guid(disk_number);
         let fingerprint = compute_hdd_fingerprint(&guid, &desc.serial, &desc.model, capacity);
         let file = IocpFile::open(
             &path,
@@ -1080,7 +1083,7 @@ impl DedicatedPartitionStore {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no OpenWinCache partition found"))?;
         let path = physical_path(disk_number);
         let sector = {
-            let h = OwnedHandle(open_query(&path)?);
+            let h = OwnedHandle(open_read_or_query(&path)?);
             disk_sector_size(h.0)
         };
         let file = IocpFile::open(
@@ -1140,6 +1143,25 @@ mod tests {
         assert!(is_protected(&f));
         assert!(is_protected(&DiskFacts { hosts_windows_dir: true, ..Default::default() }));
         assert!(is_protected(&DiskFacts { has_boot_or_system_partition: true, ..Default::default() }));
+    }
+
+    #[test]
+    fn unreadable_layout_is_protected_only_while_online() {
+        // Pure: no drive letters scanned, no disk opened.
+        let mounts = MountScan { letters: Vec::new(), windows_letter: None };
+        assert!(is_protected(&mounts.disk_facts(3, None, false)));
+        assert!(!is_protected(&mounts.disk_facts(3, None, true)));
+
+        // A readable layout with an EFI system partition stays protected even when Offline.
+        let esp = PartitionEntry {
+            number: 1,
+            offset: 1 << 20,
+            length: 100 << 20,
+            gpt_type: Some(EFI_SYSTEM_PARTITION_GUID.into()),
+            mbr_boot_indicator: false,
+        };
+        assert!(is_protected(&mounts.disk_facts(3, Some(&[esp]), true)));
+        assert!(!is_protected(&mounts.disk_facts(3, Some(&[]), false)));
     }
 
     #[test]
