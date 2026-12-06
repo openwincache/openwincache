@@ -287,7 +287,7 @@ fn translate_setup_error(lower: &str) -> String {
         || lower.contains("not enough space")
         || lower.contains("os error 112")
     {
-        return "There isn't enough free space on the selected SSD (16 GB is always kept free for safety). Try a smaller cache size or another drive."
+        return "There isn't enough free space on the selected SSD (5 GB is always kept free for safety). Try a smaller cache size or another drive."
             .into();
     }
     if lower.contains("system/boot")
@@ -366,7 +366,7 @@ fn translate_resize_error(lower: &str) -> String {
         || lower.contains("not enough space")
         || lower.contains("os error 112")
     {
-        return "There isn't enough free space on the cache drive for that size (16 GB is always kept free for safety). Try a smaller cache size."
+        return "There isn't enough free space on the cache drive for that size (5 GB is always kept free for safety). Try a smaller cache size."
             .into();
     }
     if lower.contains("session_busy")

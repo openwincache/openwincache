@@ -254,7 +254,7 @@ export component SetupWizard inherits Rectangle {
 
     property <string> step-subtitle: root.wizard-step == 0 ? "OpenWinCache keeps the data you use most from your hard drive on a fast SSD. Choose where that cache lives."
         : root.wizard-step == 1 ? (root.cache-method == 0
-            ? "Pick a fast drive with free space. A 16 GB safety reserve is always left free on it."
+            ? "Pick a fast drive with free space. A 5 GB safety reserve is always left free on it."
             : "Select a GPT partition on a non-system SSD that has been prepared for OpenWinCache.")
         : root.wizard-step == 2 ? "Pick the slower hard drive you want to accelerate. The Windows drive and the cache SSD can't be selected."
         : root.wizard-step == 3 ? "Decide how much SSD space to use and how the cache should behave. You can change these later."
@@ -386,6 +386,18 @@ export component SetupWizard inherits Rectangle {
                         enabled: !root.elevating;
                         clicked => { root.restart-as-admin(); }
                     }
+                }
+            }
+
+            if root.wizard-error != "" : HorizontalLayout {
+                padding-left: Theme.page-padding;
+                padding-right: Theme.page-padding;
+                padding-bottom: 12px;
+                InfoBar {
+                    horizontal-stretch: 1;
+                    severity: "critical";
+                    title: "Couldn't turn on caching";
+                    message: root.wizard-error;
                 }
             }
 
@@ -710,15 +722,6 @@ export component SetupWizard inherits Rectangle {
 
                 // STEP 4 — review
                 if root.wizard-step == 4 : Page {
-                    if root.wizard-error != "" : VerticalLayout {
-                        padding-bottom: 8px;
-                        InfoBar {
-                            severity: "critical";
-                            title: "Couldn't turn on caching";
-                            message: root.wizard-error;
-                        }
-                    }
-
                     Rectangle {
                         background: Theme.card;
                         border-radius: Theme.radius-overlay;

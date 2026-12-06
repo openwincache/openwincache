@@ -945,7 +945,7 @@ export component SettingsPage inherits Page {
     if !root.is-partition-backend : SettingsCard {
         icon: @image-url("icons/layers.svg");
         title: "Cache size";
-        description: "How much SSD space the cache file may use (currently " + root.active-cache-gb + " GB, up to " + root.max-resize-gb + " GB available with 16 GB kept free).";
+        description: "How much SSD space the cache file may use (currently " + root.active-cache-gb + " GB, up to " + root.max-resize-gb + " GB available with 5 GB kept free).";
         SliderTrailing {
             minimum: 1;
             maximum: Math.max(2, root.max-resize-gb);

@@ -16,8 +16,8 @@ use openwincache_engine::iscsi::{IscsiTargetServer, DEFAULT_TARGET_IQN};
 use openwincache_engine::rules::{poll_usn_journal, UsnState};
 use openwincache_engine::{BlockDevice, CacheEngine, CacheStore, EngineConfig};
 use openwincache_protocol::{
-    normalize_drive_letter, CacheBackendKind, CacheMode, DiskInfo, PartitionInfo, ServiceMode, SetupConfig,
-    SetupState, VolumeInfo, DEFAULT_ISCSI_PORT,
+    extract_drive_letter, normalize_drive_letter, CacheBackendKind, CacheMode, DiskInfo,
+    PartitionInfo, ServiceMode, SetupConfig, SetupState, VolumeInfo, DEFAULT_ISCSI_PORT,
 };
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::HashMap;
@@ -73,8 +73,44 @@ struct RuntimeState {
 }
 
 /// Seconds between background re-attempts of a saved configuration that failed to start at boot
-/// (disks, cache volumes and the iSCSI stack can take a while to be ready). ~3 minutes in total.
-pub const BOOT_RETRY_DELAYS_SECS: [u64; 12] = [2, 3, 5, 5, 10, 10, 15, 20, 30, 30, 30, 30];
+/// due to a transient readiness issue (drives/MSiSCSI still coming up). 3 quick retries (~10 s
+/// total) so deterministic failures surface to the user quickly instead of spinning for minutes.
+pub const BOOT_RETRY_DELAYS_SECS: [u64; 3] = [2, 3, 5];
+
+/// Returns `false` for deterministic configuration, space, or safety errors that cannot resolve
+/// themselves by retrying at boot, so `start_saved_config` fails fast and shows the error right
+/// away instead of holding the UI on a "starting" spinner.
+fn is_retryable_boot_error(err: &anyhow::Error) -> bool {
+    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+        if matches!(
+            io_err.kind(),
+            std::io::ErrorKind::StorageFull
+                | std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::PermissionDenied
+        ) {
+            return false;
+        }
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    let non_retryable = [
+        "free-space guardrail",
+        "cache file path cannot be empty",
+        "cache size must be at least",
+        "cache size too small",
+        "too small for layout",
+        "cannot reside on the target hdd",
+        "virtual cache backend",
+        "invalid cache backend",
+        "system/boot",
+        "pagefile",
+        "refusing to open",
+        "different target disk",
+        "unflushed write-back data",
+        "no openwincache partition found",
+    ];
+    !non_retryable.iter().any(|needle| lower.contains(needle))
+}
 
 /// Background worker re-attempting the saved configuration after a failed boot start.
 struct BootRetry {
@@ -229,6 +265,11 @@ impl ServiceRuntime {
                 Err(e) => {
                     // Keep the session running cleanly rather than killing iSCSI underneath open files.
                     inst.ms_session = Some((api, sid));
+                    let (usn_stop, usn_wake, usn_thread) =
+                        spawn_usn_watcher(inst.engine.clone(), cached_letters);
+                    inst.usn_stop = Some(usn_stop);
+                    inst.usn_wake = Some(usn_wake);
+                    inst.usn_thread = usn_thread;
                     self.state.lock().running = Some(inst);
                     return Err(e.into());
                 }
@@ -298,7 +339,7 @@ impl ServiceRuntime {
                 Err(e) => e,
             }
         };
-        if retry_delays.is_empty() {
+        if retry_delays.is_empty() || !is_retryable_boot_error(&first_err) {
             let _op = self.op_lock.lock();
             self.give_up_saved_start_locked(&cfg);
             return;
@@ -313,14 +354,16 @@ impl ServiceRuntime {
         let worker_cancel = cancel.clone();
         let rt = self.clone();
         let delays = retry_delays.to_vec();
+        let worker_cfg = cfg.clone();
         match std::thread::Builder::new()
             .name("owc-boot-retry".into())
-            .spawn(move || rt.run_boot_retry(&cfg, &delays, &worker_cancel))
+            .spawn(move || rt.run_boot_retry(&worker_cfg, &delays, &worker_cancel))
         {
             Ok(handle) => *self.boot_retry.lock() = Some(BootRetry { cancel, handle }),
             Err(e) => {
                 tracing::error!(error = %e, "failed to spawn boot retry worker");
-                self.state.lock().starting = false;
+                let _op = self.op_lock.lock();
+                self.give_up_saved_start_locked(&cfg);
             }
         }
     }
@@ -347,7 +390,13 @@ impl ServiceRuntime {
                     self.state.lock().starting = false;
                     return;
                 }
-                Err(e) => tracing::warn!(attempt = attempt + 2, error = %e, "boot retry failed"),
+                Err(e) => {
+                    tracing::warn!(attempt = attempt + 2, error = %e, "boot retry failed");
+                    if !is_retryable_boot_error(&e) {
+                        self.give_up_saved_start_locked(cfg);
+                        return;
+                    }
+                }
             }
         }
         let _op = self.op_lock.lock();
@@ -465,6 +514,22 @@ impl ServiceRuntime {
                 }
                 if self.mode == ServiceMode::Production && cfg.cache_size_gb < 1 {
                     bail!("cache size must be at least 1 GB");
+                }
+                if let Some(cache_drive) = extract_drive_letter(path) {
+                    let on_saved_target = cfg
+                        .target_drive_letters
+                        .iter()
+                        .filter_map(|d| normalize_drive_letter(d))
+                        .any(|d| d == cache_drive);
+                    let on_live_target = self.mode == ServiceMode::Production
+                        && physical_access_allowed()
+                        && list_disk_volume_mounts(cfg.target_hdd_disk)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|(l, _)| l.eq_ignore_ascii_case(&cache_drive));
+                    if on_saved_target || on_live_target {
+                        bail!("cache file cannot reside on the target HDD disk");
+                    }
                 }
                 // Pre-flight free-space guardrail check BEFORE tearing down any running cache
                 // or flushing write-back data to the HDD.
@@ -1397,6 +1462,17 @@ mod tests {
         rt.resize_cache(64 * GB).unwrap();
         assert_eq!(rt.setup_state().config.unwrap().cache_size_gb, 64);
 
+        // Reconfigure with CacheFile on the target HDD's own drive letter must be rejected!
+        let bad_file = SetupConfig {
+            cache_backend: CacheBackendKind::CacheFile { path: r"D:\OpenWinCache\cache.owc".into() },
+            target_hdd_disk: 2,
+            target_drive_letters: vec!["D:".into()],
+            cache_size_gb: 16,
+            iscsi_port: 0,
+            ..Default::default()
+        };
+        assert!(rt.apply_setup(bad_file).is_err());
+
         // Reconfigure to DedicatedPartition mode (same disk as HDD should fail)
         let bad_part = SetupConfig {
             cache_backend: CacheBackendKind::DedicatedPartition { disk_number: 2, partition_number: 1 },
@@ -1570,5 +1646,45 @@ mod tests {
         assert!(rt.boot_retry.lock().is_none());
         drop(occupied);
         rt.shutdown();
+    }
+
+    #[test]
+    fn non_retryable_boot_error_fails_fast_without_waiting() {
+        let rt = sandbox_runtime();
+        let bad_cfg = SetupConfig {
+            cache_backend: CacheBackendKind::CacheFile { path: String::new() },
+            target_hdd_disk: 2,
+            cache_size_gb: 8,
+            ..Default::default()
+        };
+        // Even with huge retry delays, deterministic validation errors must fail immediately.
+        rt.start_saved_config(bad_cfg, &[Duration::from_secs(3600); 3]);
+        let st = rt.setup_state();
+        assert!(st.configured && !st.running);
+        assert!(!st.starting, "deterministic boot errors must not hold the UI on a spinner");
+        assert!(st.last_error.is_some());
+        assert!(rt.boot_retry.lock().is_none());
+        rt.shutdown();
+    }
+
+    #[test]
+    fn retryable_boot_error_classifier() {
+        assert!(!is_retryable_boot_error(&anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "free-space guardrail: 100 bytes free, need 200 + 300 reserved",
+        ))));
+        assert!(!is_retryable_boot_error(&anyhow::anyhow!(
+            "cache file cannot reside on the target HDD disk"
+        )));
+        assert!(!is_retryable_boot_error(&anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "PhysicalDrive0 is protected (OS/boot/pagefile); refusing",
+        ))));
+        assert!(is_retryable_boot_error(&anyhow::anyhow!(
+            "target hard drive (Disk 2, WDC) could not be found"
+        )));
+        assert!(is_retryable_boot_error(&anyhow::anyhow!(
+            "MSiSCSI LoginIScsiTargetW failed (ISDSC_SERVICE_NOT_RUNNING)"
+        )));
     }
 }

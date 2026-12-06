@@ -23,9 +23,9 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, GetDiskFreeSpaceExW, GetVolumeInformationW, SetEndOfFile,
-    SetFilePointerEx, SetFileValidData, FILE_BEGIN, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FlushFileBuffers, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
+    SetEndOfFile, SetFilePointerEx, SetFileValidData, FILE_BEGIN, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -585,17 +585,20 @@ fn disk_is_ssd(h: HANDLE, bus_type: &str) -> bool {
     }
 }
 
-/// Read-only metadata listing of physical disks (filters out OpenWinCache's own loopback iSCSI disk).
-/// Requires physical access to be enabled.
-pub fn list_physical_disks() -> io::Result<Vec<DiskInfo>> {
+const DRIVE_REMOTE: u32 = 4;
+const DRIVE_CDROM: u32 = 5;
+
+fn list_physical_disks_inner() -> io::Result<(Vec<DiskInfo>, Vec<u32>, MountScan)> {
     require_physical()?;
     let mounts = MountScan::new();
     let mut out = Vec::new();
+    let mut owc_virtual_disks = Vec::new();
     for n in 0..MAX_PHYSICAL_DISK_PROBE {
         let Ok(h) = open_read_or_query(&physical_path(n)) else { continue };
         let h = OwnedHandle(h);
         let desc = disk_storage_descriptor(h.0);
         if is_openwincache_virtual_disk(&desc.vendor, &desc.model) {
+            owc_virtual_disks.push(n);
             continue;
         }
         let offline = disk_is_offline(h.0);
@@ -617,7 +620,13 @@ pub fn list_physical_disks() -> io::Result<Vec<DiskInfo>> {
             disk_guid: layout_raw.as_deref().map(parse_disk_guid).unwrap_or_default(),
         });
     }
-    Ok(out)
+    Ok((out, owc_virtual_disks, mounts))
+}
+
+/// Read-only metadata listing of physical disks (filters out OpenWinCache's own loopback iSCSI disk).
+/// Requires physical access to be enabled.
+pub fn list_physical_disks() -> io::Result<Vec<DiskInfo>> {
+    Ok(list_physical_disks_inner()?.0)
 }
 
 fn utf16_z_to_string(buf: &[u16]) -> String {
@@ -626,18 +635,23 @@ fn utf16_z_to_string(buf: &[u16]) -> String {
 }
 
 /// Read-only listing of mounted local volumes with free space and backing SSD/HDD correlation.
+/// Filters out network/optical drives and volumes hosted on OpenWinCache's own loopback iSCSI disk.
 pub fn list_volumes() -> io::Result<Vec<VolumeInfo>> {
-    require_physical()?;
-    let disks = list_physical_disks()?;
-    let win_letter = windows_drive_letter();
+    let (disks, owc_virtual_disks, mounts) = list_physical_disks_inner()?;
+    let win_letter = mounts.windows_letter;
     let mut out = Vec::new();
 
-    for l in 'A'..='Z' {
-        let root = format!("{}:\\", l);
-        if !Path::new(&root).exists() {
+    for (l, vol_disks) in &mounts.letters {
+        // Never offer OpenWinCache's own virtual iSCSI volume as a cache storage target.
+        if vol_disks.iter().any(|n| owc_virtual_disks.contains(n)) {
             continue;
         }
+        let root = format!("{}:\\", l);
         let wroot = wide(&root);
+        let drive_type = unsafe { GetDriveTypeW(PCWSTR(wroot.as_ptr())) };
+        if drive_type == DRIVE_REMOTE || drive_type == DRIVE_CDROM {
+            continue;
+        }
         let mut avail = 0u64;
         let mut total = 0u64;
         if unsafe { GetDiskFreeSpaceExW(PCWSTR(wroot.as_ptr()), Some(&mut avail), Some(&mut total), None) }
@@ -664,7 +678,7 @@ pub fn list_volumes() -> io::Result<Vec<VolumeInfo>> {
             (String::new(), String::new())
         };
 
-        let disk_num = volume_disks(l).into_iter().next();
+        let disk_num = vol_disks.first().copied();
         let disk_meta = disk_num.and_then(|n| disks.iter().find(|d| d.disk_number == n));
         out.push(VolumeInfo {
             drive_letter: format!("{}:", l),
@@ -675,7 +689,7 @@ pub fn list_volumes() -> io::Result<Vec<VolumeInfo>> {
             disk_number: disk_num,
             disk_model: disk_meta.map_or_else(|| "Unknown".into(), |d| d.model.clone()),
             is_ssd: disk_meta.is_some_and(|d| d.is_ssd),
-            is_system: Some(l) == win_letter,
+            is_system: Some(*l) == win_letter,
             is_virtual: false,
         });
     }
@@ -899,8 +913,9 @@ impl BlockDevice for PhysicalDiskBackend {
 
 // ---------------------------------------------------------------- CacheFileStore
 
-/// Free space always left on the host volume (guardrail), 16 GiB by default.
-pub const DEFAULT_MIN_FREE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Free space always left on the host volume when creating or growing a cache file (guardrail),
+/// 5 GiB by default.
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 pub struct CacheFileStore {
     io: AlignedIo,
@@ -953,9 +968,12 @@ fn set_file_size(h: HANDLE, size: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Validates that `path`'s host volume has enough free space for `size_bytes` while preserving at
-/// least `min_free_bytes` free (accounting for any bytes already allocated by an existing file at
-/// `path`). Safe to call before stopping a running cache instance.
+/// Validates that `path`'s host volume has enough free space to create or grow a cache file to
+/// `size_bytes` while preserving at least `min_free_bytes` free.
+///
+/// If an existing cache file at `path` is already at least `size_bytes` (`need == 0`), opening or
+/// shrinking it allocates zero additional space on the volume, so the guardrail is skipped.
+/// Safe to call before stopping a running cache instance.
 pub fn check_cache_file_free_space(
     path: &Path,
     size_bytes: u64,
@@ -964,6 +982,11 @@ pub fn check_cache_file_free_space(
     let size = size_bytes / 4096 * 4096;
     if size < 1024 * 1024 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "cache size too small"));
+    }
+    let existing = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let need = size.saturating_sub(existing);
+    if need == 0 {
+        return Ok(());
     }
     // Walk up to the nearest existing ancestor directory (typically the drive root if the
     // subfolder hasn't been created yet) so we never create directories during a pre-flight check.
@@ -974,8 +997,6 @@ pub fn check_cache_file_free_space(
             None => break,
         }
     }
-    let existing = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let need = size.saturating_sub(existing);
     let free = free_bytes(probe)?;
     if free < need.saturating_add(min_free_bytes) {
         return Err(io::Error::new(
@@ -1348,7 +1369,7 @@ mod tests {
     fn cache_file_free_space_preflight_guardrail() {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("does_not_exist_yet").join("cache.owc");
-        // Huge reserve must fail with StorageFull without creating the nested directory.
+        // Huge reserve must fail with StorageFull when creating a new file (without creating dir).
         let err = check_cache_file_free_space(&nested, 4 * 1024 * 1024, u64::MAX / 2).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert!(err.to_string().contains("free-space guardrail"));
@@ -1356,5 +1377,19 @@ mod tests {
 
         // Tiny size with 0 reserve succeeds cleanly.
         check_cache_file_free_space(&nested, 4 * 1024 * 1024, 0).unwrap();
+
+        // Already-allocated cache file of equal or larger size allocates 0 new bytes, so it must
+        // ALWAYS pass even when free space is below the reserve guardrail!
+        let existing = dir.path().join("existing.owc");
+        {
+            let f = std::fs::File::create(&existing).unwrap();
+            f.set_len(4 * 1024 * 1024).unwrap();
+        }
+        check_cache_file_free_space(&existing, 4 * 1024 * 1024, u64::MAX / 2).unwrap();
+        check_cache_file_free_space(&existing, 2 * 1024 * 1024, u64::MAX / 2).unwrap();
+        // Growing an existing file still enforces the guardrail.
+        let grow_err =
+            check_cache_file_free_space(&existing, 8 * 1024 * 1024, u64::MAX / 2).unwrap_err();
+        assert_eq!(grow_err.kind(), io::ErrorKind::StorageFull);
     }
 }

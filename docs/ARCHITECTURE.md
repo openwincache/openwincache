@@ -68,7 +68,7 @@ App / Game reads D:
 - **Physical Disk Safety Guard (`allow_physical_access()`):** Raw `\\.\PhysicalDriveN` access defaults to **disabled** (`PermissionDenied`) in every process unless explicitly unlocked by production entry points (`openwincache-svc --service` / `--console-prod` or `openwincache-cli recover --confirm-physical-disk`).
 - **Protected Disk Refusal (`is_protected_system_disk`):** Checks Windows system directory (`GetSystemWindowsDirectoryW`), volume disk extents (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`), `pagefile.sys` presence, and GPT EFI System / MBR boot partitions (`IOCTL_DISK_GET_DRIVE_LAYOUT_EX`).
 - **SSD Backends:**
-  1. `CacheFileStore` (default): `cache.owc` opened with `FILE_SHARE_NONE` (exclusive lock), 16 GiB free-space guardrail (`GetDiskFreeSpaceExW`), pre-allocated via `SetFilePointerEx` + `SetEndOfFile` + best-effort `SetFileValidData`.
+  1. `CacheFileStore` (default): `cache.owc` opened with `FILE_SHARE_NONE` (exclusive lock), 5 GiB free-space guardrail when creating or growing (`GetDiskFreeSpaceExW`; skipped when opening an already-allocated file), pre-allocated via `SetFilePointerEx` + `SetEndOfFile` + best-effort `SetFileValidData`.
   2. `DedicatedPartitionStore`: Raw partition stamped with custom GPT Partition Type GUID `6f8c1b2e-4d3a-4c55-9a7e-0c4f0e5a1b77` (`OPENCACHE_GPT_TYPE_GUID`).
 
 ---

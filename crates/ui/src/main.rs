@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 slint::include_modules!();
 
 const GB_BYTES: u64 = 1024 * 1024 * 1024;
-const RESERVE_GB: i32 = 16;
+const RESERVE_GB: i32 = 5;
 
 #[derive(Parser)]
 #[command(name = "openwincache-ui", about = "OpenWinCache desktop UI")]
@@ -215,6 +215,33 @@ fn max_cache_gb_for_free(free_bytes: u64) -> i32 {
     (free_gb - RESERVE_GB).max(0)
 }
 
+/// Maximum cache file size (in GB) on a volume with `free_bytes` free when an existing cache file
+/// of `existing_gb` already occupies space on that volume: keeping or shrinking `existing_gb` is
+/// always allowed, and growing can use any free space above `RESERVE_GB`.
+fn max_cache_gb_with_existing(free_bytes: u64, existing_gb: i32) -> i32 {
+    let existing = existing_gb.max(0);
+    max_cache_gb_for_free(free_bytes).saturating_add(existing).max(existing)
+}
+
+fn existing_cache_file_gb(path: &str) -> i32 {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    std::fs::metadata(trimmed).map(|m| bytes_to_gb_i32(m.len())).unwrap_or(0)
+}
+
+fn saved_cache_gb_on_volume(cfg: Option<&SetupConfig>, drive_letter: &str) -> i32 {
+    let Some(cfg) = cfg else { return 0 };
+    let CacheBackendKind::CacheFile { ref path } = cfg.cache_backend else { return 0 };
+    if let Some(letter) = openwincache_protocol::extract_drive_letter(path) {
+        if letter.eq_ignore_ascii_case(drive_letter) {
+            return existing_cache_file_gb(path).max(cfg.cache_size_gb as i32);
+        }
+    }
+    0
+}
+
 fn find_service_exe() -> PathBuf {
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
@@ -339,9 +366,9 @@ struct ServiceSupervisor {
 }
 
 const MAX_START_ATTEMPTS: u32 = 3;
-const START_SETTLE: Duration = Duration::from_secs(10);
-/// Startup (MSiSCSI login, journal replay) normally takes seconds; give up the spinner after this.
-const MAX_WAIT: Duration = Duration::from_secs(150);
+const START_SETTLE: Duration = Duration::from_secs(5);
+/// Startup normally takes a few seconds; give up the spinner promptly instead of hanging.
+const MAX_WAIT: Duration = Duration::from_secs(30);
 
 impl ServiceSupervisor {
     fn new(is_elevated: bool) -> Self {
@@ -372,7 +399,8 @@ impl ServiceSupervisor {
         let since = *self.waiting_since.get_or_insert_with(Instant::now);
         if since.elapsed() > MAX_WAIT {
             return Self::error(
-                "OpenWinCache is taking unusually long to start. It may still be preparing your drive:                  choose Try again in a minute, or restart your PC if this keeps happening.",
+                "OpenWinCache is taking unusually long to start. It may still be preparing your drive — \
+                 choose Try again in a moment, or restart your PC if this keeps happening.",
             );
         }
         Some(PollMsg::Disconnected { is_error: false, message: msg.into() })
@@ -890,6 +918,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tx = cmd_tx.clone();
         let w = app.as_weak();
         let disks = cached_disks.clone();
+        let last_cfg = last_setup_cfg.clone();
         app.on_apply_setup(move || {
             if let Some(a) = w.upgrade() {
                 let backend = if a.get_cache_method() == 1 {
@@ -914,30 +943,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .iter()
                     .find(|d| d.disk_number == target_hdd_disk)
                     .cloned();
-                let target_drive_letters = selected_disk
+                let prev_same_hdd = last_cfg
+                    .lock()
+                    .clone()
+                    .filter(|c| c.target_hdd_disk == target_hdd_disk);
+                let live_letters = selected_disk
                     .as_ref()
                     .map(|d| d.drive_letters.clone())
                     .unwrap_or_default();
+                let target_drive_letters = if !live_letters.is_empty() {
+                    live_letters
+                } else {
+                    prev_same_hdd.as_ref().map(|c| c.target_drive_letters.clone()).unwrap_or_default()
+                };
+                let pick_str = |live: Option<&str>, prev: Option<&str>| -> String {
+                    live.filter(|s| !s.is_empty())
+                        .or_else(|| prev.filter(|s| !s.is_empty()))
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let live_size = selected_disk.as_ref().map(|d| d.size_bytes).unwrap_or(0);
                 let cfg = SetupConfig {
                     cache_backend: backend,
                     target_hdd_disk,
                     target_hdd_label: a.get_selected_hdd_label().to_string(),
-                    target_hdd_guid: selected_disk
-                        .as_ref()
-                        .map(|d| d.disk_guid.clone())
-                        .unwrap_or_default(),
-                    target_hdd_serial: selected_disk
-                        .as_ref()
-                        .map(|d| d.serial_number.clone())
-                        .unwrap_or_default(),
-                    target_hdd_model: selected_disk
-                        .as_ref()
-                        .map(|d| d.model.clone())
-                        .unwrap_or_default(),
-                    target_hdd_size_bytes: selected_disk
-                        .as_ref()
-                        .map(|d| d.size_bytes)
-                        .unwrap_or(0),
+                    target_hdd_guid: pick_str(
+                        selected_disk.as_ref().map(|d| d.disk_guid.as_str()),
+                        prev_same_hdd.as_ref().map(|c| c.target_hdd_guid.as_str()),
+                    ),
+                    target_hdd_serial: pick_str(
+                        selected_disk.as_ref().map(|d| d.serial_number.as_str()),
+                        prev_same_hdd.as_ref().map(|c| c.target_hdd_serial.as_str()),
+                    ),
+                    target_hdd_model: pick_str(
+                        selected_disk.as_ref().map(|d| d.model.as_str()),
+                        prev_same_hdd.as_ref().map(|c| c.target_hdd_model.as_str()),
+                    ),
+                    target_hdd_size_bytes: if live_size > 0 {
+                        live_size
+                    } else {
+                        prev_same_hdd.as_ref().map(|c| c.target_hdd_size_bytes).unwrap_or(0)
+                    },
                     target_drive_letters,
                     cache_size_gb: a.get_wizard_cache_gb().max(1) as u32,
                     cache_mode: if a.get_wizard_write_back() {
@@ -947,7 +993,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                     profile: prof,
                     policy: EnginePolicy::for_profile(prof),
-                    rules: Vec::new(),
+                    rules: prev_same_hdd.map(|c| c.rules).unwrap_or_default(),
                     attach_msiscsi: true,
                     iscsi_port: DEFAULT_ISCSI_PORT,
                 };
@@ -1433,7 +1479,8 @@ fn apply_cache_file_path(a: &AppWindow, volumes: &[VolumeInfo], path: &str) {
         let letter = format!("{}:", p.chars().next().unwrap().to_ascii_uppercase());
         if let Some(v) = volumes.iter().find(|v| v.drive_letter == letter) {
             let disk_num = v.disk_number.map_or(-1, |n| n as i32);
-            let max_gb = max_cache_gb_for_free(v.free_bytes).max(1);
+            let existing_gb = existing_cache_file_gb(p);
+            let max_gb = max_cache_gb_with_existing(v.free_bytes, existing_gb).max(1);
             a.set_selected_volume_letter(v.drive_letter.clone().into());
             a.set_selected_ssd_disk_num(disk_num);
             a.set_wizard_volume_total_gb(bytes_to_gb_i32(v.total_bytes));
@@ -1973,7 +2020,8 @@ fn prefill_wizard_from_config(a: &AppWindow, cfg: &SetupConfig, volumes: &[Volum
             if path.len() >= 2 && path.as_bytes()[1] == b':' {
                 let letter = format!("{}:", path.chars().next().unwrap().to_ascii_uppercase());
                 if let Some(v) = volumes.iter().find(|v| v.drive_letter == letter) {
-                    let max_gb = max_cache_gb_for_free(v.free_bytes).max(cfg.cache_size_gb as i32);
+                    let existing_gb = existing_cache_file_gb(path).max(cfg.cache_size_gb as i32);
+                    let max_gb = max_cache_gb_with_existing(v.free_bytes, existing_gb);
                     a.set_selected_volume_letter(v.drive_letter.clone().into());
                     a.set_selected_ssd_disk_num(v.disk_number.map_or(-1, |n| n as i32));
                     a.set_wizard_volume_total_gb(bytes_to_gb_i32(v.total_bytes));
@@ -2071,8 +2119,16 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     let cfg_snap = shared.last_setup_cfg.lock().clone();
 
                     let mut init = shared.wizard_initialized.lock();
-                    if !a.get_configured() && !*init && (!d_snap.is_empty() || !v_snap.is_empty()) {
-                        init_wizard_defaults(a, &d_snap, &v_snap, p_snap);
+                    if a.get_connected()
+                        && !a.get_configured()
+                        && !*init
+                        && (!d_snap.is_empty() || !v_snap.is_empty())
+                    {
+                        if let Some(ref cfg) = cfg_snap {
+                            prefill_wizard_from_config(a, cfg, &v_snap);
+                        } else {
+                            init_wizard_defaults(a, &d_snap, &v_snap, p_snap);
+                        }
                         *init = true;
                     }
                     (d_snap, cfg_snap)
@@ -2098,7 +2154,10 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                             disk_model: v.disk_model.clone().into(),
                             total_gb: bytes_to_gb_i32(v.total_bytes),
                             free_gb: bytes_to_gb_i32(v.free_bytes),
-                            max_cache_gb: max_cache_gb_for_free(v.free_bytes),
+                            max_cache_gb: max_cache_gb_with_existing(
+                                v.free_bytes,
+                                saved_cache_gb_on_volume(cur_cfg.as_ref(), &v.drive_letter),
+                            ),
                             used_ratio,
                             is_ssd: v.is_ssd,
                             is_system: v.is_system,
@@ -2201,6 +2260,9 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     if !setup.running && !*init && (!d_snap.is_empty() || !v_snap.is_empty()) {
                         if let Some(ref cfg) = setup.config {
                             prefill_wizard_from_config(a, cfg, &v_snap);
+                            if setup.last_error.is_some() && !setup.starting {
+                                a.set_wizard_step(4);
+                            }
                         } else {
                             init_wizard_defaults(a, &d_snap, &v_snap, &[]);
                         }
@@ -2246,6 +2308,9 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
             if let Some(ref err) = new_setup_err {
                 if !setup.running && !a.get_wizard_busy() {
                     a.set_wizard_error(errors::translate_last_setup_error(err).into());
+                    if setup.config.is_some() && a.get_wizard_step() == 0 {
+                        a.set_wizard_step(4);
+                    }
                 }
             }
 
@@ -2277,17 +2342,17 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 a.set_is_partition_backend(is_part);
                 a.set_active_cache_gb((cfg.cache_size_gb as i32).max(1));
 
-                // Max resize bound based on host volume if CacheFile (accounts for existing file + 16 GB reserve).
+                // Max resize bound based on host volume if CacheFile (accounts for existing file + 5 GB reserve).
                 let mut max_resize = (cfg.cache_size_gb as i32).max(1);
                 if let CacheBackendKind::CacheFile { path } = &cfg.cache_backend {
                     if path.len() >= 2 && path.as_bytes()[1] == b':' {
                         let letter =
                             format!("{}:", path.chars().next().unwrap().to_ascii_uppercase());
                         if let Some(v) = volumes.iter().find(|v| v.drive_letter == letter) {
-                            max_resize = (max_cache_gb_for_free(v.free_bytes)
-                                + cfg.cache_size_gb as i32)
-                                .max(cfg.cache_size_gb as i32)
-                                .max(1);
+                            let existing_gb =
+                                existing_cache_file_gb(path).max(cfg.cache_size_gb as i32);
+                            max_resize =
+                                max_cache_gb_with_existing(v.free_bytes, existing_gb).max(1);
                         }
                     }
                 } else if setup.service_mode == ServiceMode::Sandbox {
@@ -3123,5 +3188,22 @@ mod speedup_tests {
             .observe(12_100, 1_000, t0 + Duration::from_secs(8))
             .expect("refresh due after 8s");
         assert_eq!(summary, "~12x faster");
+    }
+
+    #[test]
+    fn max_cache_gb_accounts_for_existing_file_and_5gb_reserve() {
+        assert_eq!(RESERVE_GB, 5);
+        // Brand-new cache file: reserves 5 GB free.
+        assert_eq!(max_cache_gb_for_free(4 * GB_BYTES), 0);
+        assert_eq!(max_cache_gb_for_free(5 * GB_BYTES), 0);
+        assert_eq!(max_cache_gb_for_free(20 * GB_BYTES), 15);
+
+        // Existing 10 GB cache file on a drive with only 2 GB free: keeping/shrinking up to 10 GB
+        // is allowed (0 additional space needed), growing is capped at 10 GB.
+        assert_eq!(max_cache_gb_with_existing(2 * GB_BYTES, 10), 10);
+
+        // Existing 10 GB cache file on a drive with 12 GB free: 7 GB above the 5 GB reserve can
+        // be used to grow up to 17 GB.
+        assert_eq!(max_cache_gb_with_existing(12 * GB_BYTES, 10), 17);
     }
 }
