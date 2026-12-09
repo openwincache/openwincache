@@ -700,9 +700,9 @@ export component AppLogo inherits Rectangle {
 
 // SSD → HDD flow illustration (used on Home and in the wizard summary).
 export component StorageFlow inherits Rectangle {
-    in property <string> ssd-title: "SSD cache";
+    in property <string> ssd-title: @tr("SSD cache");
     in property <string> ssd-detail: "";
-    in property <string> hdd-title: "Hard drive";
+    in property <string> hdd-title: @tr("Hard drive");
     in property <string> hdd-detail: "";
     in property <string> link-label: "";
     in property <bool> active: false;

@@ -75,15 +75,15 @@ export component AppWindow inherits Window {
     in-out property <[RuleRow]> rules: [];
 
     // Telemetry & Active config
-    in-out property <string> ssd-summary: "SSD Cache";
-    in-out property <string> hdd-summary: "Target HDD";
-    in-out property <string> active-topology: "Not configured";
+    in-out property <string> ssd-summary: @tr("SSD Cache");
+    in-out property <string> hdd-summary: @tr("Target HDD");
+    in-out property <string> active-topology: @tr("Not configured");
     in-out property <string> active-backend-detail: "";
     in-out property <int> active-cache-gb: 64;
     in-out property <int> max-resize-gb: 256;
     in-out property <int> resize-gb: 64;
     in-out property <bool> is-partition-backend: false;
-    in-out property <string> cache-mode-label: "Write-Through";
+    in-out property <string> cache-mode-label: @tr("Write-Through");
     in-out property <bool> is-write-back: false;
     in-out property <string> iscsi-endpoint: "127.0.0.1:3260 (0 sessions)";
     in-out property <string> uptime-text: "0s";
@@ -92,12 +92,12 @@ export component AppWindow inherits Window {
     in-out property <string> cache-usage-text: "0 / 0 MiB";
     in-out property <float> cache-usage-ratio: 0.0;
     in-out property <string> latency-speedup-text: "--";
-    in-out property <string> latency-text: "HDD EWMA: 0 us  |  SSD EWMA: 0 us";
-    in-out property <string> io-ssd-text: "Read: 0.0 MiB  |  Written (Wear): 0.0 MiB";
-    in-out property <string> io-hdd-text: "Read: 0.0 MiB  |  Written: 0.0 MiB";
-    in-out property <string> journal-text: "0.0 / 0.0 MiB (0.0%)";
+    in-out property <string> latency-text: @tr("HDD EWMA: 0 us  |  SSD EWMA: 0 us");
+    in-out property <string> io-ssd-text: @tr("Read: 0.0 MiB  |  Written (Wear): 0.0 MiB");
+    in-out property <string> io-hdd-text: @tr("Read: 0.0 MiB  |  Written: 0.0 MiB");
+    in-out property <string> journal-text: @tr("0.0 / 0.0 MiB (0.0%)");
     in-out property <float> journal-ratio: 0.0;
-    in-out property <string> counters-text: "Hits: 0  |  Misses: 0  |  Dirty Hits: 0  |  Evictions: 0  |  Bypasses: 0";
+    in-out property <string> counters-text: @tr("Hits: 0  |  Misses: 0  |  Dirty Hits: 0  |  Evictions: 0  |  Bypasses: 0");
 
     // Profiles & tuning
     in-out property <string> active-profile: "Balanced";
@@ -116,7 +116,7 @@ export component AppWindow inherits Window {
     in-out property <string> update-channel: "stable"; // stable | prerelease
     in-out property <bool> auto-check-updates: true;
     in-out property <string> update-phase: "idle"; // idle | checking | up-to-date | available | downloading | verifying | ready | launching | error
-    in-out property <string> update-last-checked: "Never checked";
+    in-out property <string> update-last-checked: @tr("Never checked");
     in-out property <string> update-error: "";
     in-out property <bool> update-banner-visible: false;
     in-out property <string> available-version: "";
@@ -129,9 +129,12 @@ export component AppWindow inherits Window {
     in-out property <float> download-progress: 0.0;
     in-out property <string> download-detail: "";
 
+    // Display language picker: 0 = automatic, 1 = English, 2 = pt-BR.
+    in-out property <int> language-index: 0;
+
     in-out property <bool> release-notes-open: false;
     in-out property <string> release-notes-version: "";
-    in-out property <string> release-notes-title: "What's new in OpenWinCache";
+    in-out property <string> release-notes-title: @tr("What's new in OpenWinCache");
     in-out property <string> release-notes-date: "";
     in-out property <bool> release-notes-is-prerelease: false;
     in-out property <bool> release-notes-loading: false;
@@ -162,6 +165,7 @@ export component AppWindow inherits Window {
     callback browse-rule-folder(string, string);
     callback browse-prewarm-folder(string);
     callback apply-resize-gb(int);
+    callback set-language(int);
     callback restart-as-admin();
 
     // Update & release-notes callbacks
@@ -207,7 +211,7 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height;
         status-message: root.waiting-for-start
-            ? "Getting your accelerated drive ready… Windows is still starting your drives."
+            ? @tr("Getting your accelerated drive ready… Windows is still starting your drives.")
             : root.show-status ? root.status-message : "";
         status-severity: root.waiting-for-start ? "info" : root.status-severity;
         busy: root.sandbox-launching;
@@ -300,7 +304,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Text {
-                                text: (root.mode-badge == "SANDBOX" ? "Sandbox" : "Running") + "  ·  " + root.cache-mode-label;
+                                text: (root.mode-badge == "SANDBOX" ? @tr("Sandbox") : @tr("Running")) + "  ·  " + root.cache-mode-label;
                                 font-size: Theme.type-caption;
                                 color: Theme.text-secondary;
                                 overflow: elide;
@@ -311,31 +315,31 @@ export component AppWindow inherits Window {
 
                 NavItem {
                     icon: @image-url("icons/nav-home.svg");
-                    label: "Home";
+                    label: @tr("Home");
                     selected: root.active-nav == 0;
                     clicked => { root.active-nav = 0; }
                 }
                 NavItem {
                     icon: @image-url("icons/nav-performance.svg");
-                    label: "Performance";
+                    label: @tr("Performance");
                     selected: root.active-nav == 1;
                     clicked => { root.active-nav = 1; }
                 }
                 NavItem {
                     icon: @image-url("icons/nav-rules.svg");
-                    label: "Rules & pre-warm";
+                    label: @tr("Rules & pre-warm");
                     selected: root.active-nav == 2;
                     clicked => { root.active-nav = 2; }
                 }
                 NavItem {
                     icon: @image-url("icons/nav-storage.svg");
-                    label: "Storage";
+                    label: @tr("Storage");
                     selected: root.active-nav == 3;
                     clicked => { root.active-nav = 3; }
                 }
                 NavItem {
                     icon: @image-url("icons/nav-updates.svg");
-                    label: "Updates";
+                    label: @tr("Updates");
                     selected: root.active-nav == 4;
                     badge-dot: root.update-available;
                     clicked => { root.active-nav = 4; }
@@ -363,7 +367,7 @@ export component AppWindow inherits Window {
                             }
                             Text {
                                 horizontal-stretch: 1;
-                                text: root.prewarm-phase == "scanning" ? "Scanning folder…" : "Pre-warming…";
+                                text: root.prewarm-phase == "scanning" ? @tr("Scanning folder…") : @tr("Pre-warming…");
                                 font-size: Theme.type-caption;
                                 font-weight: 600;
                                 color: Theme.text-primary;
@@ -387,7 +391,7 @@ export component AppWindow inherits Window {
 
                 NavItem {
                     icon: @image-url("icons/wizard.svg");
-                    label: "Setup wizard";
+                    label: @tr("Setup wizard");
                     clicked => { root.open-wizard(); }
                 }
             }
@@ -405,11 +409,11 @@ export component AppWindow inherits Window {
                 padding-bottom: 20px;
                 spacing: 12px;
                 Text {
-                    text: root.active-nav == 0 ? "Home"
-                        : root.active-nav == 1 ? "Performance"
-                        : root.active-nav == 2 ? "Rules & pre-warm"
-                        : root.active-nav == 3 ? "Storage"
-                        : "Updates";
+                    text: root.active-nav == 0 ? @tr("Home")
+                        : root.active-nav == 1 ? @tr("Performance")
+                        : root.active-nav == 2 ? @tr("Rules & pre-warm")
+                        : root.active-nav == 3 ? @tr("Storage")
+                        : @tr("Updates");
                     font-size: Theme.type-title;
                     font-weight: 600;
                     color: Theme.text-primary;
@@ -426,35 +430,35 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 1;
                     severity: root.update-phase == "ready" ? "success" : "info";
                     title: root.update-phase == "ready"
-                            ? ("Ready to install: OpenWinCache " + root.available-version)
+                            ? (@tr("Ready to install: OpenWinCache ") + root.available-version)
                         : root.update-phase == "downloading"
-                            ? ("Downloading OpenWinCache " + root.available-version + "…")
+                            ? (@tr("Downloading OpenWinCache ") + root.available-version + @tr("…"))
                         : root.update-phase == "verifying"
-                            ? ("Verifying OpenWinCache " + root.available-version + "…")
+                            ? (@tr("Verifying OpenWinCache ") + root.available-version + @tr("…"))
                         : root.update-phase == "launching"
-                            ? ("Launching OpenWinCache " + root.available-version + " Setup…")
-                        : ("Update available: OpenWinCache " + root.available-version);
+                            ? (@tr("Launching OpenWinCache ") + root.available-version + @tr(" Setup…"))
+                        : (@tr("Update available: OpenWinCache ") + root.available-version);
                     message: root.update-phase == "ready"
-                            ? "The installer has been downloaded and verified. Install whenever you're ready."
+                            ? @tr("The installer has been downloaded and verified. Install whenever you're ready.")
                         : root.update-phase == "downloading"
-                            ? (root.download-detail != "" ? root.download-detail : "Downloading installer from GitHub…")
+                            ? (root.download-detail != "" ? root.download-detail : @tr("Downloading installer from GitHub…"))
                         : root.update-phase == "verifying"
-                            ? "Checking SHA-256 checksum against the release."
+                            ? @tr("Checking SHA-256 checksum against the release.")
                         : root.update-phase == "launching"
-                            ? "Approve the Windows prompt if asked. OpenWinCache will close while Setup runs."
+                            ? @tr("Approve the Windows prompt if asked. OpenWinCache will close while Setup runs.")
                         : root.available-is-prerelease
-                            ? "A new pre-release update is available on your Pre-release channel."
-                            : "A new stable release of OpenWinCache is available to download.";
+                            ? @tr("A new pre-release update is available on your Pre-release channel.")
+                            : @tr("A new stable release of OpenWinCache is available to download.");
                     closable: root.update-phase == "available" || root.update-phase == "ready";
                     closed => { root.dismiss-update-banner(); }
                     Button {
                         text: (root.update-phase == "downloading" || root.update-phase == "verifying")
-                            ? "View progress"
-                            : "View details";
+                            ? @tr("View progress")
+                            : @tr("View details");
                         clicked => { root.active-nav = 4; }
                     }
                     if root.available-has-installer && root.update-phase == "available" : Button {
-                        text: "Download update";
+                        text: @tr("Download update");
                         primary: true;
                         clicked => {
                             root.active-nav = 4;
@@ -462,7 +466,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     if root.available-has-installer && root.update-phase == "ready" : Button {
-                        text: "Install now";
+                        text: @tr("Install now");
                         primary: true;
                         clicked => {
                             root.active-nav = 4;
@@ -479,10 +483,10 @@ export component AppWindow inherits Window {
                 InfoBar {
                     horizontal-stretch: 1;
                     severity: "caution";
-                    title: "Read-only mode";
-                    message: "Administrator permissions are required to change caching settings on this PC.";
+                    title: @tr("Read-only mode");
+                    message: @tr("Administrator permissions are required to change caching settings on this PC.");
                     Button {
-                        text: root.elevating ? "Restarting…" : "Restart as administrator";
+                        text: root.elevating ? @tr("Restarting…") : @tr("Restart as administrator");
                         primary: true;
                         enabled: !root.elevating;
                         clicked => { root.restart-as-admin(); }
@@ -583,11 +587,13 @@ export component AppWindow inherits Window {
                 is-write-back: root.is-write-back;
                 disks: root.disks;
                 resize-gb <=> root.resize-gb;
+                language-index <=> root.language-index;
 
                 open-wizard => { root.open-wizard(); }
                 deactivate-setup(del) => { root.deactivate-setup(del); }
                 set-cache-mode(wb) => { root.set-cache-mode(wb); }
                 apply-resize-gb(gb) => { root.apply-resize-gb(gb); }
+                set-language(i) => { root.set-language(i); }
             }
 
             if root.active-nav == 4 : UpdatesPage {

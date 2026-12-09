@@ -6,6 +6,7 @@ pub mod sha256;
 pub mod state;
 pub mod version;
 
+use crate::i18n::{t, tf};
 use http::{http_download_to_file, http_get_bytes, FetchResult};
 use state::{cleanup_old_installers, now_unix_secs, updates_download_dir, ReleaseNotesData, UiUpdateState};
 use std::path::PathBuf;
@@ -69,7 +70,7 @@ pub fn check_for_updates(
         }
         FetchResult::Ok { body, etag } => {
             let releases: Vec<GitHubRelease> = serde_json::from_slice(&body)
-                .map_err(|e| format!("Could not parse GitHub releases response: {e}"))?;
+                .map_err(|e| tf("Could not parse GitHub releases response: {error}", &[("error", &e.to_string())]))?;
             state.cached_releases = releases;
             state.github_etag = etag;
             state.last_check_unix_secs = Some(now_unix_secs());
@@ -139,13 +140,13 @@ pub fn fetch_release_notes_for_version(version: &AppVersion) -> Result<ReleaseNo
     let tag = format!("v{version}");
     let body = match http_get_bytes(&release_by_tag_api_url(&tag), &user_agent(), None, true)? {
         FetchResult::Ok { body, .. } => body,
-        FetchResult::NotModified => return Err("No release notes returned.".into()),
+        FetchResult::NotModified => return Err(t("No release notes returned.").into()),
     };
     let rel: GitHubRelease = serde_json::from_slice(&body)
-        .map_err(|e| format!("Could not parse release notes from GitHub: {e}"))?;
+        .map_err(|e| tf("Could not parse release notes from GitHub: {error}", &[("error", &e.to_string())]))?;
     let notes_body = rel.body.unwrap_or_default();
     if notes_body.trim().is_empty() {
-        return Err("This release has no release notes published on GitHub.".into());
+        return Err(t("This release has no release notes published on GitHub.").into());
     }
     Ok(ReleaseNotesData {
         version: version.to_string(),
@@ -182,7 +183,7 @@ pub fn download_and_verify_update(
     mut on_stage: impl FnMut(DownloadStage),
 ) -> Result<PathBuf, String> {
     let asset = update.installer.as_ref().ok_or_else(|| {
-        "This release does not include a Windows Setup installer asset. Open GitHub to download manually."
+        t("This release does not include a Windows Setup installer asset. Open GitHub to download manually.")
             .to_string()
     })?;
 
@@ -192,11 +193,11 @@ pub fn download_and_verify_update(
         .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty() && !s.contains(".."))
-        .ok_or_else(|| "Invalid installer filename in release.".to_string())?;
+        .ok_or_else(|| t("Invalid installer filename in release.").to_string())?;
 
     let dir = updates_download_dir();
     std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Could not create updates directory: {e}"))?;
+        .map_err(|e| tf("Could not create updates directory: {error}", &[("error", &e.to_string())]))?;
     cleanup_old_installers(&dir, Some(safe_name));
 
     // Fetch expected SHA-256 from SHA256SUMS.txt if present
@@ -241,7 +242,7 @@ pub fn download_and_verify_update(
 
     if outcome.bytes_written == 0 {
         let _ = std::fs::remove_file(&part_path);
-        return Err("Downloaded installer was empty.".into());
+        return Err(t("Downloaded installer was empty.").into());
     }
 
     if let Some(ref expected) = expected_sha256 {
@@ -249,7 +250,7 @@ pub fn download_and_verify_update(
         if outcome.sha256_hex != *expected {
             let _ = std::fs::remove_file(&part_path);
             return Err(
-                "Installer checksum verification failed (SHA-256 mismatch). The file was deleted for safety. Try downloading again."
+                t("Installer checksum verification failed (SHA-256 mismatch). The file was deleted for safety. Try downloading again.")
                     .into(),
             );
         }
@@ -259,7 +260,7 @@ pub fn download_and_verify_update(
         let _ = std::fs::remove_file(&final_path);
     }
     std::fs::rename(&part_path, &final_path)
-        .map_err(|e| format!("Could not finalize downloaded installer: {e}"))?;
+        .map_err(|e| tf("Could not finalize downloaded installer: {error}", &[("error", &e.to_string())]))?;
 
     Ok(final_path)
 }
@@ -280,32 +281,41 @@ pub fn fmt_download_size(bytes: u64) -> String {
 /// Formats a Unix timestamp (seconds) as a friendly relative time (`Just now`, `5 minutes ago`, etc.).
 pub fn fmt_last_checked(unix_secs: Option<u64>) -> String {
     let Some(ts) = unix_secs else {
-        return "Never checked".into();
+        return t("Never checked").into();
     };
     let now = now_unix_secs();
     let elapsed = now.saturating_sub(ts);
     if elapsed < 60 {
-        "Last checked just now".into()
+        t("Last checked just now").into()
     } else if elapsed < 3600 {
         let m = elapsed / 60;
         if m == 1 {
-            "Last checked 1 minute ago".into()
+            t("Last checked 1 minute ago").into()
         } else {
-            format!("Last checked {m} minutes ago")
+            tf(
+                "Last checked {minutes} minutes ago",
+                &[("minutes", &m.to_string())],
+            )
         }
     } else if elapsed < 86_400 {
         let h = elapsed / 3600;
         if h == 1 {
-            "Last checked 1 hour ago".into()
+            t("Last checked 1 hour ago").into()
         } else {
-            format!("Last checked {h} hours ago")
+            tf(
+                "Last checked {hours} hours ago",
+                &[("hours", &h.to_string())],
+            )
         }
     } else {
         let d = elapsed / 86_400;
         if d == 1 {
-            "Last checked yesterday".into()
+            t("Last checked yesterday").into()
         } else {
-            format!("Last checked {d} days ago")
+            tf(
+                "Last checked {days} days ago",
+                &[("days", &d.to_string())],
+            )
         }
     }
 }

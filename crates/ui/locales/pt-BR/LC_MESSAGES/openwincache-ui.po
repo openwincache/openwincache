@@ -1,0 +1,906 @@
+# Brazilian Portuguese translation for OpenWinCache.
+# This file is distributed under the same license as the project (GPL-3.0-or-later).
+msgid ""
+msgstr ""
+"Project-Id-Version: OpenWinCache 0.7.0\n"
+"Report-Msgid-Bugs-To: \n"
+"PO-Revision-Date: 2026-12-08\n"
+"Language: pt_BR\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+msgid "SSD Cache"
+msgstr "Cache SSD"
+
+msgid "Target HDD"
+msgstr "HD de destino"
+
+msgid "Not configured"
+msgstr "Não configurado"
+
+msgid "Write-Through"
+msgstr "Write-through"
+
+msgid "HDD EWMA: 0 us  |  SSD EWMA: 0 us"
+msgstr "EWMA do HD: 0 us  |  EWMA do SSD: 0 us"
+
+msgid "Read: 0.0 MiB  |  Written (Wear): 0.0 MiB"
+msgstr "Lido: 0,0 MiB  |  Gravado (desgaste): 0,0 MiB"
+
+msgid "Read: 0.0 MiB  |  Written: 0.0 MiB"
+msgstr "Lido: 0,0 MiB  |  Gravado: 0,0 MiB"
+
+msgid "0.0 / 0.0 MiB (0.0%)"
+msgstr "0,0 / 0,0 MiB (0,0%)"
+
+msgid "Hits: 0  |  Misses: 0  |  Dirty Hits: 0  |  Evictions: 0  |  Bypasses: 0"
+msgstr "Acertos: 0  |  Perdas: 0  |  Acertos sujos: 0  |  Expulsões: 0  |  Desvios: 0"
+
+msgid "Never checked"
+msgstr "Nunca verificado"
+
+msgid "What's new in OpenWinCache"
+msgstr "Novidades no OpenWinCache"
+
+msgid "Getting your accelerated drive ready… Windows is still starting your drives."
+msgstr "Preparando sua unidade acelerada… O Windows ainda está iniciando suas unidades."
+
+msgid "Sandbox"
+msgstr "Sandbox"
+
+msgid "Running"
+msgstr "Em execução"
+
+msgid "Home"
+msgstr "Início"
+
+msgid "Performance"
+msgstr "Desempenho"
+
+msgid "Rules & pre-warm"
+msgstr "Regras e pré-aquecimento"
+
+msgid "Storage"
+msgstr "Armazenamento"
+
+msgid "Updates"
+msgstr "Atualizações"
+
+msgid "Scanning folder…"
+msgstr "Verificando pasta…"
+
+msgid "Pre-warming…"
+msgstr "Pré-aquecendo…"
+
+msgid "Setup wizard"
+msgstr "Assistente de configuração"
+
+msgid "Ready to install: OpenWinCache "
+msgstr "Pronto para instalar: OpenWinCache "
+
+msgid "Downloading OpenWinCache "
+msgstr "Baixando o OpenWinCache "
+
+msgid "…"
+msgstr "…"
+
+msgid "Verifying OpenWinCache "
+msgstr "Verificando o OpenWinCache "
+
+msgid "Launching OpenWinCache "
+msgstr "Iniciando o OpenWinCache "
+
+msgid " Setup…"
+msgstr " Configuração…"
+
+msgid "Update available: OpenWinCache "
+msgstr "Atualização disponível: OpenWinCache "
+
+msgid "The installer has been downloaded and verified. Install whenever you're ready."
+msgstr "O instalador foi baixado e verificado. Instale quando quiser."
+
+msgid "Downloading installer from GitHub…"
+msgstr "Baixando o instalador do GitHub…"
+
+msgid "Checking SHA-256 checksum against the release."
+msgstr "Verificando o checksum SHA-256 em relação ao lançamento."
+
+msgid "Approve the Windows prompt if asked. OpenWinCache will close while Setup runs."
+msgstr "Aprove o prompt do Windows se solicitado. O OpenWinCache será fechado enquanto a Configuração é executada."
+
+msgid "A new pre-release update is available on your Pre-release channel."
+msgstr "Uma nova atualização de pré-lançamento está disponível no seu canal de Pré-lançamento."
+
+msgid "A new stable release of OpenWinCache is available to download."
+msgstr "Uma nova versão estável do OpenWinCache está disponível para download."
+
+msgid "View progress"
+msgstr "Ver progresso"
+
+msgid "View details"
+msgstr "Ver detalhes"
+
+msgid "Download update"
+msgstr "Baixar atualização"
+
+msgid "Install now"
+msgstr "Instalar agora"
+
+msgid "Read-only mode"
+msgstr "Modo somente leitura"
+
+msgid "Administrator permissions are required to change caching settings on this PC."
+msgstr "Permissões de administrador são necessárias para alterar as configurações de cache neste PC."
+
+msgid "Restarting…"
+msgstr "Reiniciando…"
+
+msgid "Restart as administrator"
+msgstr "Reiniciar como administrador"
+
+msgid "Gaming & apps"
+msgstr "Jogos e aplicativos"
+
+msgid "Media & video"
+msgstr "Mídia e vídeo"
+
+msgid "Off"
+msgstr "Desativado"
+
+msgid "Never"
+msgstr "Nunca"
+
+msgid " GB read"
+msgstr " GB lidos"
+
+msgid "On"
+msgstr "Ativado"
+
+msgid "Your hard drive is being accelerated"
+msgstr "Seu HD está sendo acelerado"
+
+msgid " profile  ·  Running for "
+msgstr " perfil  ·  Em execução há "
+
+msgid "SSD cache"
+msgstr "Cache SSD"
+
+msgid "Accelerated drive"
+msgstr "Unidade acelerada"
+
+msgid " of reads from SSD"
+msgstr " das leituras vêm do SSD"
+
+msgid "Cache hit rate"
+msgstr "Taxa de acertos do cache"
+
+msgid "Reads served from the SSD"
+msgstr "Leituras atendidas pelo SSD"
+
+msgid "Cache used"
+msgstr "Cache em uso"
+
+msgid "Speed-up"
+msgstr "Ganho de velocidade"
+
+msgid "Compared with reading the hard drive"
+msgstr "Comparado à leitura do HD"
+
+msgid "Pending writes"
+msgstr "Gravações pendentes"
+
+msgid "None"
+msgstr "Nenhum"
+
+msgid "Write-through saves every write immediately"
+msgstr "O write-through grava cada escrita imediatamente"
+
+msgid "Activity"
+msgstr "Atividade"
+
+msgid "SSD cache traffic"
+msgstr "Tráfego do cache SSD"
+
+msgid "Hard drive traffic"
+msgstr "Tráfego do HD"
+
+msgid "Average response time"
+msgstr "Tempo médio de resposta"
+
+msgid "Cache statistics"
+msgstr "Estatísticas do cache"
+
+msgid "iSCSI connection"
+msgstr "Conexão iSCSI"
+
+msgid "Maintenance"
+msgstr "Manutenção"
+
+msgid "Write pending data to the hard drive"
+msgstr "Gravar dados pendentes no HD"
+
+msgid "Immediately flushes everything waiting in the write-back journal."
+msgstr "Grava imediatamente tudo o que está aguardando no diário de write-back."
+
+msgid "Flush now"
+msgstr "Gravar agora"
+
+msgid "Clear the cache"
+msgstr "Limpar o cache"
+
+msgid "Removes all cached data. The cache refills automatically as you use the drive."
+msgstr "Remove todos os dados em cache. O cache é preenchido automaticamente conforme você usa a unidade."
+
+msgid "Clear cache"
+msgstr "Limpar cache"
+
+msgid "Change cache setup"
+msgstr "Alterar configuração do cache"
+
+msgid "Choose a different SSD, hard drive, cache size or mode."
+msgstr "Escolha um SSD, HD, tamanho de cache ou modo diferente."
+
+msgid "Pick the profile that matches how you use the accelerated drive. Profiles adjust the settings below for you."
+msgstr "Escolha o perfil que combina com o seu uso da unidade acelerada. Os perfis ajustam as configurações abaixo para você."
+
+msgid "Workload profile"
+msgstr "Perfil de uso"
+
+msgid "Balanced"
+msgstr "Equilibrado"
+
+msgid "Learns what you use most and keeps it fast. Best for everyday use."
+msgstr "Aprende o que você mais usa e mantém rápido. Ideal para o uso diário."
+
+msgid "Keeps game assets hot and skips one-off large copies."
+msgstr "Mantém os recursos dos jogos aquecidos e ignora cópias grandes isoladas."
+
+msgid "Reads ahead for smooth playback and scrubbing of large files."
+msgstr "Faz leitura antecipada para reprodução e navegação suaves em arquivos grandes."
+
+msgid "Unsaved changes"
+msgstr "Alterações não salvas"
+
+msgid "Select Apply to save your fine-tuning, or Discard to undo."
+msgstr "Selecione Aplicar para salvar seus ajustes ou Descartar para desfazer."
+
+msgid "Custom settings active"
+msgstr "Configurações personalizadas ativas"
+
+msgid "Pick a profile above to switch back to a preset."
+msgstr "Escolha um perfil acima para voltar a uma predefinição."
+
+msgid "Fine-tuning"
+msgstr "Ajustes finos"
+
+msgid "Skip large sequential reads"
+msgstr "Ignorar leituras sequenciais grandes"
+
+msgid "Bypass the cache for long, continuous reads like big file copies or backups to reduce SSD wear."
+msgstr "Ignora o cache em leituras longas e contínuas, como cópias grandes ou backups, para reduzir o desgaste do SSD."
+
+msgid "Large read threshold"
+msgstr "Limite de leitura grande"
+
+msgid "Continuous reads longer than this are skipped instead of cached."
+msgstr "Leituras contínuas maiores que isso são ignoradas em vez de armazenadas em cache."
+
+msgid "Continuous reads longer than this are handled as sequential."
+msgstr "Leituras contínuas maiores que isso são tratadas como sequenciais."
+
+msgid "Sequential read-ahead"
+msgstr "Leitura antecipada sequencial"
+
+msgid "Unavailable while \"Skip large sequential reads\" is on."
+msgstr "Indisponível enquanto \"Ignorar leituras sequenciais grandes\" estiver ativado."
+
+msgid "Extra data preloaded ahead of sequential reads for smoother video."
+msgstr "Dados extras pré-carregados antes de leituras sequenciais para vídeos mais suaves."
+
+msgid "Keep newly saved files cached"
+msgstr "Manter arquivos recém-salvos em cache"
+
+msgid "Files you just wrote stay in the SSD cache so reopening them is fast."
+msgstr "Os arquivos que você acabou de gravar permanecem no cache SSD para que reabri-los seja rápido."
+
+msgid "Applies in Write-back mode only. In Write-through mode, writes go straight to the hard drive."
+msgstr "Aplica-se apenas ao modo Write-back. No modo Write-through, as gravações vão direto para o HD."
+
+msgid "Defer-write delay"
+msgstr "Atraso de gravação"
+
+msgid "Wait before flushing dirty writes to the hard drive so repeated changes merge and short-lived temp files are skipped. Flushes early if the write buffer fills up."
+msgstr "Aguarda antes de gravar as gravações sujas no HD para que alterações repetidas sejam mescladas e arquivos temporários de curta duração sejam ignorados. Grava antes se o buffer de gravação encher."
+
+msgid "Trial space for new data"
+msgstr "Espaço de teste para novos dados"
+
+msgid "Cache share for newly read data until reused. Protects frequent files from one-off reads."
+msgstr "Parcela do cache para dados recém-lidos até serem reutilizados. Protege arquivos frequentes contra leituras isoladas."
+
+msgid "Usage history window"
+msgstr "Janela de histórico de uso"
+
+msgid "Older file popularity halves after this much data is read. Lower adapts faster; idle time never resets it."
+msgstr "A popularidade de arquivos antigos cai pela metade após essa quantidade de dados lida. Valores menores se adaptam mais rápido; o tempo ocioso nunca a reinicia."
+
+msgid "Discard"
+msgstr "Descartar"
+
+msgid "Apply"
+msgstr "Aplicar"
+
+msgid "Exclude a file type"
+msgstr "Excluir um tipo de arquivo"
+
+msgid "Exclude a folder"
+msgstr "Excluir uma pasta"
+
+msgid "Always cache a folder"
+msgstr "Sempre armazenar em cache uma pasta"
+
+msgid "Rules decide what the SSD cache keeps. Exclusions always win over pinned folders, and both take priority over the workload profile."
+msgstr "As regras decidem o que o cache SSD mantém. Exclusões sempre prevalecem sobre pastas fixadas, e ambas têm prioridade sobre o perfil de uso."
+
+msgid "Add a rule"
+msgstr "Adicionar uma regra"
+
+msgid "File extension, for example mkv or zip"
+msgstr "Extensão de arquivo, por exemplo mkv ou zip"
+
+msgid "Folder path, for example "
+msgstr "Caminho da pasta, por exemplo "
+
+msgid "Browse"
+msgstr "Procurar"
+
+msgid "Add rule"
+msgstr "Adicionar regra"
+
+msgid "Files with this extension will never be cached. Useful for large videos or archives you only read once."
+msgstr "Arquivos com esta extensão nunca serão armazenados em cache. Útil para vídeos grandes ou arquivos compactados que você lê apenas uma vez."
+
+msgid "Nothing inside this folder on "
+msgstr "Nada dentro desta pasta em "
+
+msgid " will be cached."
+msgstr " será armazenado em cache."
+
+msgid "Nothing inside this folder on your cached drive will be cached."
+msgstr "Nada dentro desta pasta na sua unidade em cache será armazenado em cache."
+
+msgid "Data in this folder on "
+msgstr "Os dados nesta pasta em "
+
+msgid " is always kept in the cache, ideal for a favourite game."
+msgstr " são sempre mantidos no cache, ideal para um jogo favorito."
+
+msgid "Data in this folder on your cached drive is always kept in the cache, ideal for a favourite game."
+msgstr "Os dados nesta pasta na sua unidade em cache são sempre mantidos no cache, ideal para um jogo favorito."
+
+msgid "Pre-warm a folder"
+msgstr "Pré-aquecer uma pasta"
+
+msgid "Load a folder from your cached drive ("
+msgstr "Carrega uma pasta da sua unidade em cache ("
+
+msgid ") into the SSD cache. Uses free space first, replaces only lower-priority cold data, and protects pinned and actively hot files."
+msgstr ") no cache SSD. Usa primeiro o espaço livre, substitui apenas dados frios de prioridade menor e protege arquivos fixados e em uso ativo."
+
+msgid "Load a folder from your cached drive into the SSD cache. Uses free space first, replaces only lower-priority cold data, and protects pinned and actively hot files."
+msgstr "Carrega uma pasta da sua unidade em cache no cache SSD. Usa primeiro o espaço livre, substitui apenas dados frios de prioridade menor e protege arquivos fixados e em uso ativo."
+
+msgid "Pre-warm"
+msgstr "Pré-aquecer"
+
+msgid "Cancelling…"
+msgstr "Cancelando…"
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Your rules"
+msgstr "Suas regras"
+
+msgid "Your rules ("
+msgstr "Suas regras ("
+
+msgid "No rules yet"
+msgstr "Ainda não há regras"
+
+msgid "Everything on the drive is cached automatically based on how often you use it."
+msgstr "Tudo na unidade é armazenado em cache automaticamente com base na frequência de uso."
+
+msgid "Always cached folder"
+msgstr "Pasta sempre em cache"
+
+msgid "Excluded folder"
+msgstr "Pasta excluída"
+
+msgid "Excluded file type"
+msgstr "Tipo de arquivo excluído"
+
+msgid "Pinned"
+msgstr "Fixado"
+
+msgid "Excluded"
+msgstr "Excluído"
+
+msgid "Current setup"
+msgstr "Configuração atual"
+
+msgid "Cache partition"
+msgstr "Partição de cache"
+
+msgid "Cache drive"
+msgstr "Unidade de cache"
+
+msgid " GB cache"
+msgstr " GB de cache"
+
+msgid "Change setup"
+msgstr "Alterar configuração"
+
+msgid "Stop caching"
+msgstr "Parar cache"
+
+msgid "Stop caching this drive?"
+msgstr "Parar de armazenar esta unidade em cache?"
+
+msgid "All pending writes will be saved to your hard drive first, and direct Windows access to the hard drive will be restored. Close any apps using files on the drive before continuing."
+msgstr "Todas as gravações pendentes serão salvas no HD primeiro, e o acesso direto do Windows ao HD será restaurado. Feche todos os aplicativos que usam arquivos na unidade antes de continuar."
+
+msgid "Also delete the cache file from your SSD after flushing"
+msgstr "Também excluir o arquivo de cache do SSD após a gravação"
+
+msgid "Confirm stop caching"
+msgstr "Confirmar parada do cache"
+
+msgid "Caching mode"
+msgstr "Modo de cache"
+
+msgid "Write-back"
+msgstr "Write-back"
+
+msgid "Fastest"
+msgstr "Mais rápido"
+
+msgid "Writes land on the SSD first and are copied to the hard drive in the background. Faster writes, with a journal that protects against crashes."
+msgstr "As gravações vão primeiro para o SSD e são copiadas para o HD em segundo plano. Gravações mais rápidas, com um diário que protege contra falhas."
+
+msgid "Write-through"
+msgstr "Write-through"
+
+msgid "Safest"
+msgstr "Mais seguro"
+
+msgid "Every write goes to the hard drive before it's confirmed. The SSD only speeds up reads, so nothing is ever at risk."
+msgstr "Cada gravação vai para o HD antes de ser confirmada. O SSD acelera apenas as leituras, então nada fica em risco."
+
+msgid "Don't bring the hard drive online in Disk Management while data is still waiting to be written."
+msgstr "Não coloque o HD online no Gerenciamento de Disco enquanto houver dados aguardando gravação."
+
+msgid "Cache size"
+msgstr "Tamanho do cache"
+
+msgid "How much SSD space the cache file may use (currently "
+msgstr "Quanto espaço do SSD o arquivo de cache pode usar (atualmente "
+
+msgid " GB, up to "
+msgstr " GB, até "
+
+msgid " GB available with 5 GB kept free)."
+msgstr " GB disponíveis com 5 GB mantidos livres)."
+
+msgid "Resize"
+msgstr "Redimensionar"
+
+msgid "Fixed to the size of the dedicated cache partition."
+msgstr "Fixo ao tamanho da partição de cache dedicada."
+
+msgid "Drives on this PC"
+msgstr "Unidades neste PC"
+
+msgid "Disk "
+msgstr "Disco "
+
+msgid "System"
+msgstr "Sistema"
+
+msgid "Offline"
+msgstr "Offline"
+
+msgid "SSD"
+msgstr "SSD"
+
+msgid "HDD"
+msgstr "HD"
+
+msgid "Connecting to OpenWinCache…"
+msgstr "Conectando ao OpenWinCache…"
+
+msgid "OpenWinCache isn't running"
+msgstr "O OpenWinCache não está em execução"
+
+msgid "Try again"
+msgstr "Tentar novamente"
+
+msgid ", partition "
+msgstr ", partição "
+
+msgid "How should the cache be stored?"
+msgstr "Como o cache deve ser armazenado?"
+
+msgid "Choose an SSD for the cache"
+msgstr "Escolha um SSD para o cache"
+
+msgid "Choose a cache partition"
+msgstr "Escolha uma partição de cache"
+
+msgid "Choose the drive to speed up"
+msgstr "Escolha a unidade a acelerar"
+
+msgid "Size and behaviour"
+msgstr "Tamanho e comportamento"
+
+msgid "Review and turn on"
+msgstr "Revisar e ativar"
+
+msgid "OpenWinCache keeps the data you use most from your hard drive on a fast SSD. Choose where that cache lives."
+msgstr "O OpenWinCache mantém no SSD os dados do seu HD que você mais usa. Escolha onde esse cache ficará."
+
+msgid "Pick a fast drive with free space. A 5 GB safety reserve is always left free on it."
+msgstr "Escolha uma unidade rápida com espaço livre. Uma reserva de segurança de 5 GB é sempre mantida livre nela."
+
+msgid "Select a GPT partition on a non-system SSD that has been prepared for OpenWinCache."
+msgstr "Selecione uma partição GPT em um SSD que não seja o do sistema e que tenha sido preparado para o OpenWinCache."
+
+msgid "Pick the slower hard drive you want to accelerate. The Windows drive and the cache SSD can't be selected."
+msgstr "Escolha o HD mais lento que você deseja acelerar. A unidade do Windows e o SSD de cache não podem ser selecionados."
+
+msgid "Decide how much SSD space to use and how the cache should behave. You can change these later."
+msgstr "Decida quanto espaço do SSD usar e como o cache deve se comportar. Você pode alterar isso depois."
+
+msgid "Check your choices, then turn on caching. You can change any of this later from Storage."
+msgstr "Confira suas escolhas e ative o cache. Você pode alterar tudo isso depois em Armazenamento."
+
+msgid "Setup"
+msgstr "Configuração"
+
+msgid "Setup · Sandbox mode"
+msgstr "Configuração · Modo sandbox"
+
+msgid "Storage method"
+msgstr "Método de armazenamento"
+
+msgid "Cache file"
+msgstr "Arquivo de cache"
+
+msgid "Dedicated partition"
+msgstr "Partição dedicada"
+
+msgid "Not chosen yet"
+msgstr "Ainda não escolhido"
+
+msgid "Drive to speed up"
+msgstr "Unidade a acelerar"
+
+msgid " GB  ·  "
+msgstr " GB  ·  "
+
+msgid "Review"
+msgstr "Revisar"
+
+msgid "Cancel setup"
+msgstr "Cancelar configuração"
+
+msgid "Step "
+msgstr "Etapa "
+
+msgid " of 5"
+msgstr " de 5"
+
+msgid "Administrator permissions required"
+msgstr "Permissões de administrador necessárias"
+
+msgid "Setting up caching on a real drive requires administrator permissions. Restart as administrator before continuing."
+msgstr "Configurar o cache em uma unidade real exige permissões de administrador. Reinicie como administrador antes de continuar."
+
+msgid "Couldn't turn on caching"
+msgstr "Não foi possível ativar o cache"
+
+msgid "Recommended"
+msgstr "Recomendado"
+
+msgid "Creates a cache file on an existing SSD drive, such as C: or a second SSD. Safe, easy to remove, and you can resize it at any time."
+msgstr "Cria um arquivo de cache em um SSD existente, como C: ou um segundo SSD. Seguro, fácil de remover e você pode redimensioná-lo a qualquer momento."
+
+msgid "Advanced"
+msgstr "Avançado"
+
+msgid "Uses a raw partition prepared for OpenWinCache for direct access with no file system overhead. Requires an SSD that isn't your Windows drive."
+msgstr "Usa uma partição bruta preparada para o OpenWinCache para acesso direto sem sobrecarga do sistema de arquivos. Requer um SSD que não seja a unidade do Windows."
+
+msgid "Either way, your hard drive stays a normal NTFS drive and keeps all its files."
+msgstr "De qualquer forma, seu HD continua sendo uma unidade NTFS normal e mantém todos os seus arquivos."
+
+msgid "Local Disk"
+msgstr "Disco Local"
+
+msgid "  ·  Windows drive"
+msgstr "  ·  Unidade do Windows"
+
+msgid "Hard drive"
+msgstr "HD"
+
+msgid " GB free of "
+msgstr " GB livres de "
+
+msgid "  ·  up to "
+msgstr "  ·  até "
+
+msgid " GB for the cache"
+msgstr " GB para o cache"
+
+msgid "  ·  not enough free space"
+msgstr "  ·  espaço livre insuficiente"
+
+msgid "Cache file location"
+msgstr "Local do arquivo de cache"
+
+msgid "File path"
+msgstr "Caminho do arquivo"
+
+msgid "Choose where the cache file is created. The default is fine for most people."
+msgstr "Escolha onde o arquivo de cache será criado. O padrão é adequado para a maioria das pessoas."
+
+msgid "  ·  Partition "
+msgstr "  ·  Partição "
+
+msgid "Ready"
+msgstr "Pronto"
+
+msgid "Windows disk"
+msgstr "Disco do Windows"
+
+msgid "Not prepared"
+msgstr "Não preparado"
+
+msgid "No partitions found."
+msgstr "Nenhuma partição encontrada."
+
+msgid "Need a partition?"
+msgstr "Precisa de uma partição?"
+
+msgid "Prepare a partition with diskpart"
+msgstr "Prepare uma partição com o diskpart"
+
+msgid "set id=6f8c1b2e-4d3a-4c55-9a7e-0c4f0e5a1b77  (non-system SSD only)"
+msgstr "set id=6f8c1b2e-4d3a-4c55-9a7e-0c4f0e5a1b77  (somente SSD que não seja o do sistema)"
+
+msgid "Use a cache file instead"
+msgstr "Usar um arquivo de cache em vez disso"
+
+msgid "  ·  No drive letters"
+msgstr "  ·  Sem letras de unidade"
+
+msgid "\nContains Windows, so it can't be accelerated."
+msgstr "\nContém o Windows, portanto não pode ser acelerado."
+
+msgid "\nThis disk holds the cache, so it can't be accelerated."
+msgstr "\nEste disco contém o cache, portanto não pode ser acelerado."
+
+msgid "Cache SSD"
+msgstr "SSD de cache"
+
+msgid "SSD space for the cache"
+msgstr "Espaço no SSD para o cache"
+
+msgid "Up to "
+msgstr "Até "
+
+msgid " GB available on "
+msgstr " GB disponíveis em "
+
+msgid " GB free)."
+msgstr " GB livres)."
+
+msgid "A dedicated partition is always used in full."
+msgstr "Uma partição dedicada é sempre usada por completo."
+
+msgid "What do you mostly use this drive for?"
+msgstr "Para que você mais usa esta unidade?"
+
+msgid "Default"
+msgstr "Padrão"
+
+msgid "Learns what you use most and keeps it fast."
+msgstr "Aprende o que você mais usa e mantém rápido."
+
+msgid "Reads ahead for smooth playback of large files."
+msgstr "Faz leitura antecipada para reprodução suave de arquivos grandes."
+
+msgid "Custom"
+msgstr "Personalizado"
+
+msgid "Start balanced, then fine-tune it yourself later."
+msgstr "Comece equilibrado e ajuste fino depois."
+
+msgid "Writes land on the SSD first and are copied to the hard drive in the background. Don't bring the hard drive online in Disk Management while data is pending."
+msgstr "As gravações vão primeiro para o SSD e são copiadas para o HD em segundo plano. Não coloque o HD online no Gerenciamento de Disco enquanto houver dados pendentes."
+
+msgid "Every write goes straight to the hard drive. The SSD only speeds up reads, so your data is never at risk."
+msgstr "Cada gravação vai direto para o HD. O SSD acelera apenas as leituras, então seus dados nunca ficam em risco."
+
+msgid "Your choices"
+msgstr "Suas escolhas"
+
+msgid "Change"
+msgstr "Alterar"
+
+msgid "Back"
+msgstr "Voltar"
+
+msgid "Next"
+msgstr "Avançar"
+
+msgid "Turning on…"
+msgstr "Ativando…"
+
+msgid "Turn on caching"
+msgstr "Ativar cache"
+
+msgid "Checking for updates…"
+msgstr "Verificando atualizações…"
+
+msgid "You're up to date"
+msgstr "Você está atualizado"
+
+msgid "Couldn't check for updates"
+msgstr "Não foi possível verificar atualizações"
+
+msgid "Verifying downloaded installer…"
+msgstr "Verificando o instalador baixado…"
+
+msgid "Ready to install OpenWinCache "
+msgstr "Pronto para instalar o OpenWinCache "
+
+msgid "Update available: "
+msgstr "Atualização disponível: "
+
+msgid "OpenWinCache "
+msgstr "OpenWinCache "
+
+msgid "Pre-release"
+msgstr "Pré-lançamento"
+
+msgid "Stable"
+msgstr "Estável"
+
+msgid "Looking for new releases on the "
+msgstr "Buscando novas versões no canal "
+
+msgid " channel."
+msgstr "."
+
+msgid "OpenWinCache v"
+msgstr "OpenWinCache v"
+
+msgid " is the latest version on the "
+msgstr " é a versão mais recente no canal "
+
+msgid "Installer downloaded and verified. Select Install now to run Setup — pending writes will be safely flushed and your settings preserved."
+msgstr "Instalador baixado e verificado. Selecione Instalar agora para executar a Configuração — as gravações pendentes serão salvas com segurança e suas configurações preservadas."
+
+msgid "Approve the Windows prompt if asked. OpenWinCache will close while Setup updates your installation."
+msgstr "Aprove o prompt do Windows se solicitado. O OpenWinCache será fechado enquanto a Configuração atualiza sua instalação."
+
+msgid "Released "
+msgstr "Lançado em "
+
+msgid "Installer size: "
+msgstr "Tamanho do instalador: "
+
+msgid "Your cache settings and data are preserved during upgrades."
+msgstr "As configurações e os dados do cache são preservados durante as atualizações."
+
+msgid "Installed version: v"
+msgstr "Versão instalada: v"
+
+msgid "Checking…"
+msgstr "Verificando…"
+
+msgid "Check for updates"
+msgstr "Verificar atualizações"
+
+msgid "Download on GitHub"
+msgstr "Baixar no GitHub"
+
+msgid "Cancel download"
+msgstr "Cancelar download"
+
+msgid "Launching Setup…"
+msgstr "Iniciando a Configuração…"
+
+msgid "View on GitHub"
+msgstr "Ver no GitHub"
+
+msgid "Check again"
+msgstr "Verificar novamente"
+
+msgid "Installed: v"
+msgstr "Instalado: v"
+
+msgid "What's new in "
+msgstr "Novidades em "
+
+msgid "Release channel"
+msgstr "Canal de lançamento"
+
+msgid "Choose which GitHub Releases OpenWinCache checks for updates."
+msgstr "Escolha quais GitHub Releases o OpenWinCache verifica em busca de atualizações."
+
+msgid "Official releases tested for everyday use. Skips alpha, beta, and release-candidate builds."
+msgstr "Lançamentos oficiais testados para uso diário. Ignora compilações alfa, beta e candidatas a lançamento."
+
+msgid "Early access"
+msgstr "Acesso antecipado"
+
+msgid "Receive alpha, beta, and release-candidate builds as soon as they're published, plus stable releases."
+msgstr "Receba compilações alfa, beta e candidatas a lançamento assim que forem publicadas, além de lançamentos estáveis."
+
+msgid "Preferences"
+msgstr "Preferências"
+
+msgid "Check for updates automatically"
+msgstr "Verificar atualizações automaticamente"
+
+msgid "Checks GitHub Releases in the background when you open OpenWinCache and once per day."
+msgstr "Verifica o GitHub Releases em segundo plano quando você abre o OpenWinCache e uma vez por dia."
+
+msgid "About"
+msgstr "Sobre"
+
+msgid "User-mode block-level SSD cache for Windows · Licensed under GPL-3.0"
+msgstr "Cache SSD em nível de bloco no modo de usuário para Windows · Licenciado sob GPL-3.0"
+
+msgid "What's new"
+msgstr "Novidades"
+
+msgid "GitHub"
+msgstr "GitHub"
+
+msgid "  ·  Thanks for updating OpenWinCache"
+msgstr "  ·  Obrigado por atualizar o OpenWinCache"
+
+msgid "Release notes for your installed version of OpenWinCache"
+msgstr "Notas de versão da versão instalada do OpenWinCache"
+
+msgid "Loading release notes from GitHub…"
+msgstr "Carregando notas de versão do GitHub…"
+
+msgid "You're now running OpenWinCache "
+msgstr "Agora você está executando o OpenWinCache "
+
+msgid "You can read the full changelog on GitHub using the link below."
+msgstr "Você pode ler o changelog completo no GitHub pelo link abaixo."
+
+msgid "View full release on GitHub"
+msgstr "Ver lançamento completo no GitHub"
+
+msgid "Got it"
+msgstr "Entendi"
+
+msgid "Language"
+msgstr "Idioma"
+
+msgid "Display language"
+msgstr "Idioma de exibição"
+
+msgid "Choose the language OpenWinCache uses. Automatic follows Windows."
+msgstr "Escolha o idioma usado pelo OpenWinCache. Automático segue o Windows."
+
+msgid "Automatic (system language)"
+msgstr "Automático (idioma do sistema)"
