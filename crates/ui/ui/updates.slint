@@ -1,4 +1,4 @@
-import { Button, ScrollView, Spinner, Switch } from "std-widgets.slint";
+import { Button, ComboBox, ScrollView, Spinner, Switch } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     AppLogo, Card, Divider, FluentProgressBar, HyperlinkButton, Icon, InfoBar, OptionCard,
@@ -117,6 +117,14 @@ export component UpdatesPage inherits Page {
     in property <bool> app-is-prerelease: false;
     in property <string> update-channel: "stable"; // stable | prerelease
     in-out property <bool> auto-check-updates: true;
+    // Display language picker: 0 = automatic, 1 = English, 2 = pt-BR.
+    in-out property <int> language-index: 0;
+    // Language names stay in their own language; only "Automatic" is translated.
+    property <[string]> languages: [
+        @tr("Automatic (system language)"),
+        "English",
+        "Português (Brasil)",
+    ];
 
     // idle | checking | up-to-date | available | downloading | verifying | ready | launching | error
     in property <string> update-phase: "idle";
@@ -137,6 +145,7 @@ export component UpdatesPage inherits Page {
     callback check-for-updates();
     callback set-update-channel(string);
     callback set-auto-check-updates(bool);
+    callback set-language(int);
     callback download-update();
     callback cancel-download();
     callback install-update();
@@ -453,6 +462,22 @@ export component UpdatesPage inherits Page {
                     checked <=> root.auto-check-updates;
                     toggled => { root.set-auto-check-updates(root.auto-check-updates); }
                 }
+            }
+        }
+    }
+
+    SettingsCard {
+        icon: @image-url("icons/swap.svg");
+        title: @tr("Display language");
+        description: @tr("Choose the language OpenWinCache uses. Automatic follows Windows.");
+        ComboBox {
+            width: 230px;
+            model: root.languages;
+            current-index: root.language-index;
+            // The ComboBox reports the chosen text, so map the two explicit names back to
+            // their index; anything else is the (translated) automatic entry.
+            selected(text) => {
+                root.set-language(text == "English" ? 1 : (text == "Português (Brasil)" ? 2 : 0));
             }
         }
     }

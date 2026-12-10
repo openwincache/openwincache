@@ -587,13 +587,11 @@ export component AppWindow inherits Window {
                 is-write-back: root.is-write-back;
                 disks: root.disks;
                 resize-gb <=> root.resize-gb;
-                language-index <=> root.language-index;
 
                 open-wizard => { root.open-wizard(); }
                 deactivate-setup(del) => { root.deactivate-setup(del); }
                 set-cache-mode(wb) => { root.set-cache-mode(wb); }
                 apply-resize-gb(gb) => { root.apply-resize-gb(gb); }
-                set-language(i) => { root.set-language(i); }
             }
 
             if root.active-nav == 4 : UpdatesPage {
@@ -602,6 +600,7 @@ export component AppWindow inherits Window {
                 app-is-prerelease: root.app-is-prerelease;
                 update-channel: root.update-channel;
                 auto-check-updates <=> root.auto-check-updates;
+                language-index <=> root.language-index;
                 update-phase: root.update-phase;
                 update-last-checked: root.update-last-checked;
                 update-error: root.update-error;
@@ -618,6 +617,7 @@ export component AppWindow inherits Window {
                 check-for-updates => { root.check-for-updates(); }
                 set-update-channel(ch) => { root.set-update-channel(ch); }
                 set-auto-check-updates(on) => { root.set-auto-check-updates(on); }
+                set-language(i) => { root.set-language(i); }
                 download-update => { root.download-update(); }
                 cancel-download => { root.cancel-download(); }
                 install-update => { root.install-update(); }

@@ -824,21 +824,13 @@ export component SettingsPage inherits Page {
     in property <bool> is-write-back: false;
     in property <[DiskRow]> disks: [];
     in-out property <int> resize-gb: 64;
-    in-out property <int> language-index: 0;
     property <bool> confirm-stop: false;
     property <bool> delete-cache-on-stop: false;
-    // Language names stay in their own language; only "Automatic" is translated.
-    property <[string]> languages: [
-        @tr("Automatic (system language)"),
-        "English",
-        "Português (Brasil)",
-    ];
 
     callback open-wizard();
     callback deactivate-setup(bool);
     callback set-cache-mode(bool);
     callback apply-resize-gb(int);
-    callback set-language(int);
 
     SectionHeader { text: @tr("Current setup"); padding-top: 0px; }
 
@@ -990,24 +982,6 @@ export component SettingsPage inherits Page {
         Tag {
             text: d.is-ssd ? @tr("SSD") : @tr("HDD");
             kind: d.is-ssd ? "accent" : "neutral";
-        }
-    }
-
-    SectionHeader { text: @tr("Language"); }
-
-    SettingsCard {
-        icon: @image-url("icons/swap.svg");
-        title: @tr("Display language");
-        description: @tr("Choose the language OpenWinCache uses. Automatic follows Windows.");
-        ComboBox {
-            width: 230px;
-            model: root.languages;
-            current-index: root.language-index;
-            // The ComboBox reports the chosen text, so map the two explicit names back to
-            // their index; anything else is the (translated) automatic entry.
-            selected(text) => {
-                root.set-language(text == "English" ? 1 : (text == "Português (Brasil)" ? 2 : 0));
-            }
         }
     }
 }
