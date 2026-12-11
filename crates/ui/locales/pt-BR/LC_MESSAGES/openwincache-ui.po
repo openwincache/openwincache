@@ -65,8 +65,8 @@ msgstr "Regras e pré-aquecimento"
 msgid "Storage"
 msgstr "Armazenamento"
 
-msgid "Updates"
-msgstr "Atualizações"
+msgid "Settings"
+msgstr "Configurações"
 
 msgid "Scanning folder…"
 msgstr "Verificando pasta…"

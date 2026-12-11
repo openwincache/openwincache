@@ -33,7 +33,7 @@ T = {
     "Performance": "Desempenho",
     "Rules & pre-warm": "Regras e pré-aquecimento",
     "Storage": "Armazenamento",
-    "Updates": "Atualizações",
+    "Settings": "Configurações",
     "Scanning folder…": "Verificando pasta…",
     "Pre-warming…": "Pré-aquecendo…",
     "Setup wizard": "Assistente de configuração",

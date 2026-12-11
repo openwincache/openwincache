@@ -341,7 +341,7 @@ export component AppWindow inherits Window {
                 }
                 NavItem {
                     icon: @image-url("icons/nav-updates.svg");
-                    label: @tr("Updates");
+                    label: @tr("Settings");
                     selected: root.active-nav == 4;
                     badge-dot: root.update-available;
                     clicked => { root.active-nav = 4; }
@@ -415,7 +415,7 @@ export component AppWindow inherits Window {
                         : root.active-nav == 1 ? @tr("Performance")
                         : root.active-nav == 2 ? @tr("Rules & pre-warm")
                         : root.active-nav == 3 ? @tr("Storage")
-                        : @tr("Updates");
+                        : @tr("Settings");
                     font-size: Theme.type-title;
                     font-weight: 600;
                     color: Theme.text-primary;
