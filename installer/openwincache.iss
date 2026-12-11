@@ -1,4 +1,4 @@
-; OpenWinCache Windows Setup Script (Inno Setup 6)
+﻿; OpenWinCache Windows Setup Script (Inno Setup 6)
 ; Build via: cargo installer  (or: ISCC.exe /DAppVersion=0.2.0-alpha.1 installer\openwincache.iss)
 ;
 ; Upgrade / uninstall never blocks the wizard: every wait happens inside a single Exec() of
@@ -42,6 +42,9 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 DisableProgramGroupPage=yes
+; Pick the language from the Windows display language; only ask when it matches none of
+; [Languages], so English and Portuguese users (and in-app updates) see no extra prompt.
+ShowLanguageDialog=auto
 ; Our own PrepareToInstall closes the UI/tray and stops the service before Restart Manager runs.
 ; "force" keeps Restart Manager from waiting on (and freezing behind) an app that ignores the
 ; polite close request; the service itself is never in this list.
@@ -51,10 +54,41 @@ RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+
+[CustomMessages]
+english.StartupGroup=Startup:
+brazilianportuguese.StartupGroup=Inicialização:
+english.TaskAutostart=Show the OpenWinCache icon in the notification area when I sign in
+brazilianportuguese.TaskAutostart=Mostrar o ícone do OpenWinCache na área de notificação quando eu entrar
+english.AdditionalIconsGroup=Additional icons:
+brazilianportuguese.AdditionalIconsGroup=Ícones adicionais:
+english.TaskDesktopIcon=Create a &Desktop shortcut
+brazilianportuguese.TaskDesktopIcon=Criar um atalho na &Área de Trabalho
+english.LaunchApp=Launch {#AppName}
+brazilianportuguese.LaunchApp=Iniciar o {#AppName}
+english.PrepareTitle=Preparing OpenWinCache
+brazilianportuguese.PrepareTitle=Preparando o OpenWinCache
+english.PrepareText=Setup is stopping the running OpenWinCache service so it can be updated.
+brazilianportuguese.PrepareText=A instalação está parando o serviço do OpenWinCache em execução para que ele possa ser atualizado.
+english.StopServiceTitle=Stopping OpenWinCache service...
+brazilianportuguese.StopServiceTitle=Parando o serviço do OpenWinCache...
+english.StopServiceDetail=Saving any pending writes and safely disconnecting the cache. This usually takes a few seconds, or longer right after heavy write activity.
+brazilianportuguese.StopServiceDetail=Salvando as gravações pendentes e desconectando o cache com segurança. Isso normalmente leva alguns segundos, ou mais logo após atividade intensa de gravação.
+english.StopTimedOut=The OpenWinCache service is still saving pending writes to your hard drive. Your data is safe. Close Setup, wait a minute, and run Setup again.
+brazilianportuguese.StopTimedOut=O serviço do OpenWinCache ainda está salvando gravações pendentes no seu HD. Seus dados estão seguros. Feche a instalação, aguarde um minuto e execute novamente.
+english.StopFailed=Setup could not stop the OpenWinCache service (error %1). Restart your PC and run Setup again. Details are in %2.
+brazilianportuguese.StopFailed=A instalação não pôde parar o serviço do OpenWinCache (erro %1). Reinicie o PC e execute a instalação novamente. Detalhes em %2.
+english.ServiceDescription=User-mode block-level SSD cache for secondary hard drives.
+brazilianportuguese.ServiceDescription=Cache SSD em nível de bloco, em modo usuário, para HDs secundários.
+english.DeleteCachePrompt=Do you also want to delete the SSD cache file (cache.owc) after all pending writes are safely flushed to your hard drive?%n%nChoose Yes to free up the SSD space used by the cache, or No to keep it.%n(Your hard drive data is never modified or deleted.)
+brazilianportuguese.DeleteCachePrompt=Você também deseja excluir o arquivo de cache SSD (cache.owc) depois que todas as gravações pendentes forem gravadas com segurança no seu HD?%n%nEscolha Sim para liberar o espaço do SSD usado pelo cache, ou Não para mantê-lo.%n(Os dados do seu HD nunca são modificados ou excluídos.)
+english.RemoveDataPrompt=Do you also want to remove OpenWinCache configuration files and logs from:%n%1%n%n(Your hard drive data is never modified or deleted.)
+brazilianportuguese.RemoveDataPrompt=Você também deseja remover os arquivos de configuração e logs do OpenWinCache de:%n%1%n%n(Os dados do seu HD nunca são modificados ou excluídos.)
 
 [Tasks]
-Name: "autostart"; Description: "Show the OpenWinCache icon in the notification area when I sign in"; GroupDescription: "Startup:"
-Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:StartupGroup}"
+Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:AdditionalIconsGroup}"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\openwincache-svc.exe";  DestDir: "{app}"; Flags: ignoreversion
@@ -74,7 +108,7 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\openwincache-ui.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\openwincache-ui.exe"; Description: "Launch {#AppName}"; Flags: nowait postinstall runascurrentuser skipifsilent
+Filename: "{app}\openwincache-ui.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall runascurrentuser skipifsilent
 
 [Code]
 const
@@ -158,8 +192,8 @@ end;
 
 procedure InitializeWizard();
 begin
-  BusyPage := CreateOutputProgressPage('Preparing OpenWinCache',
-    'Setup is stopping the running OpenWinCache service so it can be updated.');
+  BusyPage := CreateOutputProgressPage(ExpandConstant('{cm:PrepareTitle}'),
+    ExpandConstant('{cm:PrepareText}'));
   { TOutputProgressWizardPage labels default to single-line AutoSize without WordWrap, which
     clips longer messages at the right edge of the wizard. Enable wrapping with DPI-scaled height. }
   BusyPage.Msg1Label.AutoSize := False;
@@ -190,8 +224,8 @@ begin
     Exit;
   end;
 
-  ShowBusy('Stopping OpenWinCache service...',
-    'Saving any pending writes and safely disconnecting the cache. This usually takes a few seconds, or longer right after heavy write activity.');
+  ShowBusy(ExpandConstant('{cm:StopServiceTitle}'),
+    ExpandConstant('{cm:StopServiceDetail}'));
   try
     PinServiceStopped();
     ExtractTemporaryFile('openwincache-cli.exe');
@@ -201,12 +235,10 @@ begin
     Code := StopServiceWithCli(CliExe, True);
     CloseDesktopApps(True);
     if Code = 2 then
-      Result := 'The OpenWinCache service is still saving pending writes to your hard drive. ' +
-                'Your data is safe. Close Setup, wait a minute, and run Setup again.'
+      Result := ExpandConstant('{cm:StopTimedOut}')
     else if Code <> 0 then
-      Result := 'Setup could not stop the OpenWinCache service (error ' + IntToStr(Code) + '). ' +
-                'Restart your PC and run Setup again. Details are in ' +
-                ExpandConstant('{commonappdata}\OpenWinCache\logs') + '.';
+      Result := ExpandConstant('{cm:StopFailed,' + IntToStr(Code) + ',' +
+                ExpandConstant('{commonappdata}\OpenWinCache\logs') + '}');
   finally
     BusyPage.Hide;
   end;
@@ -234,7 +266,7 @@ begin
       'create "' + SVC_NAME + '" binPath= "' + BinPath + '" start= auto depend= MSiSCSI DisplayName= "OpenWinCache Block Cache Service"',
       Code);
 
-  RunHidden(ScExe(), 'description "' + SVC_NAME + '" "User-mode block-level SSD cache for secondary hard drives."', Code);
+  RunHidden(ScExe(), 'description "' + SVC_NAME + '" "' + ExpandConstant('{cm:ServiceDescription}') + '"', Code);
   { Restart automatically if the service crashes or is ended from Task Manager. }
   RunHidden(ScExe(), 'failure "' + SVC_NAME + '" reset= 86400 actions= restart/2000/restart/5000/restart/10000', Code);
   RunHidden(ScExe(), 'sdset "' + SVC_NAME + '" "' + SVC_SDDL + '"', Code);
@@ -309,9 +341,7 @@ begin
         if (not UninstallSilent) and FileExists(ExpandConstant('{commonappdata}\OpenWinCache\config.json')) then
         begin
           if MsgBox(
-            'Do you also want to delete the SSD cache file (cache.owc) after all pending writes are safely flushed to your hard drive?' + #13#10#13#10 +
-            'Choose Yes to free up the SSD space used by the cache, or No to keep it.' + #13#10 +
-            '(Your hard drive data is never modified or deleted.)',
+            ExpandConstant('{cm:DeleteCachePrompt}'),
             mbConfirmation, MB_YESNO or MB_DEFBUTTON1
           ) = IDYES then
             DeactArgs := 'deactivate --delete-cache';
@@ -342,9 +372,7 @@ begin
     if DirExists(DataDir) and (not UninstallSilent) then
     begin
       if MsgBox(
-        'Do you also want to remove OpenWinCache configuration files and logs from:' + #13#10 +
-        DataDir + #13#10#13#10 +
-        '(Your hard drive data is never modified or deleted.)',
+        ExpandConstant('{cm:RemoveDataPrompt,' + DataDir + '}'),
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2
       ) = IDYES then
       begin

@@ -1,7 +1,7 @@
 import { Button, ScrollView, Spinner, Switch } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
-    AppLogo, Card, Divider, FluentProgressBar, HyperlinkButton, Icon, InfoBar, OptionCard,
+    AppLogo, Card, Divider, FluentProgressBar, HyperlinkButton, Icon, InfoBar, LanguagePicker, OptionCard,
     ReleaseNoteBlock, SectionHeader, SettingsCard, StatusGlyph, SubtleIconButton, Tag
 } from "types.slint";
 import { Page } from "dashboard.slint";
@@ -117,10 +117,12 @@ export component UpdatesPage inherits Page {
     in property <bool> app-is-prerelease: false;
     in property <string> update-channel: "stable"; // stable | prerelease
     in-out property <bool> auto-check-updates: true;
+    // Display language picker: 0 = automatic, 1 = English, 2 = pt-BR.
+    in-out property <int> language-index: 0;
 
     // idle | checking | up-to-date | available | downloading | verifying | ready | launching | error
     in property <string> update-phase: "idle";
-    in property <string> update-last-checked: "Never checked";
+    in property <string> update-last-checked: @tr("Never checked");
     in property <string> update-error: "";
 
     in property <string> available-version: "";
@@ -137,6 +139,7 @@ export component UpdatesPage inherits Page {
     callback check-for-updates();
     callback set-update-channel(string);
     callback set-auto-check-updates(bool);
+    callback set-language(int);
     callback download-update();
     callback cancel-download();
     callback install-update();
@@ -246,15 +249,15 @@ export component UpdatesPage inherits Page {
                         cross-axis-alignment: center;
 
                         Text {
-                            text: root.update-phase == "checking" ? "Checking for updates…"
-                                : root.update-phase == "up-to-date" ? "You're up to date"
-                                : root.update-phase == "error" ? "Couldn't check for updates"
-                                : root.update-phase == "downloading" ? ("Downloading OpenWinCache " + root.available-version + "…")
-                                : root.update-phase == "verifying" ? "Verifying downloaded installer…"
-                                : root.update-phase == "ready" ? ("Ready to install OpenWinCache " + root.available-version)
-                                : root.update-phase == "launching" ? ("Launching OpenWinCache " + root.available-version + " Setup…")
-                                : root.update-phase == "available" ? ("Update available: " + root.available-version)
-                                : ("OpenWinCache " + root.app-version);
+                            text: root.update-phase == "checking" ? @tr("Checking for updates…")
+                                : root.update-phase == "up-to-date" ? @tr("You're up to date")
+                                : root.update-phase == "error" ? @tr("Couldn't check for updates")
+                                : root.update-phase == "downloading" ? (@tr("Downloading OpenWinCache ") + root.available-version + @tr("…"))
+                                : root.update-phase == "verifying" ? @tr("Verifying downloaded installer…")
+                                : root.update-phase == "ready" ? (@tr("Ready to install OpenWinCache ") + root.available-version)
+                                : root.update-phase == "launching" ? (@tr("Launching OpenWinCache ") + root.available-version + @tr(" Setup…"))
+                                : root.update-phase == "available" ? (@tr("Update available: ") + root.available-version)
+                                : (@tr("OpenWinCache ") + root.app-version);
                             font-size: Theme.type-subtitle;
                             font-weight: 600;
                             color: Theme.text-primary;
@@ -262,35 +265,35 @@ export component UpdatesPage inherits Page {
                         }
 
                         if root.has-update && root.available-is-prerelease : Tag {
-                            text: "Pre-release";
+                            text: @tr("Pre-release");
                             kind: "caution";
                         }
                         if root.has-update && !root.available-is-prerelease : Tag {
-                            text: "Stable";
+                            text: @tr("Stable");
                             kind: "success";
                         }
                     }
 
                     Text {
                         text: root.update-phase == "checking"
-                                ? ("Looking for new releases on the " + (root.update-channel == "prerelease" ? "Pre-release" : "Stable") + " channel.")
+                                ? (@tr("Looking for new releases on the ") + (root.update-channel == "prerelease" ? @tr("Pre-release") : @tr("Stable")) + @tr(" channel."))
                             : root.update-phase == "up-to-date"
-                                ? ("OpenWinCache v" + root.app-version + " is the latest version on the " + (root.update-channel == "prerelease" ? "Pre-release" : "Stable") + " channel.")
+                                ? (@tr("OpenWinCache v") + root.app-version + @tr(" is the latest version on the ") + (root.update-channel == "prerelease" ? @tr("Pre-release") : @tr("Stable")) + @tr(" channel."))
                             : root.update-phase == "error"
                                 ? root.update-error
                             : root.update-phase == "downloading"
                                 ? root.download-detail
                             : root.update-phase == "verifying"
-                                ? "Checking SHA-256 checksum against the release."
+                                ? @tr("Checking SHA-256 checksum against the release.")
                             : root.update-phase == "ready"
-                                ? "Installer downloaded and verified. Select Install now to run Setup — pending writes will be safely flushed and your settings preserved."
+                                ? @tr("Installer downloaded and verified. Select Install now to run Setup — pending writes will be safely flushed and your settings preserved.")
                             : root.update-phase == "launching"
-                                ? "Approve the Windows prompt if asked. OpenWinCache will close while Setup updates your installation."
+                                ? @tr("Approve the Windows prompt if asked. OpenWinCache will close while Setup updates your installation.")
                             : root.update-phase == "available"
-                                ? ((root.available-date != "" ? ("Released " + root.available-date + "  ·  ") : "")
-                                    + (root.available-size != "" ? ("Installer size: " + root.available-size + "  ·  ") : "")
-                                    + "Your cache settings and data are preserved during upgrades.")
-                            : ("Installed version: v" + root.app-version + "  ·  " + root.update-last-checked);
+                                ? ((root.available-date != "" ? (@tr("Released ") + root.available-date + "  ·  ") : "")
+                                    + (root.available-size != "" ? (@tr("Installer size: ") + root.available-size + "  ·  ") : "")
+                                    + @tr("Your cache settings and data are preserved during upgrades."))
+                            : (@tr("Installed version: v") + root.app-version + "  ·  " + root.update-last-checked);
                         font-size: Theme.type-caption;
                         color: root.update-phase == "error" ? Theme.critical : Theme.text-secondary;
                         wrap: word-wrap;
@@ -303,7 +306,7 @@ export component UpdatesPage inherits Page {
                     alignment: end;
                     cross-axis-alignment: center;
                     Button {
-                        text: root.update-phase == "checking" ? "Checking…" : "Check for updates";
+                        text: root.update-phase == "checking" ? @tr("Checking…") : @tr("Check for updates");
                         primary: true;
                         enabled: root.update-phase != "checking";
                         clicked => { root.check-for-updates(); }
@@ -324,43 +327,43 @@ export component UpdatesPage inherits Page {
                     alignment: start;
 
                     if root.update-phase == "available" && root.available-has-installer : Button {
-                        text: "Download update";
+                        text: @tr("Download update");
                         icon: @image-url("icons/download.svg");
                         colorize-icon: true;
                         primary: true;
                         clicked => { root.download-update(); }
                     }
                     if root.update-phase == "available" && !root.available-has-installer : Button {
-                        text: "Download on GitHub";
+                        text: @tr("Download on GitHub");
                         icon: @image-url("icons/external-link.svg");
                         colorize-icon: true;
                         primary: true;
                         clicked => { root.open-available-release-url(); }
                     }
                     if root.update-phase == "downloading" : Button {
-                        text: "Cancel download";
+                        text: @tr("Cancel download");
                         clicked => { root.cancel-download(); }
                     }
                     if root.update-phase == "ready" : Button {
-                        text: "Install now";
+                        text: @tr("Install now");
                         icon: @image-url("icons/arrow-right.svg");
                         colorize-icon: true;
                         primary: true;
                         clicked => { root.install-update(); }
                     }
                     if root.update-phase == "launching" : Button {
-                        text: "Launching Setup…";
+                        text: @tr("Launching Setup…");
                         primary: true;
                         enabled: false;
                     }
                     if !root.busy-updating : Button {
-                        text: "View on GitHub";
+                        text: @tr("View on GitHub");
                         icon: @image-url("icons/external-link.svg");
                         colorize-icon: true;
                         clicked => { root.open-available-release-url(); }
                     }
                     if root.update-phase == "available" : Button {
-                        text: "Check again";
+                        text: @tr("Check again");
                         clicked => { root.check-for-updates(); }
                     }
                     Rectangle { horizontal-stretch: 1; }
@@ -370,7 +373,7 @@ export component UpdatesPage inherits Page {
             if !root.has-update : HorizontalLayout {
                 spacing: Theme.inline-gap;
                 Text {
-                    text: "Installed: v" + root.app-version + "  ·  " + root.update-last-checked;
+                    text: @tr("Installed: v") + root.app-version + "  ·  " + root.update-last-checked;
                     font-size: Theme.type-caption;
                     color: Theme.text-tertiary;
                 }
@@ -382,7 +385,7 @@ export component UpdatesPage inherits Page {
     // Release notes preview for the incoming update
     if root.has-update && root.available-notes.length > 0 : VerticalLayout {
         spacing: Theme.card-gap;
-        SectionHeader { text: "What's new in " + root.available-version; }
+        SectionHeader { text: @tr("What's new in ") + root.available-version; }
         Card {
             VerticalLayout {
                 padding: Theme.card-pad-lg;
@@ -394,10 +397,10 @@ export component UpdatesPage inherits Page {
         }
     }
 
-    SectionHeader { text: "Release channel"; }
+    SectionHeader { text: @tr("Release channel"); }
 
     Text {
-        text: "Choose which GitHub Releases OpenWinCache checks for updates.";
+        text: @tr("Choose which GitHub Releases OpenWinCache checks for updates.");
         font-size: Theme.type-caption;
         color: Theme.text-secondary;
         wrap: word-wrap;
@@ -405,10 +408,10 @@ export component UpdatesPage inherits Page {
 
     OptionCard {
         icon: @image-url("icons/shield-check.svg");
-        title: "Stable";
-        tag: "Recommended";
+        title: @tr("Stable");
+        tag: @tr("Recommended");
         tag-kind: "success";
-        description: "Official releases tested for everyday use. Skips alpha, beta, and release-candidate builds.";
+        description: @tr("Official releases tested for everyday use. Skips alpha, beta, and release-candidate builds.");
         selected: root.update-channel != "prerelease";
         enabled: !root.busy-updating;
         clicked => {
@@ -420,10 +423,10 @@ export component UpdatesPage inherits Page {
 
     OptionCard {
         icon: @image-url("icons/flask.svg");
-        title: "Pre-release";
-        tag: "Early access";
+        title: @tr("Pre-release");
+        tag: @tr("Early access");
         tag-kind: "caution";
-        description: "Receive alpha, beta, and release-candidate builds as soon as they're published, plus stable releases.";
+        description: @tr("Receive alpha, beta, and release-candidate builds as soon as they're published, plus stable releases.");
         selected: root.update-channel == "prerelease";
         enabled: !root.busy-updating;
         clicked => {
@@ -433,16 +436,16 @@ export component UpdatesPage inherits Page {
         }
     }
 
-    SectionHeader { text: "Preferences"; }
+    SectionHeader { text: @tr("Preferences"); }
 
     SettingsCard {
         icon: @image-url("icons/clock.svg");
-        title: "Check for updates automatically";
-        description: "Checks GitHub Releases in the background when you open OpenWinCache and once per day.";
+        title: @tr("Check for updates automatically");
+        description: @tr("Checks GitHub Releases in the background when you open OpenWinCache and once per day.");
         HorizontalLayout {
             spacing: 12px;
             Text {
-                text: root.auto-check-updates ? "On" : "Off";
+                text: root.auto-check-updates ? @tr("On") : @tr("Off");
                 color: Theme.text-primary;
                 vertical-alignment: center;
             }
@@ -457,22 +460,33 @@ export component UpdatesPage inherits Page {
         }
     }
 
-    SectionHeader { text: "About"; }
+    SettingsCard {
+        icon: @image-url("icons/swap.svg");
+        title: @tr("Display language");
+        description: @tr("Choose the language OpenWinCache uses. Automatic follows Windows.");
+        LanguagePicker {
+            width: 230px;
+            language-index <=> root.language-index;
+            language-changed(i) => { root.set-language(i); }
+        }
+    }
+
+    SectionHeader { text: @tr("About"); }
 
     SettingsCard {
         icon: @image-url("icons/document.svg");
-        title: "OpenWinCache v" + root.app-version;
-        description: "User-mode block-level SSD cache for Windows · Licensed under GPL-3.0";
+        title: @tr("OpenWinCache v") + root.app-version;
+        description: @tr("User-mode block-level SSD cache for Windows · Licensed under GPL-3.0");
         if root.app-is-prerelease : Tag {
-            text: "Pre-release";
+            text: @tr("Pre-release");
             kind: "caution";
         }
         Button {
-            text: "What's new";
+            text: @tr("What's new");
             clicked => { root.open-current-release-notes(); }
         }
         Button {
-            text: "GitHub";
+            text: @tr("GitHub");
             icon: @image-url("icons/external-link.svg");
             colorize-icon: true;
             clicked => { root.open-repo-url(); }
@@ -485,7 +499,7 @@ export component UpdatesPage inherits Page {
 // ════════════════════════════════════════════════════════════════════
 export component ReleaseNotesModal inherits Rectangle {
     in property <string> version-label: "";
-    in property <string> title-text: "What's new in OpenWinCache";
+    in property <string> title-text: @tr("What's new in OpenWinCache");
     in property <string> date-text: "";
     in property <bool> is-prerelease: false;
     in property <bool> loading: false;
@@ -554,15 +568,15 @@ export component ReleaseNotesModal inherits Rectangle {
                             kind: "accent";
                         }
                         if root.is-prerelease : Tag {
-                            text: "Pre-release";
+                            text: @tr("Pre-release");
                             kind: "caution";
                         }
                     }
 
                     Text {
                         text: root.date-text != ""
-                            ? ("Released " + root.date-text + "  ·  Thanks for updating OpenWinCache")
-                            : "Release notes for your installed version of OpenWinCache";
+                            ? (@tr("Released ") + root.date-text + @tr("  ·  Thanks for updating OpenWinCache"))
+                            : @tr("Release notes for your installed version of OpenWinCache");
                         font-size: Theme.type-caption;
                         color: Theme.text-secondary;
                         overflow: elide;
@@ -604,7 +618,7 @@ export component ReleaseNotesModal inherits Rectangle {
                             }
                         }
                         Text {
-                            text: "Loading release notes from GitHub…";
+                            text: @tr("Loading release notes from GitHub…");
                             font-size: Theme.type-body;
                             color: Theme.text-secondary;
                             horizontal-alignment: center;
@@ -622,13 +636,13 @@ export component ReleaseNotesModal inherits Rectangle {
                         Text {
                             text: root.error-text != ""
                                 ? root.error-text
-                                : ("You're now running OpenWinCache " + root.version-label + ".");
+                                : (@tr("You're now running OpenWinCache ") + root.version-label + ".");
                             font-size: Theme.type-body;
                             color: Theme.text-secondary;
                             wrap: word-wrap;
                         }
                         Text {
-                            text: "You can read the full changelog on GitHub using the link below.";
+                            text: @tr("You can read the full changelog on GitHub using the link below.");
                             font-size: Theme.type-caption;
                             color: Theme.text-tertiary;
                             wrap: word-wrap;
@@ -651,14 +665,14 @@ export component ReleaseNotesModal inherits Rectangle {
                     cross-axis-alignment: center;
 
                     HyperlinkButton {
-                        text: "View full release on GitHub";
+                        text: @tr("View full release on GitHub");
                         clicked => { root.open-github(); }
                     }
 
                     Rectangle { horizontal-stretch: 1; }
 
                     Button {
-                        text: "Got it";
+                        text: @tr("Got it");
                         primary: true;
                         min-width: 96px;
                         clicked => { root.close(); }

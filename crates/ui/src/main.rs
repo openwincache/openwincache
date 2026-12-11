@@ -11,10 +11,13 @@
 mod elevation;
 mod errors;
 mod folder_picker;
+mod i18n;
+mod prefs;
 mod updater;
 
 use clap::Parser;
 use errors::FolderTarget;
+use i18n::{t, tf};
 use openwincache_protocol::{
     instance, pipe, svcctl, CacheBackendKind, CacheMode, CacheRule, CacheRuleKind, DiskInfo, EnginePolicy,
     IpcRequest, IpcResponse, PartitionInfo, PrewarmPhase, PrewarmStatus, ServiceMode, SetupConfig,
@@ -423,16 +426,16 @@ impl ServiceSupervisor {
         };
         match state {
             ServiceState::NotInstalled => Self::error(
-                "The OpenWinCache service isn't installed on this PC. Reinstall OpenWinCache to fix this.",
+                t("The OpenWinCache service isn't installed on this PC. Reinstall OpenWinCache to fix this."),
             ),
-            ServiceState::StartPending => self.progress_msg("Starting OpenWinCache…"),
-            ServiceState::StopPending => self.progress_msg("OpenWinCache is finishing a restart…"),
+            ServiceState::StartPending => self.progress_msg(t("Starting OpenWinCache…")),
+            ServiceState::StopPending => self.progress_msg(t("OpenWinCache is finishing a restart…")),
             ServiceState::Running | ServiceState::Other(_) => {
-                self.progress_msg("Connecting to OpenWinCache…")
+                self.progress_msg(t("Connecting to OpenWinCache…"))
             }
             ServiceState::Stopped => {
                 if self.last_start.is_some_and(|t| t.elapsed() < START_SETTLE) {
-                    return self.progress_msg("Starting OpenWinCache…");
+                    return self.progress_msg(t("Starting OpenWinCache…"));
                 }
                 if self.attempts >= MAX_START_ATTEMPTS {
                     return Self::error(
@@ -443,14 +446,14 @@ impl ServiceSupervisor {
                 self.last_start = Some(Instant::now());
                 self.attempts += 1;
                 match svcctl::start(svcctl::SERVICE_NAME) {
-                    Ok(()) => self.progress_msg("Starting OpenWinCache…"),
+                    Ok(()) => self.progress_msg(t("Starting OpenWinCache…")),
                     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                         // Older installs don't grant users start rights on the service.
                         self.attempts = MAX_START_ATTEMPTS;
                         if !self.is_elevated && !self.elevation_requested {
                             self.elevation_requested = true;
                             Some(PollMsg::NeedsElevation {
-                                message: "OpenWinCache needs administrator permission to start its service."
+                                message: t("OpenWinCache needs administrator permission to start its service.")
                                     .into(),
                             })
                         } else {
@@ -462,11 +465,19 @@ impl ServiceSupervisor {
                     }
                     Err(e) => {
                         eprintln!("[openwincache-ui] StartService failed: {e}");
-                        self.progress_msg("Starting OpenWinCache…")
+                        self.progress_msg(t("Starting OpenWinCache…"))
                     }
                 }
             }
         }
+    }
+}
+
+/// `OPENWINCACHE_LANG` (dev override) wins over the persisted preference.
+fn preferred_language(prefs: &prefs::UiPrefs) -> &'static str {
+    match std::env::var("OPENWINCACHE_LANG") {
+        Ok(value) if !value.trim().is_empty() => i18n::resolve_language(&value),
+        _ => i18n::resolve_language(&prefs.language),
     }
 }
 
@@ -522,7 +533,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let prefs_path = prefs::default_path();
+    let ui_prefs = prefs::load(&prefs_path);
+    let language = preferred_language(&ui_prefs);
+    i18n::set_pt_active(language == "pt-BR");
+
     let app = AppWindow::new()?;
+    // Bundled catalogs: index 0 holds the original English strings, `pt-BR` the translation.
+    let _ = slint::select_bundled_translation(language);
+    app.set_language_index(ui_prefs.language_index());
     app.set_is_elevated(is_elevated);
     let weak = app.as_weak();
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCmd>();
@@ -563,6 +582,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.show_release_notes,
         args.dump_snapshot.is_none(),
     );
+
+    // Language picker in Settings: swap the bundled Slint catalog and the Rust-side catalog live,
+    // then persist the choice for the next launch (the tray reads the same file).
+    {
+        let weak_lang = weak.clone();
+        let lang_path = prefs_path.clone();
+        app.on_set_language(move |index| {
+            let updated = prefs::UiPrefs::from_language_index(index);
+            if let Err(e) = prefs::save(&lang_path, &updated) {
+                eprintln!("[openwincache-ui] failed to save language preference: {e}");
+            }
+            let language = i18n::resolve_language(&updated.language);
+            i18n::set_pt_active(language == "pt-BR");
+            let _ = slint::select_bundled_translation(language);
+            if let Some(a) = weak_lang.upgrade() {
+                a.set_language_index(index);
+                // Rust-generated labels re-translate on the next poll; drop any stale one-shot
+                // banner and refresh now so the switch feels immediate.
+                a.set_status_visible(false);
+                a.invoke_refresh_now();
+            }
+        });
+    }
 
     // Background updater thread: checks GitHub Releases on launch (in production when auto-check
     // is enabled), every 24 hours while open, and immediately on manual "Check for updates".
@@ -806,7 +848,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Developer sandbox mode: attach to (or launch) the virtual sandbox service automatically.
     if args.sandbox && args.dump_snapshot.is_none() {
         app.set_sandbox_launching(true);
-        set_status(&app, "info", "Starting the virtual sandbox…");
+        set_status(&app, "info", t("Starting the virtual sandbox…"));
         let _ = cmd_tx.send(UiCmd::LaunchSandbox);
     }
     {
@@ -821,10 +863,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !a.get_connected() && a.get_status_severity() == "critical" {
                     if sandbox && !a.get_sandbox_launching() {
                         a.set_sandbox_launching(true);
-                        set_status(&a, "info", "Starting the virtual sandbox…");
+                        set_status(&a, "info", t("Starting the virtual sandbox…"));
                         let _ = tx.send(UiCmd::LaunchSandbox);
                     } else {
-                        set_status(&a, "info", "Connecting to OpenWinCache…");
+                        set_status(&a, "info", t("Connecting to OpenWinCache…"));
                     }
                 }
             }
@@ -904,7 +946,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             spawn_folder_picker(
                 w.clone(),
                 po.clone(),
-                "Choose a folder for the cache file",
+                t("Choose a folder for the cache file"),
                 hint,
                 move |app_win, folder| {
                     let existing = app_win.get_cache_file_path().to_string();
@@ -1039,7 +1081,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.on_deactivate_setup(move |delete_cache_file| {
             *wiz_init.lock() = false;
             if let Some(a) = w.upgrade() {
-                set_status(&a, "info", "Flushing pending writes and stopping caching…");
+                set_status(&a, "info", t("Flushing pending writes and stopping caching…"));
             }
             let _ = tx.send(UiCmd::Ipc(IpcRequest::DeactivateWithCleanup {
                 delete_cache_file,
@@ -1051,7 +1093,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let w = app.as_weak();
         app.on_flush_dirty(move || {
             if let Some(a) = w.upgrade() {
-                set_status(&a, "info", "Flushing pending writes to the hard drive…");
+                set_status(&a, "info", t("Flushing pending writes to the hard drive…"));
             }
             let _ = tx.send(UiCmd::Ipc(IpcRequest::FlushDirty));
         });
@@ -1061,7 +1103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let w = app.as_weak();
         app.on_reset_cache(move || {
             if let Some(a) = w.upgrade() {
-                set_status(&a, "info", "Clearing cache…");
+                set_status(&a, "info", t("Clearing cache…"));
             }
             let _ = tx.send(UiCmd::Ipc(IpcRequest::ResetCache));
         });
@@ -1231,9 +1273,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let po = picker_open.clone();
         app.on_browse_rule_folder(move |kind, cur| {
             let title = if kind.as_str() == "pin" {
-                "Choose a folder to always cache"
+                t("Choose a folder to always cache")
             } else {
-                "Choose a folder to exclude"
+                t("Choose a folder to exclude")
             };
             let cur_s = cur.trim().to_string();
             let hint = if !cur_s.is_empty() {
@@ -1281,7 +1323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             spawn_folder_picker(
                 w.clone(),
                 po.clone(),
-                "Choose a folder to pre-warm",
+                t("Choose a folder to pre-warm"),
                 hint,
                 move |app_win, folder| {
                     let allowed =
@@ -1310,7 +1352,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let w = app.as_weak();
         app.on_apply_resize_gb(move |gb| {
             if let Some(a) = w.upgrade() {
-                set_status(&a, "info", format!("Resizing cache to {} GB…", gb.max(1)));
+                set_status(
+                    &a,
+                    "info",
+                    tf(
+                        "Resizing cache to {gb} GB…",
+                        &[("gb", &gb.max(1).to_string())],
+                    ),
+                );
             }
             let _ = tx.send(UiCmd::Ipc(IpcRequest::ResizeCache {
                 new_size_bytes: gb.max(1) as u64 * GB_BYTES,
@@ -1622,15 +1671,16 @@ impl SpeedupSmoother {
         sorted.sort_by(|a, b| a.total_cmp(b));
         let n = sorted.len();
         if n == 0 {
-            return "Ready".into();
+            return t("Ready").into();
         }
         if n < 4 {
             let avg = sorted.iter().sum::<f64>() / n as f64;
-            return if avg >= 10.0 {
-                format!("~{avg:.0}x faster")
+            let value = if avg >= 10.0 {
+                format!("{avg:.0}")
             } else {
-                format!("~{avg:.1}x faster")
+                format!("{avg:.1}")
             };
+            return tf("~{value}x faster", &[("value", &value)]);
         }
         // Interquartile range (25th..=75th percentile) resists one-off latency spikes while
         // giving the user a realistic, steady speed-up range.
@@ -1645,14 +1695,29 @@ impl SpeedupSmoother {
             let lo_r = lo.round().max(1.0);
             let hi_r = hi.round().max(lo_r);
             if hi_r - lo_r >= 2.0 {
-                format!("{lo_r:.0}\u{2013}{hi_r:.0}x faster")
+                tf(
+                    "{lo}–{hi}x faster",
+                    &[
+                        ("lo", &format!("{lo_r:.0}")),
+                        ("hi", &format!("{hi_r:.0}")),
+                    ],
+                )
             } else {
-                format!("~{:.0}x faster", avg.round().max(1.0))
+                tf(
+                    "~{value}x faster",
+                    &[("value", &format!("{:.0}", avg.round().max(1.0)))],
+                )
             }
         } else if hi - lo >= 0.8 {
-            format!("{lo:.1}\u{2013}{hi:.1}x faster")
+            tf(
+                "{lo}–{hi}x faster",
+                &[
+                    ("lo", &format!("{lo:.1}")),
+                    ("hi", &format!("{hi:.1}")),
+                ],
+            )
         } else {
-            format!("~{avg:.1}x faster")
+            tf("~{value}x faster", &[("value", &format!("{avg:.1}"))])
         }
     }
 }
@@ -1671,7 +1736,7 @@ fn launch_sandbox_child(
         Ok(IpcResponse::Pong)
     ) {
         *active_pipe.lock() = SANDBOX_PIPE_NAME.to_string();
-        return Ok("Connected to the running virtual sandbox.".into());
+        return Ok(t("Connected to the running virtual sandbox.").into());
     }
 
     let svc = find_service_exe();
@@ -1703,7 +1768,7 @@ fn launch_sandbox_child(
             Ok(IpcResponse::Pong)
         ) {
             *active_pipe.lock() = SANDBOX_PIPE_NAME.to_string();
-            return Ok("Virtual sandbox started (no real drives are touched).".into());
+            return Ok(t("Virtual sandbox started (no real drives are touched).").into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1725,7 +1790,7 @@ fn disconnected_poll_msg(res: std::io::Result<IpcResponse>) -> PollMsg {
         }
         _ => PollMsg::Disconnected {
             is_error: true,
-            message: "Received an unexpected response from the OpenWinCache service. Try reconnecting."
+            message: t("Received an unexpected response from the OpenWinCache service. Try reconnecting.")
                 .into(),
         },
     }
@@ -1796,16 +1861,18 @@ fn sync_prewarm_to_ui(a: &AppWindow, p: &PrewarmStatus) {
         PrewarmPhase::Scanning => {
             a.set_prewarm_phase("scanning".into());
             a.set_prewarm_progress(0.0);
-            a.set_prewarm_title(format!("Scanning \"{}\"", p.folder).into());
-            a.set_prewarm_badge("Scanning".into());
+            a.set_prewarm_title(
+                tf("Scanning \"{folder}\"", &[("folder", p.folder.as_str())]).into(),
+            );
+            a.set_prewarm_badge(t("Scanning").into());
             a.set_prewarm_badge_kind("accent".into());
             let detail = if p.files_scanned > 0 {
-                format!(
-                    "{} files inspected — ranking highest-impact files for available cache capacity…",
-                    p.files_scanned
+                tf(
+                    "{count} files inspected — ranking highest-impact files for available cache capacity…",
+                    &[("count", &p.files_scanned.to_string())],
                 )
             } else {
-                "Inspecting folder contents and applying cache rules…".into()
+                t("Inspecting folder contents and applying cache rules…").into()
             };
             a.set_prewarm_detail(detail.into());
         }
@@ -1818,30 +1885,34 @@ fn sync_prewarm_to_ui(a: &AppWindow, p: &PrewarmStatus) {
             let pct = (ratio * 100.0).round() as u32;
             a.set_prewarm_phase("warming".into());
             a.set_prewarm_progress(ratio);
-            a.set_prewarm_title(format!("Pre-warming \"{}\"", p.folder).into());
+            a.set_prewarm_title(
+                tf("Pre-warming \"{folder}\"", &[("folder", p.folder.as_str())]).into(),
+            );
             a.set_prewarm_badge(format!("{pct}%").into());
             a.set_prewarm_badge_kind("accent".into());
-            let mut detail = format!(
-                "{} / {} warmed  ·  {} files selected",
-                fmt_mib(p.warmed_bytes),
-                fmt_mib(p.total_bytes),
-                p.files_selected
+            let mut detail = tf(
+                "{warmed} / {total} warmed  ·  {files} files selected",
+                &[
+                    ("warmed", &fmt_mib(p.warmed_bytes)),
+                    ("total", &fmt_mib(p.total_bytes)),
+                    ("files", &p.files_selected.to_string()),
+                ],
             );
             if p.replaced_bytes > 0 {
-                detail.push_str(&format!(
-                    "  ·  {} cold cache replaced",
-                    fmt_mib(p.replaced_bytes)
+                detail.push_str(&tf(
+                    "  ·  {size} of older cold cache replaced",
+                    &[("size", &fmt_mib(p.replaced_bytes))],
                 ));
             }
             if p.capped_by_capacity && p.files_skipped > 0 {
-                detail.push_str(&format!(
-                    "  ·  {} skipped to protect hot/pinned data",
-                    p.files_skipped
+                detail.push_str(&tf(
+                    "  ·  {files} skipped to protect hot/pinned data",
+                    &[("files", &p.files_skipped.to_string())],
                 ));
             } else if p.already_cached_bytes > 0 {
-                detail.push_str(&format!(
-                    "  ·  {} already cached",
-                    fmt_mib(p.already_cached_bytes)
+                detail.push_str(&tf(
+                    "  ·  {size} already cached",
+                    &[("size", &fmt_mib(p.already_cached_bytes))],
                 ));
             }
             a.set_prewarm_detail(detail.into());
@@ -1849,47 +1920,63 @@ fn sync_prewarm_to_ui(a: &AppWindow, p: &PrewarmStatus) {
         PrewarmPhase::Completed => {
             a.set_prewarm_phase("completed".into());
             a.set_prewarm_progress(1.0);
-            a.set_prewarm_title(format!("Finished pre-warming \"{}\"", p.folder).into());
+            a.set_prewarm_title(
+                tf(
+                    "Finished pre-warming \"{folder}\"",
+                    &[("folder", p.folder.as_str())],
+                )
+                .into(),
+            );
             if p.capped_by_capacity {
-                a.set_prewarm_badge("Smart-capped".into());
+                a.set_prewarm_badge(t("Smart-capped").into());
                 a.set_prewarm_badge_kind("caution".into());
             } else {
-                a.set_prewarm_badge("Completed".into());
+                a.set_prewarm_badge(t("Completed").into());
                 a.set_prewarm_badge_kind("success".into());
             }
             let detail = if p.warmed_bytes == 0 && p.already_cached_bytes > 0 {
-                format!(
-                    "All eligible files ({}) were already in the SSD cache. No disk reads were needed.",
-                    fmt_mib(p.already_cached_bytes)
+                tf(
+                    "All eligible files ({count}) were already in the SSD cache. No disk reads were needed.",
+                    &[("count", &fmt_mib(p.already_cached_bytes))],
                 )
             } else if p.warmed_bytes == 0 {
-                "No eligible files needed pre-warming (folder is empty or excluded by rules).".into()
+                t("No eligible files needed pre-warming (folder is empty or excluded by rules).").into()
             } else {
                 let mut parts = Vec::new();
                 if p.replaced_bytes > 0 {
-                    parts.push(format!("replaced {} of older cold cache", fmt_mib(p.replaced_bytes)));
+                    parts.push(tf(
+                        "replaced {size} of older cold cache",
+                        &[("size", &fmt_mib(p.replaced_bytes))],
+                    ));
                 }
                 if p.already_cached_bytes > 0 {
-                    parts.push(format!("{} already cached", fmt_mib(p.already_cached_bytes)));
+                    parts.push(tf(
+                        "{size} already cached",
+                        &[("size", &fmt_mib(p.already_cached_bytes))],
+                    ));
                 }
                 if p.capped_by_capacity && p.files_skipped > 0 {
-                    parts.push(format!(
-                        "{} larger or lower-priority files skipped to protect hot/pinned cache",
-                        p.files_skipped
+                    parts.push(tf(
+                        "{files} larger or lower-priority files skipped to protect hot/pinned cache",
+                        &[("files", &p.files_skipped.to_string())],
                     ));
                 }
                 if parts.is_empty() {
-                    format!(
-                        "Warmed {} across {} files into your SSD cache.",
-                        fmt_mib(p.warmed_bytes),
-                        p.files_selected
+                    tf(
+                        "Warmed {warmed} across {files} files into your SSD cache.",
+                        &[
+                            ("warmed", &fmt_mib(p.warmed_bytes)),
+                            ("files", &p.files_selected.to_string()),
+                        ],
                     )
                 } else {
-                    format!(
-                        "Warmed {} across {} files ({}).",
-                        fmt_mib(p.warmed_bytes),
-                        p.files_selected,
-                        parts.join("; ")
+                    tf(
+                        "Warmed {warmed} across {files} files ({details}).",
+                        &[
+                            ("warmed", &fmt_mib(p.warmed_bytes)),
+                            ("files", &p.files_selected.to_string()),
+                            ("details", &parts.join("; ")),
+                        ],
                     )
                 }
             };
@@ -1903,40 +1990,52 @@ fn sync_prewarm_to_ui(a: &AppWindow, p: &PrewarmStatus) {
             };
             a.set_prewarm_phase("cancelled".into());
             a.set_prewarm_progress(ratio);
-            a.set_prewarm_title(format!("Pre-warm cancelled for \"{}\"", p.folder).into());
-            a.set_prewarm_badge("Cancelled".into());
+            a.set_prewarm_title(
+                tf(
+                    "Pre-warm cancelled for \"{folder}\"",
+                    &[("folder", p.folder.as_str())],
+                )
+                .into(),
+            );
+            a.set_prewarm_badge(t("Cancelled").into());
             a.set_prewarm_badge_kind("caution".into());
             let detail = if p.warmed_bytes > 0 {
-                format!(
-                    "{} was warmed before cancelling and remains in your SSD cache.",
-                    fmt_mib(p.warmed_bytes)
+                tf(
+                    "{size} was warmed before cancelling and remains in your SSD cache.",
+                    &[("size", &fmt_mib(p.warmed_bytes))],
                 )
             } else {
-                "Stopped before any new data was cached.".into()
+                t("Stopped before any new data was cached.").into()
             };
             a.set_prewarm_detail(detail.into());
         }
         PrewarmPhase::CacheFull => {
             a.set_prewarm_phase("cache_full".into());
             a.set_prewarm_progress(0.0);
-            a.set_prewarm_title("Cache is full of protected data".into());
-            a.set_prewarm_badge("Protected".into());
+            a.set_prewarm_title(t("Cache is full of protected data").into());
+            a.set_prewarm_badge(t("Protected").into());
             a.set_prewarm_badge_kind("caution".into());
             a.set_prewarm_detail(
-                "All cache space is currently held by pinned folders or actively hot files, so nothing was evicted. Clear the cache or increase its size in Storage to make room."
+                t("All cache space is currently held by pinned folders or actively hot files, so nothing was evicted. Clear the cache or increase its size in Storage to make room.")
                     .into(),
             );
         }
         PrewarmPhase::Failed => {
             a.set_prewarm_phase("failed".into());
             a.set_prewarm_progress(0.0);
-            a.set_prewarm_title(format!("Pre-warm failed for \"{}\"", p.folder).into());
-            a.set_prewarm_badge("Failed".into());
+            a.set_prewarm_title(
+                tf(
+                    "Pre-warm failed for \"{folder}\"",
+                    &[("folder", p.folder.as_str())],
+                )
+                .into(),
+            );
+            a.set_prewarm_badge(t("Failed").into());
             a.set_prewarm_badge_kind("critical".into());
             a.set_prewarm_detail(
                 p.error
                     .clone()
-                    .unwrap_or_else(|| "An I/O error occurred while reading the folder.".into())
+                    .unwrap_or_else(|| t("An I/O error occurred while reading the folder.").into())
                     .into(),
             );
         }
@@ -1997,9 +2096,22 @@ fn init_wizard_defaults(
     if let Some(h) = best_hdd {
         let letters = h.drive_letters.join(", ");
         let lbl = if letters.is_empty() {
-            format!("Disk {} — {}", h.disk_number, h.model)
+            tf(
+                "Disk {number} — {model}",
+                &[
+                    ("number", &h.disk_number.to_string()),
+                    ("model", h.model.as_str()),
+                ],
+            )
         } else {
-            format!("Disk {} — {} ({})", h.disk_number, h.model, letters)
+            tf(
+                "Disk {number} — {model} ({letters})",
+                &[
+                    ("number", &h.disk_number.to_string()),
+                    ("model", h.model.as_str()),
+                    ("letters", &letters),
+                ],
+            )
         };
         a.set_selected_hdd_disk(h.disk_number as i32);
         a.set_selected_hdd_label(lbl.into());
@@ -2208,15 +2320,15 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                         status: format!(
                             "{}{}",
                             if d.is_system_or_boot {
-                                "System/Protected"
+                                t("System/Protected")
                             } else if d.is_virtual {
-                                if d.is_ssd { "Virtual SSD" } else { "Virtual HDD" }
+                                if d.is_ssd { t("Virtual SSD") } else { t("Virtual HDD") }
                             } else if d.is_ssd {
                                 "SSD"
                             } else {
                                 "HDD"
                             },
-                            if d.is_offline { " (Offline)" } else { "" }
+                            if d.is_offline { t(" (Offline)") } else { "" }
                         )
                         .into(),
                     })
@@ -2319,15 +2431,24 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
             // Active config summary
             if let Some(ref cfg) = setup.config {
                 let ssd_summary = match &cfg.cache_backend {
-                    CacheBackendKind::CacheFile { path } => format!("SSD Cache File ({path})"),
-                    CacheBackendKind::DedicatedPartition { disk_number, partition_number } => {
-                        format!("SSD Partition (Disk {disk_number} Part {partition_number})")
+                    CacheBackendKind::CacheFile { path } => {
+                        tf("SSD Cache File ({path})", &[("path", path.as_str())])
                     }
-                    CacheBackendKind::VirtualMemory => "Virtual SSD (In-Memory)".into(),
-                    CacheBackendKind::VirtualTempFile => "Virtual SSD (Temp File)".into(),
+                    CacheBackendKind::DedicatedPartition { disk_number, partition_number } => tf(
+                        "SSD Partition (Disk {disk_number} Part {partition_number})",
+                        &[
+                            ("disk_number", &disk_number.to_string()),
+                            ("partition_number", &partition_number.to_string()),
+                        ],
+                    ),
+                    CacheBackendKind::VirtualMemory => t("Virtual SSD (In-Memory)").into(),
+                    CacheBackendKind::VirtualTempFile => t("Virtual SSD (Temp File)").into(),
                 };
                 let hdd_summary = if cfg.target_hdd_label.is_empty() {
-                    format!("Disk {}", cfg.target_hdd_disk)
+                    tf(
+                        "Disk {number}",
+                        &[("number", &cfg.target_hdd_disk.to_string())],
+                    )
                 } else {
                     cfg.target_hdd_label.clone()
                 };
@@ -2335,7 +2456,11 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 a.set_hdd_summary(hdd_summary.clone().into());
                 a.set_active_topology(format!("{ssd_summary}\n-> {hdd_summary}").into());
                 a.set_active_backend_detail(
-                    format!("Allocated size: {} GB", cfg.cache_size_gb.max(1)).into(),
+                    tf(
+                        "Allocated size: {gb} GB",
+                        &[("gb", &cfg.cache_size_gb.max(1).to_string())],
+                    )
+                    .into(),
                 );
                 let is_part =
                     matches!(cfg.cache_backend, CacheBackendKind::DedicatedPartition { .. });
@@ -2370,14 +2495,20 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 a.set_is_write_back(t.cache_mode == CacheMode::WriteBack);
                 a.set_cache_mode_label(
                     match t.cache_mode {
-                        CacheMode::WriteThrough => "Write-Through",
-                        CacheMode::WriteBack => "Write-Back",
+                        CacheMode::WriteThrough => crate::i18n::t("Write-Through"),
+                        CacheMode::WriteBack => crate::i18n::t("Write-Back"),
                     }
                     .into(),
                 );
                 a.set_iscsi_endpoint(
-                    format!("{} ({} active)", t.iscsi_endpoint, t.iscsi_connected_sessions)
-                        .into(),
+                    tf(
+                        "{endpoint} ({sessions} active)",
+                        &[
+                            ("endpoint", t.iscsi_endpoint.as_str()),
+                            ("sessions", &t.iscsi_connected_sessions.to_string()),
+                        ],
+                    )
+                    .into(),
                 );
                 a.set_uptime_text(fmt_uptime(t.uptime_secs).into());
                 a.set_hit_rate_pct(t.hit_rate_pct as f32);
@@ -2397,18 +2528,22 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 };
                 a.set_cache_usage_ratio(ratio);
                 a.set_io_ssd_text(
-                    format!(
-                        "Read: {}  |  Written (Wear): {}",
-                        fmt_mib(t.bytes_read_from_ssd),
-                        fmt_mib(t.bytes_written_to_ssd)
+                    tf(
+                        "Read: {read}  |  Written (Wear): {written}",
+                        &[
+                            ("read", &fmt_mib(t.bytes_read_from_ssd)),
+                            ("written", &fmt_mib(t.bytes_written_to_ssd)),
+                        ],
                     )
                     .into(),
                 );
                 a.set_io_hdd_text(
-                    format!(
-                        "Read: {}  |  Written: {}",
-                        fmt_mib(t.bytes_read_from_hdd),
-                        fmt_mib(t.bytes_written_to_hdd)
+                    tf(
+                        "Read: {read}  |  Written: {written}",
+                        &[
+                            ("read", &fmt_mib(t.bytes_read_from_hdd)),
+                            ("written", &fmt_mib(t.bytes_written_to_hdd)),
+                        ],
                     )
                     .into(),
                 );
@@ -2419,9 +2554,12 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     a.set_latency_speedup_text(speedup.into());
                 }
                 a.set_latency_text(
-                    format!(
-                        "HDD EWMA: {} us  |  SSD EWMA: {} us",
-                        t.hdd_latency_ewma_us, t.ssd_latency_ewma_us
+                    tf(
+                        "HDD EWMA: {hdd} us  |  SSD EWMA: {ssd} us",
+                        &[
+                            ("hdd", &t.hdd_latency_ewma_us.to_string()),
+                            ("ssd", &t.ssd_latency_ewma_us.to_string()),
+                        ],
                     )
                     .into(),
                 );
@@ -2436,9 +2574,15 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 );
                 a.set_journal_ratio((t.journal_fill_pct / 100.0) as f32);
                 a.set_counters_text(
-                    format!(
-                        "Hits: {}  |  Misses: {}  |  Dirty Hits: {}  |  Evictions: {}  |  Bypasses: {}",
-                        t.read_hits, t.read_misses, t.dirty_hits, t.evictions, t.sequential_bypasses
+                    tf(
+                        "Hits: {hits}  |  Misses: {misses}  |  Dirty Hits: {dirty}  |  Evictions: {evictions}  |  Bypasses: {bypasses}",
+                        &[
+                            ("hits", &t.read_hits.to_string()),
+                            ("misses", &t.read_misses.to_string()),
+                            ("dirty", &t.dirty_hits.to_string()),
+                            ("evictions", &t.evictions.to_string()),
+                            ("bypasses", &t.sequential_bypasses.to_string()),
+                        ],
                     )
                     .into(),
                 );
@@ -2591,7 +2735,7 @@ fn apply_release_notes_data_to_ui(a: &AppWindow, data: &updater::state::ReleaseN
         || clean_title.eq_ignore_ascii_case(&format!("OpenWinCache v{}", data.version));
     a.set_release_notes_title(
         if redundant {
-            "What's new in OpenWinCache".into()
+            t("What's new in OpenWinCache").into()
         } else {
             clean_title.into()
         },
@@ -2616,7 +2760,7 @@ fn open_current_release_notes_modal(
             let sim = updater::simulated_update(&cur);
             Some(updater::state::ReleaseNotesData {
                 version: cur.to_string(),
-                title: "What's new in OpenWinCache".into(),
+                title: t("What's new in OpenWinCache").into(),
                 published_at: sim.published_at,
                 body: sim.body.replace(&sim.version.to_string(), &cur.to_string()),
                 html_url: updater::release_tag_url(&cur),
@@ -2644,7 +2788,7 @@ fn open_current_release_notes_modal(
     }
 
     a.set_release_notes_version(format!("v{current}").into());
-    a.set_release_notes_title("What's new in OpenWinCache".into());
+    a.set_release_notes_title(t("What's new in OpenWinCache").into());
     a.set_release_notes_date("".into());
     a.set_release_notes_is_prerelease(current.is_prerelease());
     a.set_release_notes_blocks(ModelRc::from(Rc::new(VecModel::<ReleaseNoteBlock>::default())));
@@ -2867,7 +3011,7 @@ fn spawn_launch_installer(
                         set_status(
                             &a,
                             "info",
-                            "Setup prompt was cancelled. Select Install now whenever you're ready.",
+                            t("Setup prompt was cancelled. Select Install now whenever you're ready."),
                         );
                     }
                     Err(e) => {
@@ -2897,7 +3041,7 @@ fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWi
     if let Some(a) = weak.upgrade() {
         a.set_update_phase("downloading".into());
         a.set_download_progress(0.0);
-        a.set_download_detail("Connecting to GitHub…".into());
+        a.set_download_detail(t("Connecting to GitHub…").into());
         a.set_update_error("".into());
     }
 
@@ -2923,7 +3067,10 @@ fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWi
                         pct
                     )
                 } else {
-                    format!("Downloaded {}…", updater::fmt_download_size(downloaded))
+                    tf(
+                        "Downloaded {size}…",
+                        &[("size", &updater::fmt_download_size(downloaded))],
+                    )
                 };
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {

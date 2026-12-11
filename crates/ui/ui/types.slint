@@ -1,4 +1,19 @@
+import { ComboBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+
+// Display-language dropdown shared by Updates → Preferences and the setup wizard.
+// Index: 0 = automatic (follows Windows), 1 = English, 2 = Português (Brasil).
+// Bind `language-index` two-way so every picker shows the current choice.
+export component LanguagePicker inherits ComboBox {
+    in-out property <int> language-index: 0;
+    callback language-changed(int);
+
+    // Language names stay in their own language so anyone can find theirs; only
+    // "Automatic" is translated.
+    model: [@tr("Automatic (system language)"), "English", "Português (Brasil)"];
+    current-index <=> root.language-index;
+    selected(_) => { root.language-changed(self.current-index); }
+}
 
 // ════════════════════════════════════════════════════════════════════
 //  Data rows shared with Rust (keep field names stable)
@@ -700,9 +715,9 @@ export component AppLogo inherits Rectangle {
 
 // SSD → HDD flow illustration (used on Home and in the wizard summary).
 export component StorageFlow inherits Rectangle {
-    in property <string> ssd-title: "SSD cache";
+    in property <string> ssd-title: @tr("SSD cache");
     in property <string> ssd-detail: "";
-    in property <string> hdd-title: "Hard drive";
+    in property <string> hdd-title: @tr("Hard drive");
     in property <string> hdd-detail: "";
     in property <string> link-label: "";
     in property <bool> active: false;

@@ -1,6 +1,8 @@
 //! Parses GitHub Flavored Markdown release notes into clean structured blocks for Slint UI
 //! rendering (headings, bullet points with bold lead-ins, GitHub callouts, code blocks, paragraphs).
 
+use crate::i18n::{t, tf};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoteBlockKind {
     Heading,
@@ -289,7 +291,14 @@ pub fn format_release_date(iso: &str) -> String {
         12 => "December",
         _ => return String::new(),
     };
-    format!("{month_name} {day}, {y}")
+    tf(
+        "{month} {day}, {year}",
+        &[
+            ("month", t(month_name)),
+            ("day", &day.to_string()),
+            ("year", y),
+        ],
+    )
 }
 
 #[cfg(test)]

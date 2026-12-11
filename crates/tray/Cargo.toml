@@ -11,6 +11,8 @@ path = "src/main.rs"
 # Deliberately tiny: raw Win32 (one hidden window + one poll thread), no GUI framework.
 [dependencies]
 openwincache-protocol.workspace = true
+serde_json.workspace = true
+sys-locale = "0.3"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

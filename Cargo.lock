@@ -3140,6 +3140,8 @@ name = "openwincache-tray"
 version = "0.7.0"
 dependencies = [
  "openwincache-protocol",
+ "serde_json",
+ "sys-locale",
  "windows 0.58.0",
 ]
 
@@ -3154,6 +3156,7 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-build",
+ "sys-locale",
  "tempfile",
  "windows 0.58.0",
 ]

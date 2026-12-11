@@ -1,6 +1,7 @@
 //! Native Windows Explorer folder picker built on the Common Item Dialog (`IFileOpenDialog`).
 //! Runs on a dedicated COM STA thread so the Slint event loop stays responsive while modal.
 
+use crate::i18n::t;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CACHE_FILENAME: &str = "cache.owc";
@@ -135,7 +136,7 @@ pub fn pick_folder(
     let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let _ = unsafe { dialog.SetTitle(PCWSTR(title_wide.as_ptr())) };
 
-    let ok_wide: Vec<u16> = "Select folder".encode_utf16().chain(std::iter::once(0)).collect();
+    let ok_wide: Vec<u16> = t("Select folder").encode_utf16().chain(std::iter::once(0)).collect();
     let _ = unsafe { dialog.SetOkButtonLabel(PCWSTR(ok_wide.as_ptr())) };
 
     if let Some(dir) = resolve_initial_dir(initial_hint) {

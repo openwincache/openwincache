@@ -11,8 +11,10 @@
 //! CLI (used by the installer): `--set-autostart on|off`, `--quit`.
 
 mod autostart;
+mod i18n;
 mod icons;
 
+use i18n::{t, tf};
 use openwincache_protocol::svcctl::{self, ServiceState, SERVICE_NAME};
 use openwincache_protocol::{
     instance, pipe, CacheMode, IpcRequest, IpcResponse, SetupState, TelemetrySnapshot,
@@ -93,7 +95,7 @@ impl Status {
         Status {
             health: Health::Attention,
             service: ServiceState::Other(0),
-            headline: "Checking OpenWinCache…".into(),
+            headline: t("Checking OpenWinCache…").into(),
             detail: String::new(),
         }
     }
@@ -204,23 +206,34 @@ fn running_status(setup: &SetupState, tel: Option<&TelemetrySnapshot>) -> Status
         .map(|c| c.target_drive_letters.join(", "))
         .filter(|s| !s.is_empty());
     let headline = match drives {
-        Some(d) => format!("OpenWinCache: caching {d}"),
-        None => "OpenWinCache: caching active".into(),
+        Some(d) => tf("OpenWinCache: caching {drives}", &[("drives", &d)]),
+        None => t("OpenWinCache: caching active").into(),
     };
     let detail = match tel {
-        Some(t) => {
+        Some(tel) => {
             LAST_DIRTY_BYTES.store(
-                if t.cache_mode == CacheMode::WriteBack { t.dirty_bytes } else { 0 },
+                if tel.cache_mode == CacheMode::WriteBack { tel.dirty_bytes } else { 0 },
                 Ordering::Relaxed,
             );
-            let mode = match t.cache_mode {
-                CacheMode::WriteBack => "Write-back",
-                CacheMode::WriteThrough => "Write-through",
+            let mode = match tel.cache_mode {
+                CacheMode::WriteBack => t("Write-back"),
+                CacheMode::WriteThrough => t("Write-through"),
             };
-            if t.cache_mode == CacheMode::WriteBack && t.dirty_bytes > 0 {
-                format!("{mode} · {:.0}% hits · {} pending", t.hit_rate_pct, fmt_bytes(t.dirty_bytes))
+            let rate = format!("{:.0}", tel.hit_rate_pct);
+            if tel.cache_mode == CacheMode::WriteBack && tel.dirty_bytes > 0 {
+                tf(
+                    "{mode} · {rate}% hits · {pending} pending",
+                    &[
+                        ("mode", mode),
+                        ("rate", &rate),
+                        ("pending", &fmt_bytes(tel.dirty_bytes)),
+                    ],
+                )
             } else {
-                format!("{mode} · {:.0}% hits", t.hit_rate_pct)
+                tf(
+                    "{mode} · {rate}% hits",
+                    &[("mode", mode), ("rate", &rate)],
+                )
             }
         }
         None => String::new(),
@@ -241,25 +254,28 @@ fn poll_status() -> Status {
     };
     match service {
         ServiceState::NotInstalled => {
-            st(Health::Stopped, "OpenWinCache service is not installed", "Reinstall OpenWinCache to enable caching")
+            st(Health::Stopped, t("OpenWinCache service is not installed"), t("Reinstall OpenWinCache to enable caching"))
         }
         ServiceState::Stopped => {
-            st(Health::Stopped, "OpenWinCache is not running", "Open OpenWinCache to start caching")
+            st(Health::Stopped, t("OpenWinCache is not running"), t("Open OpenWinCache to start caching"))
         }
-        ServiceState::StartPending => st(Health::Attention, "OpenWinCache is starting…", ""),
+        ServiceState::StartPending => st(Health::Attention, t("OpenWinCache is starting…"), ""),
         ServiceState::StopPending => {
             let dirty = LAST_DIRTY_BYTES.load(Ordering::Relaxed);
             if dirty > 0 {
                 st(
                     Health::Attention,
-                    "OpenWinCache is stopping…",
-                    &format!("Saving {} of pending writes and disconnecting", fmt_bytes(dirty)),
+                    t("OpenWinCache is stopping…"),
+                    &tf(
+                        "Saving {size} of pending writes and disconnecting",
+                        &[("size", &fmt_bytes(dirty))],
+                    ),
                 )
             } else {
                 st(
                     Health::Attention,
-                    "OpenWinCache is stopping…",
-                    "Saving cache metadata and disconnecting",
+                    t("OpenWinCache is stopping…"),
+                    t("Saving cache metadata and disconnecting"),
                 )
             }
         }
@@ -278,19 +294,19 @@ fn poll_status() -> Status {
                 }
                 Ok(IpcResponse::SetupState(setup)) if setup.starting => st(
                     Health::Attention,
-                    "OpenWinCache is starting…",
-                    "Waiting for your drives to be ready",
+                    t("OpenWinCache is starting…"),
+                    t("Waiting for your drives to be ready"),
                 ),
                 Ok(IpcResponse::SetupState(setup)) if !setup.configured => {
-                    st(Health::Attention, "OpenWinCache is not set up yet", "Click to choose a drive to speed up")
+                    st(Health::Attention, t("OpenWinCache is not set up yet"), t("Click to choose a drive to speed up"))
                 }
                 Ok(IpcResponse::SetupState(_)) => {
-                    st(Health::Error, "OpenWinCache: caching is paused", "Click to see what went wrong")
+                    st(Health::Error, t("OpenWinCache: caching is paused"), t("Click to see what went wrong"))
                 }
                 _ if service == ServiceState::Running => {
-                    st(Health::Attention, "OpenWinCache is starting…", "")
+                    st(Health::Attention, t("OpenWinCache is starting…"), "")
                 }
-                _ => st(Health::Error, "Can't reach the OpenWinCache service", ""),
+                _ => st(Health::Error, t("Can't reach the OpenWinCache service"), ""),
             }
         }
     }
@@ -316,8 +332,8 @@ fn spawn_poller() {
                 if down_polls == 3 {
                     was_active = false;
                     *SHARED.balloon.lock().unwrap() = Some(Balloon {
-                        title: "OpenWinCache stopped caching".into(),
-                        text: "The OpenWinCache service stopped unexpectedly. Open OpenWinCache to start it again."
+                        title: t("OpenWinCache stopped caching").into(),
+                        text: t("The OpenWinCache service stopped unexpectedly. Open OpenWinCache to start it again.")
                             .into(),
                         warning: true,
                     });
@@ -363,9 +379,12 @@ fn tooltip_text(st: &Status) -> String {
     if BUSY.load(Ordering::SeqCst) && STOPPING_BY_US.load(Ordering::SeqCst) {
         let dirty = LAST_DIRTY_BYTES.load(Ordering::Relaxed);
         return if dirty > 0 {
-            format!("OpenWinCache: stopping…\nSaving {} of pending writes", fmt_bytes(dirty))
+            tf(
+                "OpenWinCache: stopping…\nSaving {size} of pending writes",
+                &[("size", &fmt_bytes(dirty))],
+            )
         } else {
-            "OpenWinCache: stopping…\nDisconnecting cache".into()
+            t("OpenWinCache: stopping…\nDisconnecting cache").into()
         };
     }
     if st.headline.is_empty() {
@@ -441,7 +460,10 @@ fn open_ui(hwnd: HWND) {
     if let Err(e) = std::process::Command::new(&exe).spawn() {
         message_box(
             hwnd,
-            &format!("Couldn't open OpenWinCache ({}): {e}", exe.display()),
+            &tf(
+                "Couldn't open OpenWinCache ({path}): {error}",
+                &[("path", &exe.display().to_string()), ("error", &e.to_string())],
+            ),
             MB_OK | MB_ICONERROR,
         );
     }
@@ -466,9 +488,14 @@ fn run_elevated_cli(args: &str, timeout: Duration) -> Result<(), String> {
     match unsafe { ShellExecuteExW(&mut sei) } {
         Ok(()) => {}
         Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => {
-            return Err("Administrator permission was not granted.".into())
+            return Err(t("Administrator permission was not granted.").into())
         }
-        Err(e) => return Err(format!("Couldn't run {}: {e}", exe.display())),
+        Err(e) => {
+            return Err(tf(
+                "Couldn't run {path}: {error}",
+                &[("path", &exe.display().to_string()), ("error", &e.to_string())],
+            ))
+        }
     }
     if sei.hProcess.is_invalid() {
         return Ok(());
@@ -485,7 +512,7 @@ fn run_elevated_cli(args: &str, timeout: Duration) -> Result<(), String> {
     }
     match code {
         0 | 2 => Ok(()), // 2 = still finishing (timeout); the service completes on its own
-        _ => Err("The OpenWinCache service could not be changed. See %ProgramData%\\OpenWinCache\\logs.".into()),
+        _ => Err(t("The OpenWinCache service could not be changed. See %ProgramData%\\OpenWinCache\\logs.").into()),
     }
 }
 
@@ -498,7 +525,10 @@ fn stop_service() -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             run_elevated_cli("service stop --timeout 180", TIMEOUT + Duration::from_secs(10))
         }
-        Err(e) => Err(format!("Couldn't stop the OpenWinCache service: {e}")),
+        Err(e) => Err(tf(
+            "Couldn't stop the OpenWinCache service: {error}",
+            &[("error", &e.to_string())],
+        )),
     }
 }
 
@@ -508,7 +538,10 @@ fn start_service() -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             run_elevated_cli("service start --timeout 60", Duration::from_secs(70))
         }
-        Err(e) => Err(format!("Couldn't start the OpenWinCache service: {e}")),
+        Err(e) => Err(tf(
+            "Couldn't start the OpenWinCache service: {error}",
+            &[("error", &e.to_string())],
+        )),
     }
 }
 
@@ -532,9 +565,7 @@ fn exit_openwincache(hwnd: HWND) {
     if service_active
         && !message_box(
             hwnd,
-            "Exit OpenWinCache?\n\nCaching stops and any pending writes are saved to your hard drive first. \
-             Your drive keeps working normally, just without the SSD cache.\n\n\
-             Open OpenWinCache again any time to resume caching.",
+            t("Exit OpenWinCache?\n\nCaching stops and any pending writes are saved to your hard drive first. Your drive keeps working normally, just without the SSD cache.\n\nOpen OpenWinCache again any time to resume caching."),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1,
         )
     {
@@ -575,15 +606,19 @@ fn show_menu(hwnd: HWND) {
         let header = wide(if st.headline.is_empty() { "OpenWinCache" } else { &st.headline });
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(header.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Open OpenWinCache"));
+        let open_item = wide(t("Open OpenWinCache"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, PCWSTR(open_item.as_ptr()));
         if st.service == ServiceState::Stopped {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_START, w!("Start caching"));
+            let start_item = wide(t("Start caching"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_START, PCWSTR(start_item.as_ptr()));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let flags = if autostart_on { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(menu, flags, CMD_AUTOSTART, w!("Start with Windows"));
+        let autostart_item = wide(t("Start with Windows"));
+        let _ = AppendMenuW(menu, flags, CMD_AUTOSTART, PCWSTR(autostart_item.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit OpenWinCache"));
+        let exit_item = wide(t("Exit OpenWinCache"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit_item.as_ptr()));
         let _ = SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
 
         let mut pt = POINT::default();
@@ -608,7 +643,14 @@ fn show_menu(hwnd: HWND) {
             CMD_START => spawn_action(ACTION_START, start_service),
             CMD_AUTOSTART => {
                 if let Err(e) = autostart::set_enabled(!autostart_on) {
-                    message_box(hwnd, &format!("Couldn't change the startup setting: {e}"), MB_OK | MB_ICONERROR);
+                    message_box(
+                        hwnd,
+                        &tf(
+                            "Couldn't change the startup setting: {error}",
+                            &[("error", &e.to_string())],
+                        ),
+                        MB_OK | MB_ICONERROR,
+                    );
                 }
             }
             CMD_EXIT => exit_openwincache(hwnd),

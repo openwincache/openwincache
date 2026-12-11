@@ -4,8 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    let config = slint_build::CompilerConfiguration::new().with_style("fluent".into());
+    let config = slint_build::CompilerConfiguration::new()
+        .with_style("fluent".into())
+        .with_bundled_translations("locales")
+        .with_default_translation_context(slint_build::DefaultTranslationContext::None);
     slint_build::compile_with_config("ui/app.slint", config).unwrap();
+    println!("cargo:rerun-if-changed=locales");
 
     println!("cargo:rerun-if-changed=assets/openwincache.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
