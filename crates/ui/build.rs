@@ -19,7 +19,7 @@ fn main() {
         .ok()
         .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.7.0".into()));
+        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.7.1".into()));
     println!("cargo:rustc-env=OPENWINCACHE_APP_VERSION={app_version}");
 
     embed_release_notes(&app_version);

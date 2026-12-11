@@ -38,7 +38,7 @@ fn embed_windows_resources() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.7.0".into());
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.7.1".into());
     let mut nums = ver
         .split(['.', '-'])
         .filter_map(|p| p.parse::<u16>().ok())
