@@ -18,10 +18,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Build debug service + UI and launch the desktop UI starting at the Welcome screen
+    /// Build debug service + UI and run them against a virtual sandbox (no real disks, no Windows Service)
     Dev {
-        /// Pre-start the virtual sandbox service and skip the Welcome screen
-        #[arg(long)]
+        /// Deprecated no-op: `cargo dev` always uses the virtual sandbox now. Kept so old commands still parse.
+        #[arg(long, hide = true)]
         auto_sandbox: bool,
         #[arg(long, default_value_t = 64)]
         hdd_mb: u64,
@@ -35,7 +35,7 @@ enum Cmd {
         write_back: bool,
         #[arg(long)]
         software_renderer: bool,
-        /// Skip both the Welcome screen and Setup Wizard, auto-starting with default sandbox config
+        /// Skip the Setup Wizard, auto-starting with the default sandbox config
         #[arg(long)]
         skip_setup: bool,
     },
@@ -320,7 +320,7 @@ fn main() -> Result<()> {
 
     match cli.cmd {
         Cmd::Dev {
-            auto_sandbox,
+            auto_sandbox: _,
             hdd_mb,
             cache_mb,
             hdd_latency_ms,
@@ -335,33 +335,28 @@ fn main() -> Result<()> {
             let ui_exe = bin_path(&root, false, "openwincache-ui");
             let pipe_name = SANDBOX_PIPE_NAME;
 
-            if auto_sandbox || skip_setup {
-                println!(
-                    "==> Starting virtual sandbox service (HDD={hdd_mb}MiB @ {hdd_latency_ms}ms, Cache={cache_mb}MiB, Port={port}, wizard={})...",
-                    !skip_setup
-                );
-                let mut svc = SandboxGuard::spawn(
-                    &svc_exe,
-                    pipe_name,
-                    hdd_mb,
-                    cache_mb,
-                    hdd_latency_ms,
-                    port,
-                    write_back,
-                    false,
-                    !skip_setup,
-                )?;
-                println!("==> Launching desktop UI (closing the window shuts down the sandbox cleanly)...");
-                launch_ui_and_wait(&ui_exe, true, software_renderer, &stop)?;
-                svc.shutdown();
-            } else {
-                println!("==> Launching desktop UI at the Welcome screen (closing the window cleans up any UI-started sandbox)...");
-                launch_ui_and_wait(&ui_exe, false, software_renderer, &stop)?;
-                if stop.load(Ordering::SeqCst) {
-                    // If interrupted via Ctrl+C, ensure any UI-launched sandbox exits cleanly too.
-                    let _ = pipe::request(pipe_name, &IpcRequest::Shutdown, Duration::from_secs(2));
-                }
-            }
+            // Dev always runs against the virtual sandbox. Launching the UI without `--sandbox`
+            // puts it in production mode, where it looks for (and tries to start) the installed
+            // Windows Service — never what a dev session wants.
+            println!(
+                "==> Starting virtual sandbox service (HDD={hdd_mb}MiB @ {hdd_latency_ms}ms, Cache={cache_mb}MiB, Port={port}, wizard={})...",
+                !skip_setup
+            );
+            let mut svc = SandboxGuard::spawn(
+                &svc_exe,
+                pipe_name,
+                hdd_mb,
+                cache_mb,
+                hdd_latency_ms,
+                port,
+                write_back,
+                false,
+                !skip_setup,
+            )?;
+            println!("==> Launching desktop UI (closing the window shuts down the sandbox cleanly)...");
+            let ui_result = launch_ui_and_wait(&ui_exe, true, software_renderer, &stop);
+            svc.shutdown();
+            ui_result?;
             println!("==> Dev session closed cleanly.");
         }
         Cmd::App {
