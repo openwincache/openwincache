@@ -218,8 +218,6 @@ T.update({
     "Disk {number} — {model}": "Disco {number} — {model}",
     "Disk {number} — {model} ({letters})": "Disco {number} — {model} ({letters})",
     "Downloaded {size}…": "Baixado {size}…",
-    "Exclude Dir": "Excluir pasta",
-    "Exclude Ext": "Excluir ext.",
     "Failed": "Falhou",
     "Finished pre-warming \"{folder}\"": "Pré-aquecimento concluído para \"{folder}\"",
     "Flushing pending writes and stopping caching…": "Gravando as escritas pendentes e parando o cache…",
@@ -233,7 +231,6 @@ T.update({
     "OpenWinCache is finishing a restart…": "O OpenWinCache está concluindo uma reinicialização…",
     "OpenWinCache needs administrator permission to start its service.":
         "O OpenWinCache precisa de permissão de administrador para iniciar seu serviço.",
-    "Pin Dir": "Fixar pasta",
     "Pre-warm cancelled for \"{folder}\"": "Pré-aquecimento cancelado para \"{folder}\"",
     "Pre-warm failed for \"{folder}\"": "Falha no pré-aquecimento de \"{folder}\"",
     "Pre-warming \"{folder}\"": "Pré-aquecendo \"{folder}\"",

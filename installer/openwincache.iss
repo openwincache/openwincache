@@ -1,4 +1,4 @@
-; OpenWinCache Windows Setup Script (Inno Setup 6)
+﻿; OpenWinCache Windows Setup Script (Inno Setup 6)
 ; Build via: cargo installer  (or: ISCC.exe /DAppVersion=0.2.0-alpha.1 installer\openwincache.iss)
 ;
 ; Upgrade / uninstall never blocks the wizard: every wait happens inside a single Exec() of
@@ -42,6 +42,9 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 DisableProgramGroupPage=yes
+; Pick the language from the Windows display language; only ask when it matches none of
+; [Languages], so English and Portuguese users (and in-app updates) see no extra prompt.
+ShowLanguageDialog=auto
 ; Our own PrepareToInstall closes the UI/tray and stops the service before Restart Manager runs.
 ; "force" keeps Restart Manager from waiting on (and freezing behind) an app that ignores the
 ; polite close request; the service itself is never in this list.
@@ -235,7 +238,7 @@ begin
       Result := ExpandConstant('{cm:StopTimedOut}')
     else if Code <> 0 then
       Result := ExpandConstant('{cm:StopFailed,' + IntToStr(Code) + ',' +
-                ExpandConstant('{commonappdata}\OpenWinCache\logs') + '.' + '}');
+                ExpandConstant('{commonappdata}\OpenWinCache\logs') + '}');
   finally
     BusyPage.Hide;
   end;

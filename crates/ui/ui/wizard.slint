@@ -1,7 +1,7 @@
 import { Button, LineEdit, ScrollView, Slider, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
-    AppLogo, Card, CapacityBar, DiskRow, Divider, HyperlinkButton, Icon, InfoBar, LineSlot,
+    AppLogo, Card, CapacityBar, DiskRow, Divider, HyperlinkButton, Icon, InfoBar, LanguagePicker, LineSlot,
     OptionCard, PartitionRow, SectionHeader, SettingsCard, StorageFlow, Tag, VolumeRow
 } from "types.slint";
 import { Fmt, Page } from "dashboard.slint";
@@ -216,6 +216,8 @@ export component SetupWizard inherits Rectangle {
     in property <bool> folder-picker-open: false;
     in property <bool> needs-admin: false;
     in property <bool> elevating: false;
+    // Display language picker: 0 = automatic, 1 = English, 2 = pt-BR.
+    in-out property <int> language-index: 0;
 
     in property <[VolumeRow]> volumes: [];
     in property <[PartitionRow]> partitions: [];
@@ -229,6 +231,7 @@ export component SetupWizard inherits Rectangle {
     callback apply-setup();
     callback cancel-wizard();
     callback restart-as-admin();
+    callback set-language(int);
 
     property <bool> step1-valid: root.cache-method == 0
         ? (root.cache-file-path != "" && root.wizard-max-cache-gb >= 1)
@@ -330,6 +333,23 @@ export component SetupWizard inherits Rectangle {
                 }
 
                 Rectangle { vertical-stretch: 1; }
+
+                // Display language, so people who don't read English can switch before setup.
+                VerticalLayout {
+                    padding-left: Theme.card-pad - 4px;
+                    padding-right: Theme.card-pad - 4px;
+                    padding-bottom: 8px;
+                    spacing: 6px;
+                    Text {
+                        text: @tr("Language");
+                        font-size: Theme.type-caption;
+                        color: Theme.text-secondary;
+                    }
+                    LanguagePicker {
+                        language-index <=> root.language-index;
+                        language-changed(i) => { root.set-language(i); }
+                    }
+                }
 
                 if root.wizard-can-cancel : HorizontalLayout {
                     padding-left: Theme.card-pad - 4px;

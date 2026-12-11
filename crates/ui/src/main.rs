@@ -2604,9 +2604,9 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 .into_iter()
                 .map(|r| {
                     let (kind, target) = match r.kind {
-                        CacheRuleKind::ExcludeExtension(e) => (t("Exclude Ext"), e),
-                        CacheRuleKind::ExcludeFolder(p) => (t("Exclude Dir"), p),
-                        CacheRuleKind::PinFolder(p) => (t("Pin Dir"), p),
+                        CacheRuleKind::ExcludeExtension(e) => ("Exclude Ext", e),
+                        CacheRuleKind::ExcludeFolder(p) => ("Exclude Dir", p),
+                        CacheRuleKind::PinFolder(p) => ("Pin Dir", p),
                     };
                     RuleRow {
                         id: r.id as i32,

@@ -225,6 +225,7 @@ export component AppWindow inherits Window {
         mode-badge: root.mode-badge;
         wizard-step <=> root.wizard-step;
         wizard-can-cancel: root.wizard-can-cancel;
+        language-index <=> root.language-index;
         cache-method <=> root.cache-method;
         selected-volume-letter <=> root.selected-volume-letter;
         cache-file-path <=> root.cache-file-path;
@@ -256,6 +257,7 @@ export component AppWindow inherits Window {
         apply-setup => { root.apply-setup(); }
         cancel-wizard => { root.cancel-wizard(); }
         restart-as-admin => { root.restart-as-admin(); }
+        set-language(i) => { root.set-language(i); }
     }
 
     // 3. Main window — Windows 11 Settings-style NavigationView

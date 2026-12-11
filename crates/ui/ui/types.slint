@@ -1,4 +1,19 @@
+import { ComboBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+
+// Display-language dropdown shared by Updates → Preferences and the setup wizard.
+// Index: 0 = automatic (follows Windows), 1 = English, 2 = Português (Brasil).
+// Bind `language-index` two-way so every picker shows the current choice.
+export component LanguagePicker inherits ComboBox {
+    in-out property <int> language-index: 0;
+    callback language-changed(int);
+
+    // Language names stay in their own language so anyone can find theirs; only
+    // "Automatic" is translated.
+    model: [@tr("Automatic (system language)"), "English", "Português (Brasil)"];
+    current-index <=> root.language-index;
+    selected(_) => { root.language-changed(self.current-index); }
+}
 
 // ════════════════════════════════════════════════════════════════════
 //  Data rows shared with Rust (keep field names stable)

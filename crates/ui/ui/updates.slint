@@ -1,7 +1,7 @@
-import { Button, ComboBox, ScrollView, Spinner, Switch } from "std-widgets.slint";
+import { Button, ScrollView, Spinner, Switch } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
-    AppLogo, Card, Divider, FluentProgressBar, HyperlinkButton, Icon, InfoBar, OptionCard,
+    AppLogo, Card, Divider, FluentProgressBar, HyperlinkButton, Icon, InfoBar, LanguagePicker, OptionCard,
     ReleaseNoteBlock, SectionHeader, SettingsCard, StatusGlyph, SubtleIconButton, Tag
 } from "types.slint";
 import { Page } from "dashboard.slint";
@@ -119,12 +119,6 @@ export component UpdatesPage inherits Page {
     in-out property <bool> auto-check-updates: true;
     // Display language picker: 0 = automatic, 1 = English, 2 = pt-BR.
     in-out property <int> language-index: 0;
-    // Language names stay in their own language; only "Automatic" is translated.
-    property <[string]> languages: [
-        @tr("Automatic (system language)"),
-        "English",
-        "Português (Brasil)",
-    ];
 
     // idle | checking | up-to-date | available | downloading | verifying | ready | launching | error
     in property <string> update-phase: "idle";
@@ -470,15 +464,10 @@ export component UpdatesPage inherits Page {
         icon: @image-url("icons/swap.svg");
         title: @tr("Display language");
         description: @tr("Choose the language OpenWinCache uses. Automatic follows Windows.");
-        ComboBox {
+        LanguagePicker {
             width: 230px;
-            model: root.languages;
-            current-index: root.language-index;
-            // The ComboBox reports the chosen text, so map the two explicit names back to
-            // their index; anything else is the (translated) automatic entry.
-            selected(text) => {
-                root.set-language(text == "English" ? 1 : (text == "Português (Brasil)" ? 2 : 0));
-            }
+            language-index <=> root.language-index;
+            language-changed(i) => { root.set-language(i); }
         }
     }
 
