@@ -111,7 +111,7 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
             let mut s = vec![0u8; 18];
             s[0] = 0x70;
             s[7] = 10;
-            s.truncate(alloc.max(18));
+            s.truncate(alloc.min(18));
             ScsiResult::good(s)
         }
         0x12 => {
@@ -194,12 +194,14 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
         }
         0x9E if (cdb[1] & 0x1F) == 0x10 => {
             // READ CAPACITY (16)
+            let alloc = u32_be(&cdb[10..14]) as usize;
             let mut d = vec![0u8; 32];
             let last_lba = total_blocks.saturating_sub(1);
             d[0..8].copy_from_slice(&last_lba.to_be_bytes());
             d[8..12].copy_from_slice(&(sector as u32).to_be_bytes());
             // LBPME = 1 (bit 7), LBPRZ = 0 (bit 6): advertises SCSI UNMAP without promising zeroes.
             d[14] = 0x80;
+            d.truncate(alloc);
             ScsiResult::good(d)
         }
         0x1A | 0x5A => {
