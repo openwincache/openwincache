@@ -144,7 +144,8 @@ App / Game reads D:
 | **v0.6 Beta** | Resilient boot start: saved setup kept and retried in the background when drives are not ready yet, target HDD returned Online only when no write-back data can be stranded, offline target HDD never misclassified as a system disk, SCM status stays RUNNING after setup so STOP/PRESHUTDOWN are always delivered | Released |
 | **v0.7** | Skip free-space guardrail when opening/shrinking an already-allocated cache file, 5 GiB safety reserve for new/growing caches, fast 3-retry (~10 s) boot readiness with instant fail-fast on non-transient errors, wizard error banner shown across all steps with auto-jump to Review, and filtered virtual iSCSI/network/optical volumes | Released |
 | **v0.7.1** | Brazilian Portuguese (pt-BR) localization for the UI, tray and installer (bundled Slint gettext catalogs + JSON catalogs for Rust-side copy), live display-language picker in Settings and the setup wizard persisted to `prefs.json`, and the Updates page renamed to Settings | Released |
-| **v0.7.2 Beta** | Fix SCSI `Allocation Length` truncation in `READ CAPACITY (16)` and `REQUEST SENSE` so >2 TB hard drives enumerate cleanly over loopback iSCSI without spurious residual overflow errors | Current |
+| **v0.7.2 Beta** | Fix SCSI `Allocation Length` truncation in `READ CAPACITY (16)` and `REQUEST SENSE` so >2 TB hard drives enumerate cleanly over loopback iSCSI without spurious residual overflow errors | Released |
+| **v0.8.0 Beta** | High-throughput loopback iSCSI reads (1 MiB optimal transfer length in VPD `0xB0`, concurrent per-connection read workers with batched response draining, adaptive multi-connection sessions MC/S with single-connection fallback) and strictly isolated, pinned Stable vs Pre-release update channels | Current |
 
 ### Mitigations Summary
 - **Dual-mount prevention:** Take physical HDD offline (`IOCTL_DISK_SET_DISK_ATTRIBUTES`), refuse OS/boot/pagefile disks, re-verify on startup.

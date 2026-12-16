@@ -6,7 +6,7 @@
 ; page, instead of Sleep() polling loops that froze the window on "Preparing to install".
 
 #ifndef AppVersion
-  #define AppVersion "0.7.2"
+  #define AppVersion "0.8.0"
 #endif
 
 #define AppName "OpenWinCache"

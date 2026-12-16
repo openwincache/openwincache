@@ -503,7 +503,7 @@ fn read_workspace_version(root: &Path) -> Result<String> {
             }
         }
     }
-    Ok("0.7.2".into())
+    Ok("0.8.0".into())
 }
 
 fn find_iscc() -> Option<PathBuf> {
