@@ -55,6 +55,17 @@ struct Session {
     conns: Mutex<Vec<Weak<ConnShared>>>,
     /// MaxConnections negotiated by the leading login (1 if the initiator did not offer it).
     max_conns: AtomicU32,
+    /// MaxBurstLength negotiated by the leading login; session-wide, so R2Ts on every
+    /// connection honour it.
+    max_burst_len: AtomicUsize,
+    /// Counted in `iscsi_sessions` from creation until drop (once per session, not per connection).
+    engine: Arc<CacheEngine>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.engine.iscsi_sessions.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Result of waiting for a CmdSN turn.
@@ -67,7 +78,8 @@ enum Turn {
 }
 
 impl Session {
-    fn new(initial_exp: u32) -> Self {
+    fn new(initial_exp: u32, engine: Arc<CacheEngine>) -> Self {
+        engine.iscsi_sessions.fetch_add(1, Ordering::Relaxed);
         Session {
             exp_cmd_sn: AtomicU32::new(initial_exp),
             seq: Mutex::new(SeqState { exp: initial_exp, ..Default::default() }),
@@ -76,6 +88,8 @@ impl Session {
             failed: AtomicBool::new(false),
             conns: Mutex::new(Vec::new()),
             max_conns: AtomicU32::new(1),
+            max_burst_len: AtomicUsize::new(1_048_576),
+            engine,
         }
     }
 
@@ -251,7 +265,7 @@ struct SessionTable {
 type Sessions = Arc<Mutex<SessionTable>>;
 
 impl SessionTable {
-    fn create(&mut self, initial_exp: u32) -> (u16, Arc<Session>) {
+    fn create(&mut self, initial_exp: u32, engine: Arc<CacheEngine>) -> (u16, Arc<Session>) {
         self.map.retain(|_, w| w.strong_count() > 0);
         loop {
             self.next_tsih = self.next_tsih.wrapping_add(1);
@@ -259,7 +273,7 @@ impl SessionTable {
                 break;
             }
         }
-        let s = Arc::new(Session::new(initial_exp));
+        let s = Arc::new(Session::new(initial_exp, engine));
         self.map.insert(self.next_tsih, Arc::downgrade(&s));
         (self.next_tsih, s)
     }
@@ -596,7 +610,7 @@ impl ConnShared {
 struct ConnState {
     sh: Arc<ConnShared>,
     max_recv_seg: usize,
-    max_burst_len: usize,
+    engine: Arc<CacheEngine>,
     discovery: bool,
     full_feature: bool,
     target_iqn: String,
@@ -862,7 +876,6 @@ fn serve_connection(
         (Ok(a), Ok(b)) => (a, b),
         _ => return,
     };
-    engine.iscsi_sessions.fetch_add(1, Ordering::Relaxed);
     let sh = Arc::new(ConnShared {
         stat_sn: AtomicU32::new(1),
         exp_cmd_sn: AtomicU32::new(1),
@@ -879,7 +892,7 @@ fn serve_connection(
     let mut cs = ConnState {
         sh: sh.clone(),
         max_recv_seg: 262_144,
-        max_burst_len: 1_048_576,
+        engine: engine.clone(),
         discovery: false,
         full_feature: false,
         target_iqn: if target_iqn.is_empty() { DEFAULT_TARGET_IQN.into() } else { target_iqn },
@@ -1041,7 +1054,6 @@ fn serve_connection(
             s.fail_all();
         }
     }
-    engine.iscsi_sessions.fetch_sub(1, Ordering::Relaxed);
 }
 
 fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Result<()> {
@@ -1093,9 +1105,10 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
             _ => {}
         }
     }
+    let mut negotiated_max_burst: Option<usize> = None;
     if offered_max_burst.is_some() || offered_first_burst.is_some() {
         let max_b = offered_max_burst.map_or(1_048_576, |n| n.clamp(4096, 1_048_576));
-        cs.max_burst_len = max_b;
+        negotiated_max_burst = Some(max_b);
         if offered_max_burst.is_some() {
             out_kv.push(("MaxBurstLength", max_b.to_string()));
         }
@@ -1117,7 +1130,7 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
     if cs.tsih == 0 {
         let req_tsih = req.u16_at(14);
         if req_tsih == 0 {
-            let (tsih, s) = cs.sessions.lock().create(cs.exp_cmd_sn());
+            let (tsih, s) = cs.sessions.lock().create(cs.exp_cmd_sn(), cs.engine.clone());
             let _ = s.try_attach(&cs.sh);
             cs.tsih = tsih;
             cs.leading = true;
@@ -1138,10 +1151,16 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
         }
     }
 
-    // The leading login fixes the session's MaxConnections (RFC 3720 default 1). It may arrive
-    // in a later login PDU than the one that created the session.
-    if let (true, Some(n), Some(s)) = (cs.leading, negotiated_max_conns, cs.sh.sess.get()) {
-        s.max_conns.store(n, Ordering::Relaxed);
+    // The leading login fixes the session's MaxConnections (RFC 3720 default 1) and
+    // MaxBurstLength (both session-wide keys). They may arrive in a later login PDU than the
+    // one that created the session.
+    if let (true, Some(s)) = (cs.leading, cs.sh.sess.get()) {
+        if let Some(n) = negotiated_max_conns {
+            s.max_conns.store(n, Ordering::Relaxed);
+        }
+        if let Some(b) = negotiated_max_burst {
+            s.max_burst_len.store(b, Ordering::Relaxed);
+        }
     }
 
     let mut resp = Pdu::new(OP_LOGIN_RESP);
@@ -1231,7 +1250,8 @@ fn handle_scsi(
             if write_buf.len() < len {
                 let mut r2t_sn = 0u32;
                 let ttt = cs.ttt_gen.fetch_add(1, Ordering::Relaxed);
-                let burst_max = cs.max_burst_len.max(65_536);
+                // Negotiated value is 4096..=1 MiB; never exceed it in an R2T.
+                let burst_max = cs.session().map_or(1_048_576, |s| s.max_burst_len.load(Ordering::Relaxed));
                 while write_buf.len() < len {
                     let remaining = (len - write_buf.len()).min(burst_max);
                     let mut r2t = Pdu::new(OP_R2T);
@@ -1285,7 +1305,7 @@ fn handle_scsi(
                                 let ref_itt = pdu.u32_at(20);
                                 send_tmf_resp(stream, cs, &pdu, 0x00)?;
                                 // ABORT TASK for this command, or a function that aborts all tasks.
-                                if (func == 1 && ref_itt == itt) || matches!(func, 2 | 4..=7) {
+                                if (func == 1 && ref_itt == itt) || matches!(func, 2..=7) {
                                     return Ok(());
                                 }
                             }

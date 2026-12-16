@@ -588,6 +588,11 @@ mod mcs {
 
     /// Logs in with `tsih` (0 = new session). Returns the stream and the login response.
     fn login(addr: SocketAddr, tsih: u16, cid: u16, cmd_sn: u32) -> (TcpStream, Pdu) {
+        login_kv(addr, tsih, cid, cmd_sn, &[])
+    }
+
+    /// Like `login`, with extra keys for the request.
+    fn login_kv(addr: SocketAddr, tsih: u16, cid: u16, cmd_sn: u32, extra: &[(&str, &str)]) -> (TcpStream, Pdu) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_nodelay(true).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -606,6 +611,7 @@ mod mcs {
         if tsih == 0 {
             kv.extend([("SessionType", "Normal"), ("TargetName", DEFAULT_TARGET_IQN), ("MaxConnections", "4")]);
         }
+        kv.extend_from_slice(extra);
         login.data = encode_kv(&kv);
         login.write_to(&mut s).unwrap();
         let r = Pdu::read_from(&mut s).unwrap();
@@ -825,6 +831,37 @@ mod mcs {
         assert_eq!(itt, 402);
         logout(&mut c1, 903, 3, 0);
         drop(c2);
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn max_burst_length_and_session_count_are_session_wide() {
+        let (srv, engine) = setup(2);
+        let sessions = || engine.iscsi_sessions.load(std::sync::atomic::Ordering::Relaxed);
+        let (c1, r1) = login_kv(srv.local_addr(), 0, 1, 1, &[("MaxBurstLength", "16384")]);
+        assert_eq!(kv(&r1, "MaxBurstLength").as_deref(), Some("16384"));
+        let tsih = r1.u16_at(14);
+        let (mut c2, r2) = login(srv.local_addr(), tsih, 2, 1);
+        assert_eq!(r2.bhs[36], 0);
+        assert_eq!(sessions(), 1, "two connections of one session count once");
+
+        // 64 KiB WRITE without immediate data on the non-leading connection: the R2T must
+        // honour the MaxBurstLength negotiated by the leading login.
+        write10(500, 1, 0, 65536, &[]).write_to(&mut c2).unwrap();
+        let r2t = Pdu::read_from(&mut c2).unwrap();
+        assert_eq!(r2t.opcode(), OP_R2T);
+        assert_eq!(r2t.u32_at(44), 16384, "R2T desired length");
+
+        // No Logout: ErrorRecoveryLevel 0 ends the session, the count must drop to zero.
+        drop(c2);
+        let _ = c1.shutdown(std::net::Shutdown::Both);
+        drop(c1);
+        let t0 = Instant::now();
+        while sessions() != 0 && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sessions(), 0, "session count after teardown");
         srv.shutdown();
         engine.shutdown().unwrap();
     }
