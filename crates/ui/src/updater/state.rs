@@ -73,6 +73,19 @@ impl UiUpdateState {
         self.channel.unwrap_or_else(|| ReleaseChannel::default_for(current))
     }
 
+    /// Pins `self.channel` on first launch (derived from `current`) so subsequent upgrades or
+    /// manual installs never silently switch the user between Stable and Pre-release.
+    /// Returns `(channel, changed)`.
+    pub fn ensure_channel_pinned(&mut self, current: &AppVersion) -> (ReleaseChannel, bool) {
+        if let Some(ch) = self.channel {
+            (ch, false)
+        } else {
+            let ch = ReleaseChannel::default_for(current);
+            self.channel = Some(ch);
+            (ch, true)
+        }
+    }
+
     /// Returns `true` when the user just upgraded to `current` and should automatically see the
     /// "What's new" release notes popup.
     pub fn should_show_whats_new(&self, current: &AppVersion) -> bool {
@@ -233,5 +246,26 @@ mod tests {
         assert_eq!(loaded.channel, Some(ReleaseChannel::PreRelease));
         assert_eq!(loaded.last_seen_version.as_deref(), Some("0.2.0-alpha.1"));
         assert!(loaded.is_banner_dismissed(&AppVersion::parse("0.2.0-alpha.2").unwrap()));
+    }
+
+    #[test]
+    fn channel_pins_on_first_launch_and_never_drifts_across_builds() {
+        let beta = AppVersion::parse("0.7.1-beta.1").unwrap();
+        let stable = AppVersion::parse("0.7.1").unwrap();
+        let next_beta = AppVersion::parse("0.7.2-beta.1").unwrap();
+
+        // Fresh beta user pins to PreRelease and stays on PreRelease even if a stable build runs.
+        let mut beta_state = UiUpdateState::default();
+        assert_eq!(beta_state.ensure_channel_pinned(&beta), (ReleaseChannel::PreRelease, true));
+        assert_eq!(beta_state.channel, Some(ReleaseChannel::PreRelease));
+        assert_eq!(beta_state.ensure_channel_pinned(&stable), (ReleaseChannel::PreRelease, false));
+        assert_eq!(beta_state.effective_channel(&stable), ReleaseChannel::PreRelease);
+
+        // Fresh stable user pins to Stable and stays on Stable even if a beta build runs.
+        let mut stable_state = UiUpdateState::default();
+        assert_eq!(stable_state.ensure_channel_pinned(&stable), (ReleaseChannel::Stable, true));
+        assert_eq!(stable_state.channel, Some(ReleaseChannel::Stable));
+        assert_eq!(stable_state.ensure_channel_pinned(&next_beta), (ReleaseChannel::Stable, false));
+        assert_eq!(stable_state.effective_channel(&next_beta), ReleaseChannel::Stable);
     }
 }

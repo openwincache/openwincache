@@ -243,9 +243,14 @@ fn find_checksums_url(assets: &[GitHubAsset]) -> Option<String> {
 
 /// Picks the highest eligible release newer than `current` for the chosen `channel`.
 ///
+/// Channels are strictly separated so users never drift across channels automatically:
 /// - On `Stable`: only non-draft, non-prerelease releases with a stable SemVer tag.
-/// - On `PreRelease`: any non-draft release (both pre-releases and stable releases, so users on
-///   an alpha/beta smoothly upgrade to later alphas, betas, RCs, and the final stable release).
+///   A user on a pre-release build (e.g. `0.7.1-beta.1`) who explicitly switches to `Stable`
+///   will be offered the matching main release (`0.7.1`, since `0.7.1 > 0.7.1-beta.1`) or any
+///   newer stable release.
+/// - On `PreRelease`: only non-draft pre-release builds (alpha, beta, RC).
+///   Stable releases are not offered on `PreRelease`; to move to the main release of the same
+///   or a newer version, the user switches their channel to `Stable` in Settings.
 pub fn select_update(
     current: &AppVersion,
     channel: ReleaseChannel,
@@ -260,8 +265,10 @@ pub fn select_update(
             continue;
         };
         let is_pre = rel.prerelease || ver.is_prerelease();
-        if channel == ReleaseChannel::Stable && is_pre {
-            continue;
+        match channel {
+            ReleaseChannel::Stable if is_pre => continue,
+            ReleaseChannel::PreRelease if !is_pre => continue,
+            _ => {}
         }
         if ver <= *current {
             continue;
@@ -397,25 +404,79 @@ mod tests {
     }
 
     #[test]
-    fn prerelease_channel_sees_alphas_betas_and_newer_stables() {
-        let releases = vec![
-            mk_release("v0.2.0-alpha.1", true, false),
-            mk_release("v0.2.0-alpha.2", true, false),
-            mk_release("v0.2.0", false, false),
-            mk_release("v0.3.0-beta.1", true, false),
+    fn prerelease_channel_only_selects_newer_prereleases() {
+        let cur = AppVersion::parse("0.7.1-beta.1").unwrap();
+
+        // Main release of the same version is NOT pushed onto Pre-release channel users.
+        let stable_same = vec![
+            mk_release("v0.7.1-beta.1", true, false),
+            mk_release("v0.7.1", false, false),
         ];
-        let cur = AppVersion::parse("0.2.0-alpha.1").unwrap();
+        assert!(select_update(&cur, ReleaseChannel::PreRelease, &stable_same).is_none());
+
+        // Newer stable releases without a newer beta are also skipped on Pre-release.
+        let newer_stable_only = vec![
+            mk_release("v0.7.1-beta.1", true, false),
+            mk_release("v0.7.1", false, false),
+            mk_release("v0.7.2", false, false),
+        ];
+        assert!(select_update(&cur, ReleaseChannel::PreRelease, &newer_stable_only).is_none());
+
+        // Next beta version is offered on Pre-release even when stable releases also exist.
+        let releases = vec![
+            mk_release("v0.7.1-beta.1", true, false),
+            mk_release("v0.7.1", false, false),
+            mk_release("v0.7.2-beta.1", true, false),
+            mk_release("v0.7.2", false, false),
+            mk_release("v0.7.3-beta.1", true, true), // draft
+        ];
         let upd = select_update(&cur, ReleaseChannel::PreRelease, &releases).unwrap();
-        assert_eq!(upd.version, AppVersion::parse("0.3.0-beta.1").unwrap());
+        assert_eq!(upd.version, AppVersion::parse("0.7.2-beta.1").unwrap());
         assert!(upd.is_prerelease);
         assert!(upd.installer.is_some());
         assert!(upd.checksums_url.is_some());
+    }
 
-        // Stable release is newer than prerelease of same M.m.p
-        let stable_only = vec![mk_release("v0.2.0", false, false)];
-        let upd2 = select_update(&cur, ReleaseChannel::PreRelease, &stable_only).unwrap();
-        assert_eq!(upd2.version, AppVersion::parse("0.2.0").unwrap());
-        assert!(!upd2.is_prerelease);
+    #[test]
+    fn beta_user_switching_to_stable_can_move_to_same_version_main_release() {
+        let cur = AppVersion::parse("0.7.1-beta.1").unwrap();
+
+        // Switching to Stable offers the matching 0.7.1 main release (and ignores 0.7.2-beta.1).
+        let releases = vec![
+            mk_release("v0.7.1-beta.1", true, false),
+            mk_release("v0.7.1", false, false),
+            mk_release("v0.7.2-beta.1", true, false),
+        ];
+        let upd = select_update(&cur, ReleaseChannel::Stable, &releases).unwrap();
+        assert_eq!(upd.version, AppVersion::parse("0.7.1").unwrap());
+        assert!(!upd.is_prerelease);
+
+        // If the matching stable release does not exist yet, do not downgrade to an older stable.
+        let older_stable_only = vec![
+            mk_release("v0.7.0", false, false),
+            mk_release("v0.7.1-beta.1", true, false),
+        ];
+        assert!(select_update(&cur, ReleaseChannel::Stable, &older_stable_only).is_none());
+    }
+
+    #[test]
+    fn stable_user_switching_to_prerelease_only_sees_newer_prereleases() {
+        let cur = AppVersion::parse("0.7.1").unwrap();
+
+        let no_newer_beta = vec![
+            mk_release("v0.7.1-beta.1", true, false),
+            mk_release("v0.7.1", false, false),
+            mk_release("v0.7.2", false, false),
+        ];
+        assert!(select_update(&cur, ReleaseChannel::PreRelease, &no_newer_beta).is_none());
+
+        let with_newer_beta = vec![
+            mk_release("v0.7.1", false, false),
+            mk_release("v0.7.2-beta.1", true, false),
+        ];
+        let upd = select_update(&cur, ReleaseChannel::PreRelease, &with_newer_beta).unwrap();
+        assert_eq!(upd.version, AppVersion::parse("0.7.2-beta.1").unwrap());
+        assert!(upd.is_prerelease);
     }
 
     #[test]

@@ -2840,7 +2840,8 @@ fn init_updater_ui(
     let should_auto_show_notes = {
         let mut g = rt.lock();
         let cur = g.current_version.clone();
-        let channel = g.state.effective_channel(&cur);
+        let (channel, pinned_now) = g.state.ensure_channel_pinned(&cur);
+        let mut needs_save = pinned_now;
         a.set_app_version(cur.to_string().into());
         a.set_app_is_prerelease(cur.is_prerelease());
         a.set_update_channel(channel.as_code().into());
@@ -2863,17 +2864,21 @@ fn init_updater_ui(
             );
         }
 
-        if force_show_notes {
+        let show_notes = if force_show_notes {
             true
         } else if g.state.should_show_whats_new(&cur) {
             true
         } else {
             if g.state.last_seen_version.is_none() {
                 g.state.mark_version_seen(&cur);
-                g.save();
+                needs_save = true;
             }
             false
+        };
+        if needs_save {
+            g.save();
         }
+        show_notes
     };
 
     if should_auto_show_notes {
@@ -2912,15 +2917,15 @@ fn run_update_check(
         g.checking = false;
         let busy = g.downloading || g.launching;
         match &result {
-            Ok(upd) => {
-                // Preserve any user changes made while the network request was in flight.
+            Ok(_) => {
+                // Preserve any user changes (such as a channel switch) made while the network
+                // request was in flight, and always recompute strictly against the current channel.
                 g.state.cached_releases = state_snapshot.cached_releases;
                 g.state.github_etag = state_snapshot.github_etag;
                 g.state.last_check_unix_secs = state_snapshot.last_check_unix_secs;
                 let ch = g.state.effective_channel(&g.current_version);
-                let recomputed =
+                g.available =
                     updater::version::select_update(&g.current_version, ch, &g.state.cached_releases);
-                g.available = recomputed.clone().or_else(|| upd.clone());
                 g.save();
                 (Ok(g.available.clone()), g.state.clone(), g.downloaded_installer.clone(), busy)
             }

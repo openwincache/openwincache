@@ -426,7 +426,7 @@ export component UpdatesPage inherits Page {
         title: @tr("Pre-release");
         tag: @tr("Early access");
         tag-kind: "caution";
-        description: @tr("Receive alpha, beta, and release-candidate builds as soon as they're published, plus stable releases.");
+        description: @tr("Receive alpha, beta, and release-candidate builds only. Switch to Stable any time to move to the main release.");
         selected: root.update-channel == "prerelease";
         enabled: !root.busy-updating;
         clicked => {

@@ -848,8 +848,8 @@ msgstr "Lançamentos oficiais testados para uso diário. Ignora compilações al
 msgid "Early access"
 msgstr "Acesso antecipado"
 
-msgid "Receive alpha, beta, and release-candidate builds as soon as they're published, plus stable releases."
-msgstr "Receba compilações alfa, beta e candidatas a lançamento assim que forem publicadas, além de lançamentos estáveis."
+msgid "Receive alpha, beta, and release-candidate builds only. Switch to Stable any time to move to the main release."
+msgstr "Receba apenas compilações alfa, beta e candidatas a lançamento. Mude para Estável a qualquer momento para ir para o lançamento principal."
 
 msgid "Preferences"
 msgstr "Preferências"
