@@ -6,15 +6,299 @@ use crate::iscsi::scsi::{self, ScsiAction, STATUS_GOOD};
 use crate::iscsi::timing;
 use crate::iscsi::DEFAULT_TARGET_IQN;
 use parking_lot::{Condvar, Mutex};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 const CMD_WINDOW: u32 = 32;
+
+/// How long a sequencer wait sleeps before re-checking stop/failure flags.
+const SEQ_POLL: Duration = Duration::from_millis(100);
+
+/// Sequencer state of one session (all connections).
+#[derive(Default)]
+struct SeqState {
+    /// Next CmdSN to dispatch. Non-immediate commands are dispatched strictly in CmdSN order.
+    exp: u32,
+    /// False until the first non-immediate command; lets the first CmdSN be either the login
+    /// CmdSN (RFC 3720) or one past it (what some initiators, e.g. the built-in test client, send).
+    synced: bool,
+    /// A non-READ PDU is executing; nothing else is dispatched until it is done.
+    exclusive: bool,
+    /// Incremented by every aborting TMF.
+    abort_epoch: u64,
+    /// Recent aborts as (epoch, referenced task); `None` = all tasks. Bounded, see `mark_abort`.
+    aborts: VecDeque<(u64, Option<u32>)>,
+}
+
+/// An iSCSI session with one or more connections (MC/S, ErrorRecoveryLevel 0).
+///
+/// Ordering rules:
+/// - Non-immediate PDUs are dispatched in CmdSN order across all connections (RFC 3720 3.2.2.1).
+/// - A READ passes its turn on as soon as it is queued, so READs run in parallel.
+/// - Any other PDU first waits until every READ of the session was answered, then runs
+///   `exclusive`: later PDUs may take their turn but are not dispatched until it is done.
+///   This makes non-READs a session-wide barrier, as they are within one connection.
+struct Session {
+    /// Mirror of `seq.exp` for lock-free reads when building responses.
+    exp_cmd_sn: AtomicU32,
+    seq: Mutex<SeqState>,
+    cv: Condvar,
+    /// READs dispatched on any connection and not yet answered. Incremented under `seq`;
+    /// decremented without it, the lock is only taken for the wake-up on the last one.
+    reads: AtomicUsize,
+    failed: AtomicBool,
+    conns: Mutex<Vec<Weak<ConnShared>>>,
+    /// MaxConnections negotiated by the leading login (1 if the initiator did not offer it).
+    max_conns: AtomicU32,
+    /// MaxBurstLength negotiated by the leading login; session-wide, so R2Ts on every
+    /// connection honour it.
+    max_burst_len: AtomicUsize,
+    /// Counted in `iscsi_sessions` from creation until drop (once per session, not per connection).
+    engine: Arc<CacheEngine>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.engine.iscsi_sessions.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Result of waiting for a CmdSN turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turn {
+    /// The PDU had the next CmdSN; finishing it advances ExpCmdSN.
+    Ordered,
+    /// Immediate PDU or a CmdSN that was already passed: runs without moving ExpCmdSN.
+    Unordered,
+}
+
+impl Session {
+    fn new(initial_exp: u32, engine: Arc<CacheEngine>) -> Self {
+        engine.iscsi_sessions.fetch_add(1, Ordering::Relaxed);
+        Session {
+            exp_cmd_sn: AtomicU32::new(initial_exp),
+            seq: Mutex::new(SeqState { exp: initial_exp, ..Default::default() }),
+            cv: Condvar::new(),
+            reads: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            conns: Mutex::new(Vec::new()),
+            max_conns: AtomicU32::new(1),
+            max_burst_len: AtomicUsize::new(1_048_576),
+            engine,
+        }
+    }
+
+    fn exp_cmd_sn(&self) -> u32 {
+        self.exp_cmd_sn.load(Ordering::Acquire)
+    }
+
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    fn live_conns(&self) -> usize {
+        let mut c = self.conns.lock();
+        c.retain(|w| w.strong_count() > 0);
+        c.len()
+    }
+
+    /// Adds a connection if the negotiated MaxConnections allows it (check and add are atomic).
+    fn try_attach(&self, sh: &Arc<ConnShared>) -> bool {
+        let mut c = self.conns.lock();
+        c.retain(|w| w.strong_count() > 0);
+        if c.len() as u32 >= self.max_conns.load(Ordering::Relaxed) {
+            return false;
+        }
+        c.push(Arc::downgrade(sh));
+        true
+    }
+
+    fn detach(&self, sh: &Arc<ConnShared>) {
+        self.conns.lock().retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(sh)));
+    }
+
+    /// Ends the session: every connection is shut down and every waiter released.
+    fn fail_all(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        let conns: Vec<Arc<ConnShared>> = self.conns.lock().iter().filter_map(Weak::upgrade).collect();
+        for c in conns {
+            c.fail();
+        }
+        let _g = self.seq.lock();
+        self.cv.notify_all();
+    }
+
+    fn advance(&self, st: &mut SeqState) {
+        st.exp = st.exp.wrapping_add(1);
+        self.exp_cmd_sn.store(st.exp, Ordering::Release);
+    }
+
+    /// Waits (with `st` locked) until `cmd_sn` is the next CmdSN. `None` = immediate PDU.
+    fn wait_turn(&self, st: &mut parking_lot::MutexGuard<'_, SeqState>, cmd_sn: Option<u32>, stop: &AtomicBool) -> io::Result<Turn> {
+        let Some(sn) = cmd_sn else {
+            return Ok(Turn::Unordered);
+        };
+        if !st.synced {
+            st.synced = true;
+            // Only while the session has a single connection: with more, CmdSN+1 may simply
+            // have overtaken the first command on another connection.
+            if sn == st.exp.wrapping_add(1) && self.live_conns() <= 1 {
+                st.exp = sn;
+                self.exp_cmd_sn.store(sn, Ordering::Release);
+            }
+        }
+        loop {
+            if self.is_failed() || stop.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let d = sn.wrapping_sub(st.exp) as i32;
+            if d == 0 {
+                return Ok(Turn::Ordered);
+            }
+            if d < 0 {
+                return Ok(Turn::Unordered);
+            }
+            if d as u32 > 4 * CMD_WINDOW {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "CmdSN far beyond MaxCmdSN"));
+            }
+            self.cv.wait_for(st, SEQ_POLL);
+        }
+    }
+
+    /// Dispatches a READ: waits for its turn, counts it and passes the turn on at once.
+    fn begin_read(&self, cmd_sn: Option<u32>, stop: &AtomicBool) -> io::Result<()> {
+        let mut st = self.seq.lock();
+        let turn = self.wait_turn(&mut st, cmd_sn, stop)?;
+        // An immediate READ must still not overtake a running non-READ.
+        while st.exclusive {
+            if self.is_failed() || stop.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            self.cv.wait_for(&mut st, SEQ_POLL);
+        }
+        self.reads.fetch_add(1, Ordering::AcqRel);
+        if turn == Turn::Ordered {
+            self.advance(&mut st);
+            self.cv.notify_all();
+        }
+        Ok(())
+    }
+
+    /// A READ counted by `begin_read` was answered (or dropped).
+    fn read_done(&self) {
+        if self.reads.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Taking the lock orders this wake-up after a waiter's check of `reads`.
+            let _g = self.seq.lock();
+            self.cv.notify_all();
+        }
+    }
+
+    /// Starts a non-READ PDU: waits for its turn, then until no READ and no other non-READ of
+    /// the session is running. The returned guard ends the exclusive phase when dropped.
+    fn begin_exclusive<'a>(&'a self, cmd_sn: Option<u32>, stop: &AtomicBool) -> io::Result<ExclusiveGuard<'a>> {
+        let mut st = self.seq.lock();
+        let turn = self.wait_turn(&mut st, cmd_sn, stop)?;
+        while self.reads.load(Ordering::Acquire) > 0 || st.exclusive {
+            if self.is_failed() || stop.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            self.cv.wait_for(&mut st, SEQ_POLL);
+        }
+        st.exclusive = true;
+        if turn == Turn::Ordered {
+            // Later CmdSNs may take their turn now, but they wait for `exclusive` to clear.
+            self.advance(&mut st);
+            self.cv.notify_all();
+        }
+        Ok(ExclusiveGuard { sess: self })
+    }
+
+    /// Records an aborting TMF so a WRITE waiting for Data-Out on another connection gives up.
+    fn mark_abort(&self, itt: Option<u32>) {
+        let mut st = self.seq.lock();
+        st.abort_epoch += 1;
+        let e = st.abort_epoch;
+        st.aborts.push_back((e, itt));
+        // Only commands waiting for Data-Out look at this, and there is at most one per
+        // connection, so a short history is enough.
+        while st.aborts.len() > 64 {
+            st.aborts.pop_front();
+        }
+        self.cv.notify_all();
+    }
+
+    fn abort_epoch(&self) -> u64 {
+        self.seq.lock().abort_epoch
+    }
+
+    /// True if a TMF since `epoch` aborted the task `itt` (or all tasks).
+    fn aborted_since(&self, epoch: u64, itt: u32) -> bool {
+        let st = self.seq.lock();
+        st.aborts.iter().any(|&(e, a)| e > epoch && a.map_or(true, |i| i == itt))
+    }
+}
+
+struct ExclusiveGuard<'a> {
+    sess: &'a Session,
+}
+
+impl Drop for ExclusiveGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.sess.seq.lock();
+        st.exclusive = false;
+        self.sess.cv.notify_all();
+    }
+}
+
+/// Sessions by TSIH. Entries are weak, so a session disappears once its last connection is gone.
+#[derive(Default)]
+struct SessionTable {
+    next_tsih: u16,
+    map: HashMap<u16, Weak<Session>>,
+}
+
+type Sessions = Arc<Mutex<SessionTable>>;
+
+impl SessionTable {
+    fn create(&mut self, initial_exp: u32, engine: Arc<CacheEngine>) -> (u16, Arc<Session>) {
+        self.map.retain(|_, w| w.strong_count() > 0);
+        loop {
+            self.next_tsih = self.next_tsih.wrapping_add(1);
+            if self.next_tsih != 0 && !self.map.contains_key(&self.next_tsih) {
+                break;
+            }
+        }
+        let s = Arc::new(Session::new(initial_exp, engine));
+        self.map.insert(self.next_tsih, Arc::downgrade(&s));
+        (self.next_tsih, s)
+    }
+    fn get(&self, tsih: u16) -> Option<Arc<Session>> {
+        self.map.get(&tsih).and_then(Weak::upgrade)
+    }
+}
+
+/// Default connections per session (MC/S) when `OWC_ISCSI_MAX_CONNS` is not set: one per four
+/// logical CPUs, 2..=8. The Microsoft initiator drains a single loopback connection at well under
+/// 1 GB/s, so SSD-speed cache hits need several; on a 32-thread CPU sequential reads scaled
+/// linearly up to 8 connections (see the connection-count measurements in the MC/S PR).
+pub fn default_max_connections() -> u32 {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (cpus / 4).clamp(2, 8) as u32
+}
+
+/// Maximum connections per session: `OWC_ISCSI_MAX_CONNS` (1..=16, 1 disables MC/S), else
+/// [`default_max_connections`]. Shared by the target and the service login.
+pub fn max_connections_setting() -> u32 {
+    std::env::var("OWC_ISCSI_MAX_CONNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or_else(default_max_connections, |n| n.clamp(1, 16))
+}
 
 pub struct IscsiTargetServer {
     addr: SocketAddr,
@@ -22,6 +306,7 @@ pub struct IscsiTargetServer {
     stop: Arc<AtomicBool>,
     active_streams: Arc<Mutex<Vec<(u64, TcpStream)>>>,
     accept_thread: Option<JoinHandle<()>>,
+    max_conns: Arc<AtomicU32>,
 }
 
 impl IscsiTargetServer {
@@ -39,6 +324,9 @@ impl IscsiTargetServer {
         let iqn_c = target_iqn.clone();
         let active_streams: Arc<Mutex<Vec<(u64, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
         let active_c = active_streams.clone();
+        let sessions: Sessions = Arc::new(Mutex::new(SessionTable::default()));
+        let max_conns = Arc::new(AtomicU32::new(max_connections_setting()));
+        let max_conns_c = max_conns.clone();
 
         let accept_thread = std::thread::Builder::new()
             .name("owc-iscsi-accept".into())
@@ -61,11 +349,13 @@ impl IscsiTargetServer {
                             let iqn = iqn_c.clone();
                             let addr_s = addr.to_string();
                             let active_rm = active_c.clone();
+                            let sess = sessions.clone();
+                            let mc = max_conns_c.clone();
                             workers.retain(|w| !w.is_finished());
                             if let Ok(j) = std::thread::Builder::new()
                                 .name("owc-iscsi-conn".into())
                                 .spawn(move || {
-                                    serve_connection(stream, eng, st, iqn, addr_s);
+                                    serve_connection(stream, eng, st, iqn, addr_s, sess, mc);
                                     active_rm.lock().retain(|(id, _)| *id != conn_id);
                                 })
                             {
@@ -91,7 +381,14 @@ impl IscsiTargetServer {
             stop,
             active_streams,
             accept_thread: Some(accept_thread),
+            max_conns,
         })
+    }
+
+    /// Maximum connections per session (MC/S) granted to logins from now on (1..=16).
+    /// Defaults to [`max_connections_setting`].
+    pub fn set_max_connections(&self, n: u32) {
+        self.max_conns.store(n.clamp(1, 16), Ordering::Relaxed);
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -124,9 +421,13 @@ impl Drop for IscsiTargetServer {
     }
 }
 
-/// Default number of read worker threads per connection (override: `OWC_ISCSI_READ_WORKERS`;
-/// `0` serves READs inline on the connection thread, i.e. strictly serial like before).
-const DEFAULT_READ_WORKERS: usize = 8;
+/// Read worker threads of a session, split across its connections when `OWC_ISCSI_READ_WORKERS`
+/// is not set. More in total made 4K random reads slower (64 workers with 8 connections halved
+/// QD32 IOPS compared with 32).
+const SESSION_READ_WORKERS: usize = 32;
+/// Bounds for the per-connection default.
+const MIN_READ_WORKERS: usize = 2;
+const MAX_READ_WORKERS: usize = 8;
 /// Upper bound for queued + running + unsent READs per connection before the receive loop blocks.
 const MAX_INFLIGHT_READS: usize = 32;
 /// READs up to this size are served inline when the pipeline is empty (QD1 latency); larger
@@ -135,13 +436,19 @@ const INLINE_READ_MAX: usize = 16 * 1024;
 /// Read buffers kept for reuse per connection.
 const MAX_FREE_BUFS: usize = 16;
 
+/// Read worker threads per connection: `OWC_ISCSI_READ_WORKERS` (`0` serves READs inline on the
+/// connection thread, i.e. strictly serial), else `SESSION_READ_WORKERS` split across the
+/// configured connections per session (8 with one connection, 4 with eight).
 fn read_workers_setting() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("OWC_ISCSI_READ_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(DEFAULT_READ_WORKERS, |n| n.min(64))
+            .map_or_else(
+                || (SESSION_READ_WORKERS / max_connections_setting() as usize).clamp(MIN_READ_WORKERS, MAX_READ_WORKERS),
+                |n| n.min(64),
+            )
     })
 }
 
@@ -211,7 +518,10 @@ struct ReadQueue {
 ///   its own handle only when `inflight == 0`, i.e. when nobody else writes.
 struct ConnShared {
     stat_sn: AtomicU32,
+    /// Login CmdSN, reported as ExpCmdSN until the connection belongs to a session.
     exp_cmd_sn: AtomicU32,
+    /// The session this connection belongs to, set once during login.
+    sess: OnceLock<Arc<Session>>,
     tx: Mutex<TcpStream>,
     /// Extra handle used only to shut the socket down without taking `tx`.
     ctl: TcpStream,
@@ -228,7 +538,10 @@ impl ConnShared {
         self.stat_sn.fetch_add(1, Ordering::AcqRel)
     }
     fn exp_cmd_sn(&self) -> u32 {
-        self.exp_cmd_sn.load(Ordering::Acquire)
+        match self.sess.get() {
+            Some(s) => s.exp_cmd_sn(),
+            None => self.exp_cmd_sn.load(Ordering::Acquire),
+        }
     }
     /// Writes ExpCmdSN and MaxCmdSN from one snapshot (the receive loop may advance it).
     fn put_cmd_sns(&self, p: &mut Pdu) {
@@ -258,6 +571,13 @@ impl ConnShared {
         q.inflight -= 1;
         drop(q);
         self.idle_cv.notify_all();
+        self.session_read_done();
+    }
+    /// Releases the session-wide READ count taken by `Session::begin_read`.
+    fn session_read_done(&self) {
+        if let Some(s) = self.sess.get() {
+            s.read_done();
+        }
     }
 
     /// Sends queued READ responses if no other thread is sending right now. The current sender
@@ -290,12 +610,18 @@ impl ConnShared {
 struct ConnState {
     sh: Arc<ConnShared>,
     max_recv_seg: usize,
-    max_burst_len: usize,
+    engine: Arc<CacheEngine>,
     discovery: bool,
     full_feature: bool,
     target_iqn: String,
     listen_addr: String,
     ttt_gen: AtomicU32,
+    sessions: Sessions,
+    tsih: u16,
+    /// Target limit for MaxConnections, read at each login.
+    max_conns: Arc<AtomicU32>,
+    /// This connection created the session (its login negotiates session-wide keys).
+    leading: bool,
 }
 
 impl ConnState {
@@ -312,17 +638,14 @@ impl ConnState {
     fn put_cmd_sns(&self, p: &mut Pdu) {
         self.sh.put_cmd_sns(p);
     }
-    fn advance_cmd_sn(&mut self, pdu: &Pdu) {
-        let cmd_sn = pdu.u32_at(24);
-        if !pdu.immediate() || !self.full_feature {
-            let next = cmd_sn.wrapping_add(1);
-            let exp = self.exp_cmd_sn();
-            // Advance ExpCmdSN monotonically in serial-number arithmetic.
-            if !self.full_feature || (next.wrapping_sub(exp) as i32) > 0 {
-                self.sh.exp_cmd_sn.store(next, Ordering::Release);
-            }
-        }
+    fn session(&self) -> Option<Arc<Session>> {
+        self.sh.sess.get().cloned()
     }
+}
+
+/// True for PDUs that carry a CmdSN which the sequencer must order.
+fn takes_cmd_sn(pdu: &Pdu) -> bool {
+    !pdu.immediate() && matches!(pdu.opcode(), OP_SCSI_CMD | OP_NOP_OUT | OP_TMF_REQ | OP_TEXT_REQ | OP_LOGOUT_REQ)
 }
 
 fn send_nop_in(stream: &mut TcpStream, cs: &mut ConnState, pdu: &Pdu) -> io::Result<()> {
@@ -525,6 +848,18 @@ impl ReadPool {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
+        // Account for READs that never ran or were never sent, so the session-wide READ count
+        // (the barrier for other connections) does not stay up.
+        let left = {
+            let mut q = self.sh.queue.lock();
+            q.jobs.clear();
+            std::mem::take(&mut q.inflight)
+        };
+        self.sh.outq.lock().clear();
+        self.sh.idle_cv.notify_all();
+        for _ in 0..left {
+            self.sh.session_read_done();
+        }
     }
 }
 
@@ -534,15 +869,17 @@ fn serve_connection(
     stop: Arc<AtomicBool>,
     target_iqn: String,
     listen_addr: String,
+    sessions: Sessions,
+    max_conns: Arc<AtomicU32>,
 ) {
     let (tx, ctl) = match (stream.try_clone(), stream.try_clone()) {
         (Ok(a), Ok(b)) => (a, b),
         _ => return,
     };
-    engine.iscsi_sessions.fetch_add(1, Ordering::Relaxed);
     let sh = Arc::new(ConnShared {
         stat_sn: AtomicU32::new(1),
         exp_cmd_sn: AtomicU32::new(1),
+        sess: OnceLock::new(),
         tx: Mutex::new(tx),
         ctl,
         queue: Mutex::new(ReadQueue::default()),
@@ -555,13 +892,21 @@ fn serve_connection(
     let mut cs = ConnState {
         sh: sh.clone(),
         max_recv_seg: 262_144,
-        max_burst_len: 1_048_576,
+        engine: engine.clone(),
         discovery: false,
         full_feature: false,
         target_iqn: if target_iqn.is_empty() { DEFAULT_TARGET_IQN.into() } else { target_iqn },
         listen_addr,
         ttt_gen: AtomicU32::new(1),
+        sessions,
+        tsih: 0,
+        max_conns,
+        leading: false,
     };
+    let mut sess: Option<Arc<Session>> = None;
+    // Clean exit via Logout; `close_session` = logout reason 0 (close the whole session).
+    let mut logged_out = false;
+    let mut close_session = false;
     let mut pool = ReadPool { sh: sh.clone(), engine: engine.clone(), size: read_workers_setting(), workers: Vec::new() };
     let mut pending: VecDeque<Pdu> = VecDeque::new();
     let mut read_buf: Vec<u8> = Vec::new();
@@ -580,11 +925,33 @@ fn serve_connection(
                 Err(_) => break,
             }
         };
-        cs.advance_cmd_sn(&pdu);
+        if !cs.full_feature {
+            if pdu.opcode() != OP_LOGIN_REQ {
+                break;
+            }
+            // The login CmdSN is the first CmdSN of the session (login PDUs are immediate).
+            if sess.is_none() {
+                sh.exp_cmd_sn.store(pdu.u32_at(24), Ordering::Release);
+            }
+            let res = handle_login(&mut stream, &mut cs, &pdu);
+            if sess.is_none() {
+                sess = cs.session();
+            }
+            if res.is_err() {
+                break;
+            }
+            continue;
+        }
+        let cmd_sn = takes_cmd_sn(&pdu).then(|| pdu.u32_at(24));
 
         // READ fast path.
         if pdu.opcode() == OP_SCSI_CMD {
             if let Some(job) = fast_read_job(&engine, &cs, &pdu, wait_ns) {
+                if let Some(s) = &sess {
+                    if s.begin_read(cmd_sn, &stop).is_err() {
+                        break;
+                    }
+                }
                 // Nothing in flight and nothing else received yet (QD1): serve inline, a thread
                 // hand-off would only add wake-up latency. Otherwise hand it to the pool.
                 let inline = pool.size == 0
@@ -598,6 +965,7 @@ fn serve_connection(
                     // inflight == 0 here, so nobody else writes; the lock is uncontended.
                     let res = send_read_done(&mut sh.tx.lock(), &sh, &mut d);
                     read_buf = std::mem::take(&mut d.buf);
+                    sh.session_read_done();
                     if res.is_err() {
                         break;
                     }
@@ -611,13 +979,28 @@ fn serve_connection(
         if sh.failed.load(Ordering::SeqCst) {
             break;
         }
-
-        match pdu.opcode() {
-            OP_LOGIN_REQ => {
-                if handle_login(&mut stream, &mut cs, &pdu).is_err() {
-                    break;
+        if pdu.opcode() == OP_TMF_REQ {
+            if let Some(s) = &sess {
+                // Aborting functions: ABORT TASK (1) only hits the referenced task, the others
+                // (task set, ACA, LUN and target resets) hit everything.
+                match pdu.flags() & 0x7F {
+                    1 => s.mark_abort(Some(pdu.u32_at(20))),
+                    2..=7 => s.mark_abort(None),
+                    _ => {}
                 }
             }
+        }
+        // A NOP-Out ping (immediate) needs no session-wide ordering; everything else waits for
+        // its CmdSN turn and for all READs of the session.
+        let _excl = match &sess {
+            Some(s) if !(pdu.opcode() == OP_NOP_OUT && cmd_sn.is_none()) => match s.begin_exclusive(cmd_sn, &stop) {
+                Ok(g) => Some(g),
+                Err(_) => break,
+            },
+            _ => None,
+        };
+
+        match pdu.opcode() {
             OP_TEXT_REQ => {
                 if handle_text(&mut stream, &mut cs, &pdu).is_err() {
                     break;
@@ -649,6 +1032,9 @@ fn serve_connection(
                 resp.set_u32_at(24, sn);
                 cs.put_cmd_sns(&mut resp);
                 let _ = resp.write_to(&mut stream);
+                logged_out = true;
+                // Reason 0 closes the session, 1 (and 2, recovery is not supported) only this connection.
+                close_session = pdu.flags() & 0x7F == 0;
                 break;
             }
             OP_DATA_OUT => {
@@ -658,10 +1044,16 @@ fn serve_connection(
             _ => break,
         }
     }
-    // Any exit path ends the session: unblock workers stuck in a socket write, then join them.
+    // Any exit path ends this connection: unblock workers stuck in a socket write, then join them.
     sh.fail();
     pool.close();
-    engine.iscsi_sessions.fetch_sub(1, Ordering::Relaxed);
+    if let Some(s) = &sess {
+        s.detach(&sh);
+        // ErrorRecoveryLevel 0: losing a connection without Logout fails the whole session.
+        if !logged_out || close_session {
+            s.fail_all();
+        }
+    }
 }
 
 fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Result<()> {
@@ -673,6 +1065,7 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
 
     let mut out_kv: Vec<(&str, String)> = Vec::new();
     let mut offered_first_burst: Option<usize> = None;
+    let mut negotiated_max_conns: Option<u32> = None;
     let mut offered_max_burst: Option<usize> = None;
     for (k, v) in &kvs {
         match k.as_str() {
@@ -696,7 +1089,12 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
             "DefaultTime2Wait" => out_kv.push(("DefaultTime2Wait", "2".into())),
             "DefaultTime2Retain" => out_kv.push(("DefaultTime2Retain", "0".into())),
             "ErrorRecoveryLevel" => out_kv.push(("ErrorRecoveryLevel", "0".into())),
-            "MaxConnections" => out_kv.push(("MaxConnections", "1".into())),
+            "MaxConnections" => {
+                let offered = v.parse::<u32>().unwrap_or(1).max(1);
+                let n = offered.min(cs.max_conns.load(Ordering::Relaxed).clamp(1, 16));
+                negotiated_max_conns = Some(n);
+                out_kv.push(("MaxConnections", n.to_string()));
+            }
             "MaxOutstandingR2T" => out_kv.push(("MaxOutstandingR2T", "1".into())),
             "FirstBurstLength" => {
                 offered_first_burst = v.parse::<usize>().ok();
@@ -707,9 +1105,10 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
             _ => {}
         }
     }
+    let mut negotiated_max_burst: Option<usize> = None;
     if offered_max_burst.is_some() || offered_first_burst.is_some() {
         let max_b = offered_max_burst.map_or(1_048_576, |n| n.clamp(4096, 1_048_576));
-        cs.max_burst_len = max_b;
+        negotiated_max_burst = Some(max_b);
         if offered_max_burst.is_some() {
             out_kv.push(("MaxBurstLength", max_b.to_string()));
         }
@@ -725,11 +1124,60 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
         }
     }
 
+    // Session binding: TSIH 0 starts a new session, anything else adds this connection to it.
+    // Login status detail for class 2 (initiator error) when the login is rejected.
+    let mut reject: Option<u8> = None;
+    if cs.tsih == 0 {
+        let req_tsih = req.u16_at(14);
+        if req_tsih == 0 {
+            let (tsih, s) = cs.sessions.lock().create(cs.exp_cmd_sn(), cs.engine.clone());
+            let _ = s.try_attach(&cs.sh);
+            cs.tsih = tsih;
+            cs.leading = true;
+            let _ = cs.sh.sess.set(s);
+        } else {
+            let found = cs.sessions.lock().get(req_tsih);
+            match found {
+                // 0x0A: session does not exist.
+                Some(s) if s.is_failed() => reject = Some(0x0A),
+                None => reject = Some(0x0A),
+                // 0x06: too many connections on this session.
+                Some(s) if !s.try_attach(&cs.sh) => reject = Some(0x06),
+                Some(s) => {
+                    cs.tsih = req_tsih;
+                    let _ = cs.sh.sess.set(s);
+                }
+            }
+        }
+    }
+
+    // The leading login fixes the session's MaxConnections (RFC 3720 default 1) and
+    // MaxBurstLength (both session-wide keys). They may arrive in a later login PDU than the
+    // one that created the session.
+    if let (true, Some(s)) = (cs.leading, cs.sh.sess.get()) {
+        if let Some(n) = negotiated_max_conns {
+            s.max_conns.store(n, Ordering::Relaxed);
+        }
+        if let Some(b) = negotiated_max_burst {
+            s.max_burst_len.store(b, Ordering::Relaxed);
+        }
+    }
+
     let mut resp = Pdu::new(OP_LOGIN_RESP);
-    resp.set_flags((if transit { 0x80 } else { 0 }) | (csg << 2) | nsg);
     resp.set_isid(&req.isid());
-    resp.set_u16_at(14, 1); // TSIH
     resp.set_itt(req.itt());
+    if let Some(detail) = reject {
+        resp.set_flags((csg << 2) | nsg);
+        resp.bhs[36] = 0x02;
+        resp.bhs[37] = detail;
+        let sn = cs.next_stat_sn();
+        resp.set_u32_at(24, sn);
+        cs.put_cmd_sns(&mut resp);
+        resp.write_to(stream)?;
+        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "login to an existing session rejected"));
+    }
+    resp.set_flags((if transit { 0x80 } else { 0 }) | (csg << 2) | nsg);
+    resp.set_u16_at(14, cs.tsih);
     let sn = cs.next_stat_sn();
     resp.set_u32_at(24, sn);
     cs.put_cmd_sns(&mut resp);
@@ -783,6 +1231,11 @@ fn handle_scsi(
     let sector = engine.sector_size().max(512) as u64;
     let action = scsi::parse_transfer(&cdb, sector);
 
+    // A TMF on another connection may abort this command while it waits for Data-Out.
+    let sess = cs.session();
+    let abort_epoch = sess.as_ref().map_or(0, |s| s.abort_epoch());
+    let aborted = |s: &Option<Arc<Session>>| s.as_ref().is_some_and(|s| s.aborted_since(abort_epoch, itt));
+
     write_buf.clear();
     let data_out_len = match action {
         ScsiAction::Write { len, .. } | ScsiAction::Unmap { param_len: len } => Some(len),
@@ -797,7 +1250,8 @@ fn handle_scsi(
             if write_buf.len() < len {
                 let mut r2t_sn = 0u32;
                 let ttt = cs.ttt_gen.fetch_add(1, Ordering::Relaxed);
-                let burst_max = cs.max_burst_len.max(65_536);
+                // Negotiated value is 4096..=1 MiB; never exceed it in an R2T.
+                let burst_max = cs.session().map_or(1_048_576, |s| s.max_burst_len.load(Ordering::Relaxed));
                 while write_buf.len() < len {
                     let remaining = (len - write_buf.len()).min(burst_max);
                     let mut r2t = Pdu::new(OP_R2T);
@@ -815,8 +1269,12 @@ fn handle_scsi(
                     let mut seq_received = 0usize;
                     while seq_received < remaining {
                         let pdu = loop {
-                            if stop.load(Ordering::SeqCst) {
+                            if stop.load(Ordering::SeqCst) || cs.sh.failed.load(Ordering::SeqCst) {
                                 return Err(io::ErrorKind::Interrupted.into());
+                            }
+                            if aborted(&sess) {
+                                // Aborted tasks get no response (RFC 3720 10.6).
+                                return Ok(());
                             }
                             match Pdu::read_from(stream) {
                                 Ok(p) => break p,
@@ -835,16 +1293,19 @@ fn handle_scsi(
                                     break;
                                 }
                             }
+                            OP_NOP_OUT | OP_TMF_REQ if !pdu.immediate() => {
+                                // Needs a later CmdSN turn; this command holds the current one.
+                                pending.push_back(pdu);
+                            }
                             OP_NOP_OUT => {
-                                cs.advance_cmd_sn(&pdu);
                                 send_nop_in(stream, cs, &pdu)?;
                             }
                             OP_TMF_REQ => {
-                                cs.advance_cmd_sn(&pdu);
                                 let func = pdu.flags() & 0x7F;
                                 let ref_itt = pdu.u32_at(20);
                                 send_tmf_resp(stream, cs, &pdu, 0x00)?;
-                                if (func == 1 && ref_itt == itt) || matches!(func, 2 | 5) {
+                                // ABORT TASK for this command, or a function that aborts all tasks.
+                                if (func == 1 && ref_itt == itt) || matches!(func, 2..=7) {
                                     return Ok(());
                                 }
                             }

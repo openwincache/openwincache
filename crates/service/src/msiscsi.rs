@@ -224,6 +224,26 @@ type FnLoginTarget = unsafe extern "system" fn(
 
 type FnLogoutTarget = unsafe extern "system" fn(unique_session_id: *const IscsiUniqueSessionId) -> u32;
 
+/// `AddIScsiConnectionW` from `um/iscsidsc.h`.
+type FnAddConnection = unsafe extern "system" fn(
+    unique_session_id: *const IscsiUniqueSessionId,
+    reserved: *const c_void,
+    initiator_port_num: u32,
+    target_portal: *const IscsiTargetPortalW,
+    security_flags: u64,
+    login_options: *const IscsiLoginOptions,
+    key_size: u32,
+    key: *const u8,
+    connection_id: *mut IscsiUniqueSessionId,
+) -> u32;
+
+/// Connections per session (MC/S): `OWC_ISCSI_MAX_CONNS` override, else the engine default;
+/// `None` = one connection.
+fn max_conns_setting() -> Option<u32> {
+    let n = openwincache_engine::iscsi::target::max_connections_setting();
+    (n > 1).then_some(n)
+}
+
 pub struct MsIscsiApi {
     dll: HMODULE,
 }
@@ -362,6 +382,24 @@ impl MsIscsiApi {
         ip: &str,
         port: u16,
     ) -> io::Result<IscsiUniqueSessionId> {
+        let max_conns = max_conns_setting();
+        match self.login_loopback(target_iqn, ip, port, max_conns) {
+            Err(e) if max_conns.is_some() => {
+                // An initiator that refuses the MC/S login still gets a working single-connection session.
+                tracing::warn!(error = %e, "MC/S login failed, retrying with one connection");
+                self.login_loopback(target_iqn, ip, port, None)
+            }
+            r => r,
+        }
+    }
+
+    fn login_loopback(
+        &self,
+        target_iqn: &str,
+        ip: &str,
+        port: u16,
+        max_conns: Option<u32>,
+    ) -> io::Result<IscsiUniqueSessionId> {
         let add_fn: FnAddStaticTarget = unsafe {
             let p = GetProcAddress(self.dll, PCSTR(b"AddIScsiStaticTargetW\0".as_ptr()))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "AddIScsiStaticTargetW"))?;
@@ -374,14 +412,16 @@ impl MsIscsiApi {
         };
         let iqn = wide(target_iqn);
         let portal = Self::portal(ip, port);
+        // MC/S: more than one connection per session when max_conns is set.
         let opts = IscsiLoginOptions {
             version: 0,
-            information_specified: 0,
+            // ISCSI_LOGIN_OPTIONS_MAXIMUM_CONNECTIONS
+            information_specified: if max_conns.is_some() { 0x0000_0004 } else { 0 },
             login_flags: 0,
             auth_type: 0,
             header_digest: 0,
             data_digest: 0,
-            maximum_connections: 1,
+            maximum_connections: max_conns.unwrap_or(1),
             default_time2_wait: 2,
             default_time2_retain: 0,
             username_length: 0,
@@ -422,6 +462,9 @@ impl MsIscsiApi {
                 )
             };
             if last_rc == 0 {
+                if let Some(n) = max_conns {
+                    self.add_connections(&sid, &portal, &opts, n - 1);
+                }
                 return Ok(sid);
             }
             tracing::warn!(
@@ -442,6 +485,36 @@ impl MsIscsiApi {
         // Clean up static target entry so failed setup never leaves stale MSiSCSI state behind.
         self.remove_static_target(target_iqn);
         Err(format_isdsc_error("LoginIScsiTargetW", last_rc))
+    }
+
+    /// Adds up to `extra` connections to session `sid` (MC/S). Failures are logged and leave the
+    /// session running with the connections it has.
+    fn add_connections(&self, sid: &IscsiUniqueSessionId, portal: &IscsiTargetPortalW, opts: &IscsiLoginOptions, extra: u32) {
+        let add_fn: FnAddConnection = unsafe {
+            let Some(p) = GetProcAddress(self.dll, PCSTR(b"AddIScsiConnectionW\0".as_ptr())) else {
+                tracing::warn!("AddIScsiConnectionW not found, staying with one connection");
+                return;
+            };
+            std::mem::transmute(p)
+        };
+        let mut added = 0u32;
+        for _ in 0..extra {
+            let mut cid = IscsiUniqueSessionId::default();
+            let rc = unsafe {
+                add_fn(sid, std::ptr::null(), 0xFFFF_FFFF, portal, 0, opts, 0, std::ptr::null(), &mut cid)
+            };
+            if rc != 0 {
+                tracing::warn!(
+                    rc = format_args!("{rc:#010x}"),
+                    name = isdsc_name(rc),
+                    added,
+                    "AddIScsiConnectionW failed"
+                );
+                break;
+            }
+            added += 1;
+        }
+        tracing::info!(connections = added + 1, "iSCSI session connections");
     }
 
     /// Best-effort cleanup of any stale static target entry left behind after an unclean crash.
