@@ -5,6 +5,7 @@ use crate::traits::{BlockDevice, CacheStore};
 use parking_lot::{Mutex, RwLock};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
@@ -13,11 +14,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SECTOR: usize = 512;
+/// Allocation unit of `Backing::Sparse`.
+const SPARSE_CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backing {
     Memory,
     TempFile,
+    /// In-memory image that only stores chunks that were written (unwritten ranges read as zeroes),
+    /// so multi-TiB disks can be simulated. Has no volatile write cache, and full-image snapshots
+    /// (`snapshot_committed`) are only usable at small capacities.
+    Sparse,
 }
 
 /// Crash / fault injection shared between a device and the test harness.
@@ -79,6 +86,7 @@ struct Image {
     capacity: u64,
     mem: Option<RwLock<Vec<u8>>>,
     file: Option<File>,
+    sparse: Option<RwLock<HashMap<u64, Box<[u8]>>>>,
     vol: Option<Mutex<VolState>>,
 }
 
@@ -89,6 +97,7 @@ impl Image {
                 capacity,
                 mem: Some(RwLock::new(vec![0u8; capacity as usize])),
                 file: None,
+                sparse: None,
                 vol: volatile.then(|| {
                     Mutex::new(VolState { persisted: vec![0u8; capacity as usize], pending: Vec::new() })
                 }),
@@ -96,7 +105,16 @@ impl Image {
             Backing::TempFile => {
                 let f = tempfile::tempfile()?;
                 f.set_len(capacity)?;
-                Ok(Image { capacity, mem: None, file: Some(f), vol: None })
+                Ok(Image { capacity, mem: None, file: Some(f), sparse: None, vol: None })
+            }
+            Backing::Sparse => {
+                if volatile {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "volatile_write_cache requires Backing::Memory",
+                    ));
+                }
+                Ok(Image { capacity, mem: None, file: None, sparse: Some(RwLock::new(HashMap::new())), vol: None })
             }
         }
     }
@@ -123,6 +141,15 @@ impl Image {
                 }
                 done += n;
             }
+        } else if let Some(sp) = &self.sparse {
+            let g = sp.read();
+            for (chunk, at, range) in sparse_spans(off, buf.len()) {
+                let out = &mut buf[range];
+                match g.get(&chunk) {
+                    Some(c) => out.copy_from_slice(&c[at..at + out.len()]),
+                    None => out.fill(0),
+                }
+            }
         }
         Ok(())
     }
@@ -139,6 +166,13 @@ impl Image {
             let mut done = 0;
             while done < data.len() {
                 done += f.seek_write(&data[done..], off + done as u64)?;
+            }
+        } else if let Some(sp) = &self.sparse {
+            let mut g = sp.write();
+            for (chunk, at, range) in sparse_spans(off, data.len()) {
+                let src = &data[range];
+                let c = g.entry(chunk).or_insert_with(|| vec![0u8; SPARSE_CHUNK].into_boxed_slice());
+                c[at..at + src.len()].copy_from_slice(src);
             }
         }
         Ok(())
@@ -194,6 +228,22 @@ impl Image {
     }
 }
 
+/// Splits `[off, off + len)` into `(chunk index, offset inside the chunk, range inside the buffer)`.
+fn sparse_spans(off: u64, len: usize) -> impl Iterator<Item = (u64, usize, std::ops::Range<usize>)> {
+    let mut done = 0usize;
+    std::iter::from_fn(move || {
+        if done >= len {
+            return None;
+        }
+        let pos = off + done as u64;
+        let at = (pos % SPARSE_CHUNK as u64) as usize;
+        let n = (SPARSE_CHUNK - at).min(len - done);
+        let span = (pos / SPARSE_CHUNK as u64, at, done..done + n);
+        done += n;
+        Some(span)
+    })
+}
+
 fn simulate(us: u64) {
     if us == 0 {
         return;
@@ -215,6 +265,8 @@ pub struct IoStats {
     pub flushes: AtomicU64,
     pub bytes_read: AtomicU64,
     pub bytes_written: AtomicU64,
+    inflight_reads: AtomicU64,
+    peak_inflight_reads: AtomicU64,
 }
 
 impl IoStats {
@@ -232,6 +284,17 @@ impl IoStats {
     }
     pub fn bytes_written(&self) -> u64 {
         self.bytes_written.load(Ordering::Relaxed)
+    }
+    /// Highest number of reads that were being serviced at the same time.
+    pub fn peak_inflight_reads(&self) -> u64 {
+        self.peak_inflight_reads.load(Ordering::SeqCst)
+    }
+    fn begin_read(&self) {
+        let now = self.inflight_reads.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_inflight_reads.fetch_max(now, Ordering::SeqCst);
+    }
+    fn end_read(&self) {
+        self.inflight_reads.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -447,8 +510,11 @@ impl CacheStore for VirtualCacheStore {
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.faults.check_alive()?;
+        self.stats.begin_read();
         simulate(self.cfg.latency_us);
-        self.image.read(offset, buf)?;
+        let res = self.image.read(offset, buf);
+        self.stats.end_read();
+        res?;
         self.stats.reads.fetch_add(1, Ordering::Relaxed);
         self.stats.bytes_read.fetch_add(buf.len() as u64, Ordering::Relaxed);
         Ok(())
@@ -476,7 +542,7 @@ mod tests {
 
     #[test]
     fn rw_roundtrip_memory_and_tempfile() {
-        for backing in [Backing::Memory, Backing::TempFile] {
+        for backing in [Backing::Memory, Backing::TempFile, Backing::Sparse] {
             let d = VirtualDisk::new(VirtualDiskConfig { capacity_bytes: 1 << 20, backing, ..Default::default() }).unwrap();
             d.write_at(4096, &[7u8; 1024]).unwrap();
             let mut b = [0u8; 1024];
@@ -484,6 +550,25 @@ mod tests {
             assert_eq!(b, [7u8; 1024]);
             assert!(d.read_at((1 << 20) - 10, &mut b).is_err());
         }
+    }
+
+    #[test]
+    fn sparse_disk_handles_multi_tib_and_chunk_crossing_io() {
+        let cap = 20u64 << 40;
+        let cfg = VirtualDiskConfig { capacity_bytes: cap, backing: Backing::Sparse, ..Default::default() };
+        let d = VirtualDisk::new(cfg.clone()).unwrap();
+        let data: Vec<u8> = (0..200_000usize).map(|i| (i % 251) as u8).collect();
+        for off in [(2u64 << 40) - 1000, cap - data.len() as u64] {
+            d.write_at(off, &data).unwrap();
+            let mut b = vec![0xFFu8; data.len()];
+            d.read_at(off, &mut b).unwrap();
+            assert!(b == data, "mismatch at {off}");
+        }
+        let mut b = [0xFFu8; 512];
+        d.read_at(1 << 40, &mut b).unwrap();
+        assert_eq!(b, [0u8; 512], "unwritten ranges read as zeroes");
+        assert!(d.read_at(cap - 511, &mut b).is_err());
+        assert!(VirtualDisk::new(VirtualDiskConfig { volatile_write_cache: true, ..cfg }).is_err());
     }
 
     #[test]

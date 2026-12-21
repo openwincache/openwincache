@@ -71,7 +71,7 @@ fn loopback_iscsi_full_protocol_and_cache_speedup() {
     let (cap16, sec16) = client.read_capacity().unwrap();
     assert_eq!(sec10, 512);
     assert_eq!(sec16, 512);
-    assert_eq!(cap10 as u64, cap16);
+    assert_eq!(cap10, cap16);
     assert_eq!(cap16, (16 * 1024 * 1024) / 512);
 
     // 3. Large R2T write (128 KiB > 64 KiB immediate data) + FUA + Sync

@@ -2,6 +2,7 @@
 
 use crate::iscsi::pdu::*;
 use crate::iscsi::scsi::STATUS_GOOD;
+use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 
@@ -10,6 +11,20 @@ pub struct IscsiInitiatorClient {
     cmd_sn: u32,
     exp_stat_sn: u32,
     itt_gen: u32,
+}
+
+/// Residual overflow: the target had more data than the command asked for. Windows treats this as a
+/// failed command, so the test client does too.
+const FLAG_RESIDUAL_OVERFLOW: u8 = 0x02;
+
+fn check_overflow(p: &Pdu) -> io::Result<()> {
+    if p.flags() & FLAG_RESIDUAL_OVERFLOW != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("target returned {} bytes more than the command requested", p.u32_at(44)),
+        ));
+    }
+    Ok(())
 }
 
 impl IscsiInitiatorClient {
@@ -168,6 +183,9 @@ impl IscsiInitiatorClient {
                 }
                 OP_DATA_IN => {
                     let is_final_status = (p.flags() & 0x01) != 0;
+                    if is_final_status {
+                        check_overflow(&p)?;
+                    }
                     if received.is_none() && is_final_status {
                         self.exp_stat_sn = p.u32_at(24) + 1;
                         if p.bhs[3] != STATUS_GOOD {
@@ -190,6 +208,7 @@ impl IscsiInitiatorClient {
                     if p.bhs[3] != STATUS_GOOD {
                         return Err(io::Error::other(format!("SCSI check condition status={}", p.bhs[3])));
                     }
+                    check_overflow(&p)?;
                     return Ok(received.unwrap_or_default());
                 }
                 op => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected opcode {op:#x}"))),
@@ -199,6 +218,12 @@ impl IscsiInitiatorClient {
 
     pub fn test_unit_ready(&mut self) -> io::Result<()> {
         self.scsi([0; 16], 0, &[]).map(|_| ())
+    }
+
+    /// Sends a data-in control command (`INQUIRY`, `READ CAPACITY`, `MODE SENSE`, ...) whose allocation
+    /// length is already encoded in `cdb`, expecting at most `alloc` bytes back.
+    pub fn control_in(&mut self, cdb: [u8; 16], alloc: u32) -> io::Result<Vec<u8>> {
+        self.scsi(cdb, alloc, &[])
     }
 
     pub fn inquiry(&mut self) -> io::Result<Vec<u8>> {
@@ -244,11 +269,13 @@ impl IscsiInitiatorClient {
         Ok((last + 1, sector))
     }
 
-    pub fn read_capacity_10(&mut self) -> io::Result<(u32, u32)> {
+    /// Returns `(total_sectors, sector_size)`. Disks with 2^32 or more sectors report a last LBA of
+    /// `0xFFFF_FFFF` (use `read_capacity`), i.e. `total_sectors == 1 << 32`.
+    pub fn read_capacity_10(&mut self) -> io::Result<(u64, u32)> {
         let mut cdb = [0u8; 16];
         cdb[0] = 0x25;
         let d = self.scsi(cdb, 8, &[])?;
-        let last = u32::from_be_bytes(d[0..4].try_into().unwrap());
+        let last = u32::from_be_bytes(d[0..4].try_into().unwrap()) as u64;
         let sector = u32::from_be_bytes(d[4..8].try_into().unwrap());
         Ok((last + 1, sector))
     }
@@ -259,6 +286,52 @@ impl IscsiInitiatorClient {
         cdb[2..10].copy_from_slice(&lba.to_be_bytes());
         cdb[10..14].copy_from_slice(&blocks.to_be_bytes());
         self.scsi(cdb, blocks * sector_size, &[])
+    }
+
+    /// Queues every `(lba, blocks)` read at once, like Windows does for sequential I/O, and returns
+    /// the data in request order.
+    pub fn read_blocks_queued(&mut self, reads: &[(u64, u32)], sector_size: u32) -> io::Result<Vec<Vec<u8>>> {
+        let mut out: Vec<Vec<u8>> = reads.iter().map(|r| vec![0u8; (r.1 * sector_size) as usize]).collect();
+        let mut by_itt = HashMap::new();
+        for (i, &(lba, blocks)) in reads.iter().enumerate() {
+            let mut cmd = Pdu::new(OP_SCSI_CMD);
+            cmd.set_flags(0xC0); // F + R
+            let itt = self.next_itt();
+            let csn = self.next_cmd_sn();
+            cmd.set_itt(itt);
+            cmd.set_u32_at(20, blocks * sector_size);
+            cmd.set_u32_at(24, csn);
+            cmd.set_u32_at(28, self.exp_stat_sn);
+            cmd.bhs[32] = 0x88; // READ(16)
+            cmd.bhs[34..42].copy_from_slice(&lba.to_be_bytes());
+            cmd.bhs[42..46].copy_from_slice(&blocks.to_be_bytes());
+            cmd.write_to(&mut self.stream)?;
+            by_itt.insert(itt, i);
+        }
+        while !by_itt.is_empty() {
+            let p = Pdu::read_from(&mut self.stream)?;
+            let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("queued read: {what}"));
+            let &i = by_itt.get(&p.itt()).ok_or_else(|| bad("unknown task tag"))?;
+            let done = match p.opcode() {
+                OP_DATA_IN => {
+                    let off = p.u32_at(40) as usize;
+                    let dst = out[i].get_mut(off..off + p.data.len()).ok_or_else(|| bad("data beyond request"))?;
+                    dst.copy_from_slice(&p.data);
+                    p.flags() & 0x01 != 0
+                }
+                OP_SCSI_RESP => true,
+                _ => return Err(bad("unexpected opcode")),
+            };
+            if done {
+                self.exp_stat_sn = p.u32_at(24) + 1;
+                if p.bhs[3] != STATUS_GOOD {
+                    return Err(io::Error::other(format!("SCSI status {}", p.bhs[3])));
+                }
+                check_overflow(&p)?;
+                by_itt.remove(&p.itt());
+            }
+        }
+        Ok(out)
     }
 
     pub fn write_blocks(&mut self, lba: u64, data: &[u8], sector_size: u32, fua: bool) -> io::Result<()> {
