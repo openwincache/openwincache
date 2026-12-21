@@ -173,7 +173,7 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
                     _ => return ScsiResult::check(0x05, 0x24, 0x00), // INVALID FIELD IN CDB
                 }
             };
-            if alloc > 0 && out.len() > alloc {
+            if out.len() > alloc {
                 out.truncate(alloc);
             }
             ScsiResult::good(out)
@@ -183,7 +183,7 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
             let alloc = u32_be(&cdb[6..10]) as usize;
             let mut d = vec![0u8; 16];
             d[0..4].copy_from_slice(&8u32.to_be_bytes()); // 1 LUN = 8 bytes
-            if alloc > 0 && d.len() > alloc {
+            if d.len() > alloc {
                 d.truncate(alloc);
             }
             ScsiResult::good(d)
@@ -227,7 +227,7 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
                 h
             };
             let alloc = if op == 0x1A { cdb[4] as usize } else { u16_be(&cdb[7..9]) as usize };
-            if alloc > 0 && out.len() > alloc {
+            if out.len() > alloc {
                 out.truncate(alloc);
             }
             ScsiResult::good(out)
