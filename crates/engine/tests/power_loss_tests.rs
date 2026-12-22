@@ -361,7 +361,9 @@ fn background_checkpoints_succeed_under_constant_load() {
     while saved() < 3 {
         assert!(Instant::now() < deadline, "no checkpoint completed while the disk was busy");
         read_block(&eng, i % 200);
-        eng.write((i * 7 % 300) * BS, &sector(i, i), false).unwrap();
+        // Blocks 0..96 are only read: regions written after the last checkpoint are dropped on
+        // reload, so writing everywhere could leave nothing to restore.
+        eng.write((96 + i * 7 % 204) * BS, &sector(i, i), false).unwrap();
         i += 1;
     }
     cut_power(eng, &hdd, &ssd, 6);
