@@ -2,9 +2,10 @@ use openwincache_engine::backend::virtual_dev::{
     Backing, VirtualCacheConfig, VirtualCacheStore, VirtualDisk, VirtualDiskConfig,
 };
 use openwincache_engine::iscsi::{IscsiInitiatorClient, IscsiTargetServer, DEFAULT_TARGET_IQN};
-use openwincache_engine::{CacheEngine, EngineConfig};
+use openwincache_engine::{CacheEngine, EngineConfig, IndexReloadReason};
 use openwincache_protocol::{CacheMode, EnginePolicy, ServiceMode};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -889,5 +890,76 @@ mod mcs {
         assert_eq!((r3.bhs[36], r3.bhs[37]), (0x02, 0x0A));
         srv.shutdown();
         engine.shutdown().unwrap();
+    }
+
+    /// The service is killed and restarted while Windows keeps its disk mounted: Windows logs in again
+    /// on the same port and must find every write it was told is done, flushed or not.
+    #[test]
+    fn initiator_continues_after_the_target_process_died() {
+        for mode in [CacheMode::WriteThrough, CacheMode::WriteBack] {
+            // No volatile write cache: what a killed process wrote stays written.
+            let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+                capacity_bytes: DISK as u64,
+                sector_size: 512,
+                backing: Backing::Memory,
+                ..Default::default()
+            })
+            .unwrap();
+            let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+                capacity_bytes: 4 * 1024 * 1024,
+                backing: Backing::Memory,
+                ..Default::default()
+            })
+            .unwrap();
+            let start = |port: u16| {
+                let cfg = EngineConfig {
+                    cache_mode: mode,
+                    policy: EnginePolicy { defer_write_secs: 3600, ..Default::default() },
+                    ..Default::default()
+                };
+                let engine = CacheEngine::new(hdd.clone(), ssd.clone(), cfg).unwrap();
+                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                (IscsiTargetServer::start(addr, DEFAULT_TARGET_IQN, engine.clone()).unwrap(), engine)
+            };
+            let chunk = |i: u32| vec![i as u8 + 1; 4096];
+
+            let (srv, engine) = start(0);
+            let addr = srv.local_addr();
+            let (mut c, r) = login(addr, 0, 1, 1);
+            let old_tsih = r.u16_at(14);
+            for i in 0..40u32 {
+                // Overlapping writes: the newest one must win.
+                write10(i + 2, 1 + i, i as usize * 2048, 4096, &chunk(i)).write_to(&mut c).unwrap();
+                response(&mut c);
+            }
+            assert_eq!(engine.telemetry().dirty_bytes > 0, mode == CacheMode::WriteBack);
+
+            hdd.faults().crash_now();
+            ssd.faults().crash_now();
+            srv.shutdown();
+            assert!(engine.wait_promotions_idle(Duration::from_secs(10)));
+            drop(engine);
+            hdd.drop_unflushed_and_reset(1);
+            ssd.drop_unflushed_and_reset(2);
+
+            let (srv, engine) = start(addr.port());
+            assert!(!engine.was_clean_start());
+            assert_ne!(engine.index_reload_reason(), IndexReloadReason::FreshLayout);
+            assert_eq!(engine.iscsi_sessions.load(Ordering::Relaxed), 0);
+            // The old session is unknown, so an initiator falls back to a new one with the same ISID.
+            let (_c, r) = login(addr, old_tsih, 1, 41);
+            assert_eq!((r.bhs[36], r.bhs[37]), (0x02, 0x0A));
+            assert_eq!(engine.iscsi_sessions.load(Ordering::Relaxed), 0);
+            let (mut c, r) = login(addr, 0, 1, 41);
+            assert_eq!((r.bhs[36], r.bhs[37]), (0, 0));
+            assert_eq!(engine.iscsi_sessions.load(Ordering::Relaxed), 1);
+            for i in 0..40u32 {
+                read10(i + 2, 41 + i, i as usize * 2048, 2048).write_to(&mut c).unwrap();
+                let (_, data, _) = response(&mut c);
+                assert_eq!(data, chunk(i)[..2048], "{mode:?} write {i}");
+            }
+            srv.shutdown();
+            engine.shutdown().unwrap();
+        }
     }
 }

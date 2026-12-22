@@ -12,6 +12,7 @@ use crate::traits::{BlockDevice, CacheStore};
 use openwincache_protocol::{
     DiskInfo, PartitionInfo, SetupConfig, VolumeInfo, OPENCACHE_GPT_TYPE_GUID,
 };
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io;
 use std::path::Path;
@@ -398,9 +399,28 @@ fn windows_drive_letter() -> Option<char> {
     char::from_u32(buf[0] as u32).map(|c| c.to_ascii_uppercase())
 }
 
+/// Opens a device for metadata IOCTLs only. Without read or write access Windows opens the device
+/// directly instead of going through its file system, so this returns even while the file system is
+/// stuck waiting for a disk that does not answer (our own iSCSI disk after a service crash).
+fn open_query_only(path: &str) -> io::Result<HANDLE> {
+    let w = wide(path);
+    unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            HANDLE::default(),
+        )
+    }
+    .map_err(werr)
+}
+
 fn volume_extents(letter: char) -> Vec<(u32, u64, u64)> {
     let path = format!(r"\\.\{}:", letter);
-    let Ok(h) = open_read_or_query(&path) else { return vec![] };
+    let Ok(h) = open_query_only(&path) else { return vec![] };
     let h = OwnedHandle(h);
     let mut out = vec![0u8; 4096];
     match ioctl(h.0, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, &mut out) {
@@ -419,13 +439,12 @@ pub fn list_disk_volume_mounts(disk_number: u32) -> io::Result<Vec<(String, u64)
     require_physical()?;
     let mut out = Vec::new();
     for letter in 'A'..='Z' {
-        if !Path::new(&format!("{}:\\", letter)).exists() {
-            continue;
-        }
-        if let Some((_, start_offset, _)) =
-            volume_extents(letter).into_iter().find(|e| e.0 == disk_number)
-        {
-            out.push((format!("{}:", letter), start_offset));
+        // Find the disk first: `exists` hangs on volumes of an iSCSI disk that does not answer.
+        let extent = volume_extents(letter).into_iter().find(|e| e.0 == disk_number);
+        if let Some((_, start_offset, _)) = extent {
+            if Path::new(&format!("{}:\\", letter)).exists() {
+                out.push((format!("{}:", letter), start_offset));
+            }
         }
     }
     Ok(out)
@@ -446,8 +465,20 @@ pub fn volume_partition_offset(drive_letter: &str) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "volume extent not found"))
 }
 
+/// Returns `true` if `disk_number` is OpenWinCache's own loopback iSCSI disk.
+fn is_own_virtual_disk(disk_number: u32) -> bool {
+    open_query_only(&physical_path(disk_number)).is_ok_and(|raw| {
+        let h = OwnedHandle(raw);
+        let desc = disk_storage_descriptor(h.0);
+        is_openwincache_virtual_disk(&desc.vendor, &desc.model)
+    })
+}
+
 /// Every mounted drive letter with the physical disks its volume spans, plus the Windows letter.
 /// Scanned once and shared so callers never re-probe `A:`..`Z:` for every disk.
+///
+/// Letters on OpenWinCache's own iSCSI disk are left out without touching their file system: after a
+/// crash it answers nothing until this service is back, so waiting for it would deadlock the start.
 struct MountScan {
     letters: Vec<(char, Vec<u32>)>,
     windows_letter: Option<char>,
@@ -455,9 +486,11 @@ struct MountScan {
 
 impl MountScan {
     fn new() -> Self {
+        let mut own: HashMap<u32, bool> = HashMap::new();
         let letters = ('A'..='Z')
-            .filter(|l| Path::new(&format!("{l}:\\")).exists())
             .map(|l| (l, volume_disks(l)))
+            .filter(|(_, disks)| !disks.iter().any(|&n| *own.entry(n).or_insert_with(|| is_own_virtual_disk(n))))
+            .filter(|(l, _)| Path::new(&format!("{l}:\\")).exists())
             .collect();
         MountScan { letters, windows_letter: windows_drive_letter() }
     }
