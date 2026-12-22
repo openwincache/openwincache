@@ -37,6 +37,8 @@ $CacheGb    = 2
 
 $script:Files = @{}             # path -> SHA-256 of everything that must survive
 $script:DiskNumber = $null
+$script:Offsets = @{}           # drive letter -> partition offset
+$script:Problems = @()          # failures the test could work around to check the remaining steps
 $script:StartTime = Get-Date
 
 # ---------------------------------------------------------------- helpers
@@ -241,14 +243,41 @@ function Wait-Cached {
     Assert ([bool](Get-Disk -Number $script:DiskNumber).IsOffline) 'the original drive is offline while cached'
 }
 
-function Wait-Uncached {
+function Wait-Uncached([string]$When) {
+    Wait-For 'the original drive is online' 30 {
+        Update-HostStorageCache
+        -not (Get-Disk -Number $script:DiskNumber).IsOffline
+    }
     foreach ($l in $Letters) {
-        Wait-For "${l}: is back on the original drive" 60 {
+        $isBack = {
             Update-HostStorageCache
             (Get-BusType $l) -eq 'File Backed Virtual' -and (Test-Path "${l}:\data")
         }
+        try { Wait-For "${l}: is back on the original drive" 30 $isBack }
+        catch {
+            # Record it, give the letter back by hand and go on, so one run checks every step.
+            $script:Problems += "${l}: did not come back on the original drive $When"
+            Write-Host "  PROBLEM: $($script:Problems[-1])"
+            Show-MountState
+            Get-Partition -DiskNumber $script:DiskNumber | Where-Object { $_.Offset -eq $script:Offsets[$l] } |
+                Set-Partition -NewDriveLetter $l
+            Wait-For "${l}: works after assigning the letter by hand" 30 $isBack
+        }
     }
-    Assert (-not (Get-Disk -Number $script:DiskNumber).IsOffline) 'the original drive is online'
+}
+
+function Show-MountState {
+    $out = @(Get-Disk | Format-Table Number, FriendlyName, BusType, IsOffline, OperationalStatus -AutoSize | Out-String -Width 200)
+    $out += Get-Partition | Format-Table DiskNumber, PartitionNumber, DriveLetter, Offset, Guid, AccessPaths -AutoSize | Out-String -Width 300
+    $out += & mountvol.exe
+    $out += Get-PnpDevice -Class Volume, DiskDrive -ErrorAction SilentlyContinue |
+        Format-Table Status, Present, InstanceId -AutoSize | Out-String -Width 300
+    # Shows which partition Windows has each drive letter reserved for.
+    $key = Get-Item 'HKLM:\SYSTEM\MountedDevices'
+    foreach ($name in $key.GetValueNames()) {
+        $out += '{0} = {1}' -f $name, [BitConverter]::ToString($key.GetValue($name))
+    }
+    ($out -join "`n") -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Write-Host "    $_" }
 }
 
 function New-TestFiles([string]$Prefix, [int]$Count, [int]$Size, [int]$Seed) {
@@ -354,7 +383,8 @@ try {
         & fsutil.exe usn createjournal m=33554432 a=4194304 "${l}:" | Out-Null
         Assert ($LASTEXITCODE -eq 0) "${l}: has a change journal"
     }
-    Assert ((Get-Partition -DriveLetter $FarLetter).Offset -gt 2TB) "${FarLetter}: is beyond the 2 TB boundary"
+    foreach ($l in $Letters) { $script:Offsets[$l] = (Get-Partition -DriveLetter $l).Offset }
+    Assert ($script:Offsets[$FarLetter] -gt 2TB) "${FarLetter}: is beyond the 2 TB boundary"
     New-TestFiles -Prefix 'seed' -Count 32 -Size 4MB -Seed 1000
     Assert-FilesIntact 'before installing'
 
@@ -409,6 +439,19 @@ try {
     Assert ($written -ge 16 * 2MB) "flush wrote the data to the hard drive ($([int]($written / 1MB)) MB)"
     Assert-FilesIntact 'after the flush'
 
+    Section 'Stop and start normally'
+    $usedBefore = (Get-Telemetry).cache_used_bytes
+    Invoke-Cli service stop
+    Wait-Uncached 'after a normal stop'
+    Assert-FilesIntact 'on the original drive after a normal stop'
+    Invoke-Cli service start
+    Wait-Cached
+    Assert-FilesIntact 'after a normal restart'
+    # Informational: Windows itself may write to the drive while the cache is off.
+    Get-Content (Join-Path $env:ProgramData 'OpenWinCache\logs\openwincache-svc.log') | Where-Object { $_ -match 'reload_reason|USN' } |
+        Select-Object -Last 3 | ForEach-Object { Write-Host "  log: $_" }
+    Write-Host "  the cache held $([int]($usedBefore / 1MB)) MB before the stop"
+
     Section 'Kill the service while files are being written'
     foreach ($l in $Letters) { New-Item -ItemType Directory -Path "${l}:\crash" | Out-Null }
     $oldPid = Get-ServicePid
@@ -422,16 +465,18 @@ try {
     Assert ($dirty -gt 0) "unflushed data is in the journal at the moment of the crash ($([int]($dirty / 1MB)) MB)"
     & taskkill.exe /F /PID $oldPid | Out-Null
     Assert ($LASTEXITCODE -eq 0) 'the service process was killed'
+    $killed = Get-Date
     Wait-For 'Windows restarted the service' 90 { $p = Get-ServicePid; $p -ne 0 -and $p -ne $oldPid }
     if (-not $writer.Finish(90000)) { Write-Host '  note: the writer is still blocked in Windows I/O' }
     Write-Host "  writer: $($writer.Confirmed.Count) files confirmed, $($writer.StopReason)"
     Wait-Cached
+    Write-Host "  the drive was back $([int]((Get-Date) - $killed).TotalSeconds) s after the crash"
     foreach ($e in $writer.Confirmed.GetEnumerator()) { $script:Files[$e.Key] = $e.Value }
     Assert-FilesIntact 'after the crash'
 
     Section 'Stop the service and use the drive without the cache'
     Invoke-Cli service stop
-    Wait-Uncached
+    Wait-Uncached 'after a crash and a normal stop'
     Assert-FilesIntact 'on the original drive'
     Assert-Chkdsk
     # Change files the cache has copies of, to prove it never serves the old content.
@@ -461,7 +506,7 @@ try {
     Wait-For 'the service and program files are gone' 120 {
         -not (Get-Service OpenWinCache -ErrorAction SilentlyContinue) -and -not (Test-Path $uninstaller) -and -not (Test-Path $Cli)
     }
-    Wait-Uncached
+    Wait-Uncached 'after uninstalling'
     Assert (@(Get-IscsiSession -ErrorAction SilentlyContinue).Count -eq 0) 'no iSCSI connection is left behind'
     Assert-FilesIntact 'after uninstalling'
     Assert-Chkdsk
@@ -469,6 +514,7 @@ try {
         Where-Object { $_.ProviderName -match 'Ntfs' })
     Assert ($corrupt.Count -eq 0) 'Windows logged no NTFS corruption'
 
+    if ($script:Problems.Count -gt 0) { throw "FAILED: $($script:Problems -join '; ')" }
     Section 'PASSED'
 } catch {
     $failed = $true
