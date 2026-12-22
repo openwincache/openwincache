@@ -363,7 +363,8 @@ try {
     "create vdisk file=`"$VhdPath`" maximum=$DiskSizeMb type=expandable" | Set-Content -Path $dpScript -Encoding Ascii
     $dpOut = & diskpart.exe /s $dpScript
     if ($LASTEXITCODE -ne 0) { throw "diskpart failed: $($dpOut -join ' ')" }
-    Mount-DiskImage -ImagePath $VhdPath -NoDriveLetter | Out-Null
+    # Not -NoDriveLetter: Windows would then give this disk no letters when it comes back online either.
+    Mount-DiskImage -ImagePath $VhdPath | Out-Null
     $script:DiskNumber = [int](Get-DiskImage -ImagePath $VhdPath).Number
     $disk = Get-Disk -Number $script:DiskNumber
     # Never format anything except the disk created above.
@@ -447,10 +448,16 @@ try {
     Invoke-Cli service start
     Wait-Cached
     Assert-FilesIntact 'after a normal restart'
-    # Informational: Windows itself may write to the drive while the cache is off.
-    Get-Content (Join-Path $env:ProgramData 'OpenWinCache\logs\openwincache-svc.log') | Where-Object { $_ -match 'reload_reason|USN' } |
-        Select-Object -Last 3 | ForEach-Object { Write-Host "  log: $_" }
-    Write-Host "  the cache held $([int]($usedBefore / 1MB)) MB before the stop"
+    # Nothing changed on the drive, so the cache must still be usable.
+    $log = @(Get-Content (Join-Path $env:ProgramData 'OpenWinCache\logs\openwincache-svc.log'))
+    $started = [string]($log | Where-Object { $_ -match 'reload_reason=' } | Select-Object -Last 1)
+    if ($started -match 'reloaded=true') {
+        Write-Host "  ok: a normal stop and start kept the cache ($([int]($usedBefore / 1MB)) MB before the stop)"
+    } else {
+        $script:Problems += 'the cache was discarded after a normal stop'
+        Write-Host "  PROBLEM: $($script:Problems[-1])"
+        $log | Where-Object { $_ -match 'reload_reason=|USN' } | Select-Object -Last 3 | ForEach-Object { Write-Host "  log: $_" }
+    }
 
     Section 'Kill the service while files are being written'
     foreach ($l in $Letters) { New-Item -ItemType Directory -Path "${l}:\crash" | Out-Null }
