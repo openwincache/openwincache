@@ -1211,8 +1211,8 @@ fn hash_volume_usns(entries: &[(&str, UsnState)]) -> Option<u64> {
     })
 }
 
-/// Flushes, best-effort locks + dismounts each volume in `drives`, and captures the deterministic
-/// NTFS USN journal token *while locked* so no writes race between USN capture and iSCSI logout.
+/// Flushes each volume in `drives`, captures the deterministic NTFS USN journal token, then
+/// best-effort locks + dismounts it. A write after the capture makes the next start begin cold.
 fn flush_dismount_and_compute_usn_token(drives: &[String]) -> Option<u64> {
     let sorted = normalize_sorted_drives(drives);
     if sorted.is_empty() {
