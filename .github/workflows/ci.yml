@@ -40,12 +40,17 @@ jobs:
         shell: pwsh
         timeout-minutes: 25
         run: ./scripts/ci-live-windows-test.ps1
+      # Separate from the script so the service log is also kept when the test times out.
+      - name: Collect the service log
+        if: failure()
+        shell: pwsh
+        run: |
+          $logs = "$env:ProgramData\OpenWinCache\logs"
+          if (Test-Path $logs) { Copy-Item $logs "$env:RUNNER_TEMP\owc-live\service-logs" -Recurse -Force }
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: live-windows-test-logs
-          path: |
-            ${{ runner.temp }}/owc-live
-            C:/ProgramData/OpenWinCache/logs
+          path: ${{ runner.temp }}/owc-live
           if-no-files-found: ignore

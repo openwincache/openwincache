@@ -308,8 +308,6 @@ function Save-Diagnostics {
         try { & $steps[$name] | Out-String -Width 300 | Set-Content -Path (Join-Path $WorkDir $name) -Encoding UTF8 }
         catch { Write-Host "  (no ${name}: $($_.Exception.Message))" }
     }
-    $logs = Join-Path $env:ProgramData 'OpenWinCache\logs'
-    if (Test-Path $logs) { Copy-Item $logs (Join-Path $WorkDir 'service-logs') -Recurse -Force }
 }
 
 # ---------------------------------------------------------------- test
@@ -352,6 +350,9 @@ try {
     foreach ($l in $Letters) {
         Format-Volume -DriveLetter $l -FileSystem NTFS -NewFileSystemLabel "OWC-$l" -Confirm:$false | Out-Null
         New-Item -ItemType Directory -Path "${l}:\data" | Out-Null
+        # With a change journal the app can tell whether files changed while the cache was off.
+        & fsutil.exe usn createjournal m=33554432 a=4194304 "${l}:" | Out-Null
+        Assert ($LASTEXITCODE -eq 0) "${l}: has a change journal"
     }
     Assert ((Get-Partition -DriveLetter $FarLetter).Offset -gt 2TB) "${FarLetter}: is beyond the 2 TB boundary"
     New-TestFiles -Prefix 'seed' -Count 32 -Size 4MB -Seed 1000
@@ -384,16 +385,19 @@ try {
     Assert (Test-Path $ConfigPath) 'the setup was saved'
 
     Section 'Read through the cache'
-    Assert-FilesIntact 'on the first read'
-    Assert-FilesIntact 'on the second read'
-    Start-Sleep -Seconds 3   # blocks are copied to the cache in the background
-    $before = Get-Telemetry
-    Assert-FilesIntact 'on the third read'
-    $after = Get-Telemetry
+    # Blocks are copied to the cache in the background, and extra ones are skipped when reads outpace
+    # that. The virtual drive is as fast as the SSD, so filling the cache takes several passes.
     $total = ($script:Files.Keys | Get-Item | Measure-Object Length -Sum).Sum
-    $ssd = $after.bytes_read_from_ssd - $before.bytes_read_from_ssd
-    $pct = [int](100 * $ssd / $total)
-    Assert ($ssd -ge $total / 2) "repeated reads come from the cache ($pct% of the data)"
+    $pct = 0
+    for ($pass = 1; $pass -le 15 -and $pct -lt 90; $pass++) {
+        $before = Get-Telemetry
+        Assert-FilesIntact "on read $pass"
+        $after = Get-Telemetry
+        $pct = [int](100 * ($after.bytes_read_from_ssd - $before.bytes_read_from_ssd) / $total)
+        Write-Host "  read ${pass}: $pct% from the cache, $($after.promotions) blocks cached so far, $($after.promotions_dropped) skipped"
+        Start-Sleep -Milliseconds 500
+    }
+    Assert ($pct -ge 90) "repeated reads come from the cache ($pct% of the data)"
 
     Section 'Write-back and flush'
     $before = Get-Telemetry
@@ -442,8 +446,11 @@ try {
     Assert-FilesIntact 'after files changed while the cache was off'
 
     Section 'Install again over the running version (upgrade)'
+    $usedBefore = (Get-Telemetry).cache_used_bytes
     Install-App 'setup-upgrade.log'
     Wait-Cached
+    $usedAfter = (Get-Telemetry).cache_used_bytes
+    Assert ($usedAfter -ge $usedBefore / 2) "the upgrade kept the cache ($([int]($usedBefore / 1MB)) MB before, $([int]($usedAfter / 1MB)) MB after)"
     Assert-FilesIntact 'after the upgrade'
 
     Section 'Uninstall'
