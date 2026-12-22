@@ -86,7 +86,7 @@ The "hard drive" is a 3 TB expandable VHDX with one partition at the start and o
 
 1. Silent install, then setup in write-back mode over the same named pipe the desktop app uses.
 2. Repeated reads (must come from the cache), new writes, and an explicit flush.
-3. A normal stop and start. The drive letters must return to the original drive, and the cache must be kept.
+3. A normal stop and start. The drive letters must return to the original drive. The cache starts empty afterwards, because Windows writes NTFS metadata when it mounts that drive.
 4. The service is killed while files are being written. Windows must restart it, and every file that was flushed must survive.
 5. Clean stop, `chkdsk`, and files changed while the cache is off (the cache must not serve old content).
 6. Upgrade over the running version, then uninstall with writes still pending. The drive must come back Online, with no iSCSI connection left behind.
