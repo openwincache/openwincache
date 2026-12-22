@@ -1,6 +1,6 @@
 # OpenWinCache — Virtual Sandbox & Testing Guide
 
-All automated tests, benchmarks, and crash-fuzz suites run in **Virtual Sandbox Mode** without administrator privileges, without touching any physical disk (`\\.\PhysicalDriveN`), and without modifying Windows Services, registry keys, or `MSiSCSI` settings.
+All local automated tests, benchmarks, and crash-fuzz suites run in **Virtual Sandbox Mode** without administrator privileges, without touching any physical disk (`\\.\PhysicalDriveN`), and without modifying Windows Services, registry keys, or `MSiSCSI` settings.
 
 ---
 
@@ -78,9 +78,27 @@ cargo run -p openwincache-cli -- --sandbox shutdown
 
 ---
 
-## 4. Future Live-Windows Validation (Disposable VM Only)
+## 4. Live Windows Test (GitHub Actions Only)
 
-The virtual sandbox tests our iSCSI target with our own client. It does **not** cover the real Microsoft initiator (`msiscsi.sys`), `PhysicalDiskBackend`, NTFS on the cached disk, reboots, sleep, or real hard drive speed. When a bug is found on real Windows, add the request pattern that triggered it to `windows_compat_tests.rs`.
+The virtual sandbox tests our iSCSI target with our own client. The CI job `live-windows-test` covers what it cannot: the real installer, the real service, the Microsoft initiator (`msiscsi.sys`), `PhysicalDiskBackend`, and NTFS. It runs `scripts/ci-live-windows-test.ps1` on a GitHub-hosted runner, a VM that is deleted after the job. The script refuses to run anywhere else.
+
+The "hard drive" is a 3 TB expandable VHDX with one partition at the start and one beyond the 2 TB boundary. Files are read without Windows' RAM cache and compared by SHA-256 after each step:
+
+1. Silent install, then setup in write-back mode over the same named pipe the desktop app uses.
+2. Repeated reads (must come from the cache), new writes, and an explicit flush.
+3. The service is killed while files are being written. Windows must restart it, and every file that was flushed must survive.
+4. Clean stop, `chkdsk`, and files changed while the cache is off (the cache must not serve old content).
+5. Upgrade over the running version, then uninstall with writes still pending. The drive must come back Online, with no iSCSI connection left behind.
+
+When the job fails, download `live-windows-test-logs` from the workflow run (setup logs, service log, disk state, and Windows event log).
+
+Runners use Windows Server, whose default SAN policy keeps new iSCSI disks offline. The script sets `OnlineAll`, the default on desktop Windows.
+
+---
+
+## 5. Remaining Manual Validation (Disposable VM Only)
+
+The live test does **not** cover reboots, sleep, real power loss, or real hard drive speed. When a bug is found on real Windows, add the request pattern that triggered it to `windows_compat_tests.rs`.
 
 Before any production beta release, Phase 0 real-OS integration should be validated inside a **disposable Windows 10/11 VM with an attached secondary VHDX disk** (never on a developer's primary host):
 1. Attach a dummy NTFS VHDX as `PhysicalDrive1`. Use a dynamically expanding VHDX larger than 2 TB so large-disk handling is covered.

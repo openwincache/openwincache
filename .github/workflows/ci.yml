@@ -16,3 +16,36 @@ jobs:
         run: cargo build --workspace
       - name: Run virtual sandbox tests (unit, iSCSI loopback, Named Pipe IPC, 220-iter crash-fuzz)
         run: cargo test --workspace
+
+  # Installs the real app and caches a virtual hard drive through the Microsoft iSCSI initiator.
+  # Needs no secrets, so it is safe for pull requests from forks. See docs/TESTING.md.
+  live-windows-test:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup" }
+          }
+      - name: Build the installer
+        run: cargo installer
+      - name: Install and test on real Windows (iSCSI, NTFS, crash, upgrade, uninstall)
+        shell: pwsh
+        timeout-minutes: 25
+        run: ./scripts/ci-live-windows-test.ps1
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-windows-test-logs
+          path: |
+            ${{ runner.temp }}/owc-live
+            C:/ProgramData/OpenWinCache/logs
+          if-no-files-found: ignore

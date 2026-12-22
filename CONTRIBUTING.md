@@ -37,5 +37,5 @@ See [docs/TESTING.md](docs/TESTING.md) and [docs/ARCHITECTURE.md](docs/ARCHITECT
 
 1. Fork or branch off `main` using a short descriptive branch name (`feat/...`, `fix/...`, `docs/...`, `chore/...`).
 2. Follow [Conventional Commits](https://www.conventionalcommits.org/) for PR titles and commit messages (e.g., `feat(engine): ...`, `fix(ui): ...`, `docs: ...`).
-3. Ensure `cargo test-all` passes locally and CI (`windows-test`) is green.
+3. Ensure `cargo test-all` passes locally and CI (`windows-test` and `live-windows-test`) is green.
 4. Keep PRs focused and include regression tests for engine, journal, IPC, or iSCSI fixes.

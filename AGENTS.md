@@ -6,6 +6,7 @@ Read this before modifying or running code in `openwincache`.
 
 1. **NEVER touch physical disks during dev or tests.** Do not open, partition, format, or offline any `\\.\PhysicalDriveN`, and do not call `openwincache_engine::backend::windows_disk::allow_physical_access()` in tests, examples, or sandbox paths.
 2. **NEVER install Windows Services (`sc.exe`), modify `MSiSCSI`, or alter system registry/PATH** during automated testing or local dev runs. All dev environment activation is session-local via `. .\scripts\dev-env.ps1`.
+   - **Only exception to rules 1 and 2:** `scripts/ci-live-windows-test.ps1`, which runs on GitHub-hosted runners (VMs deleted after each job) against a VHDX it creates itself. Never run it elsewhere, and never weaken or bypass its guard.
 3. **Leave zero lingering state.** Any spawned `openwincache-svc` sandbox process must be shut down cleanly (`IpcRequest::Shutdown` or Ctrl+C), and tests must use `VirtualDisk` / `VirtualCacheStore` or delete-on-close `tempfile` handles.
 
 ---
@@ -24,6 +25,7 @@ Read this before modifying or running code in `openwincache`.
 - `crates/tray` (`openwincache-tray`): Raw Win32 notification-area icon (status, open UI, Start with Windows, Exit = stop service). No GUI framework.
 - `crates/protocol/src/svcctl.rs` / `instance.rs`: SCM start/stop/query client and UI↔tray named mutex/events.
 - `.github/release-notes/`: User-facing release notes (`v<version>.md`) written in simple, non-technical English (used by both GitHub Releases and the app's offline "What's new" popup).
+- `scripts/ci-live-windows-test.ps1`: End-to-end test of the installed app on a GitHub-hosted runner (CI job `live-windows-test`).
 - `docs/ARCHITECTURE.md`: Full technical architecture and design specs.
 - `docs/TESTING.md`: Sandbox, benchmark, and crash-fuzz instructions.
 
