@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The updater's own hasher, so the published checksum never depends on external tools.
+#[path = "../../crates/ui/src/updater/sha256.rs"]
+mod sha256;
+
 #[derive(Parser)]
 #[command(name = "xtask", about = "OpenWinCache workspace task runner")]
 struct Cli {
@@ -453,19 +457,21 @@ fn main() -> Result<()> {
                 .join("target")
                 .join("installer")
                 .join(format!("OpenWinCache-{ver}-x64-Setup.exe"));
-            let sz = std::fs::metadata(&setup_exe).map(|m| m.len()).unwrap_or(0);
+            let sz = std::fs::metadata(&setup_exe)
+                .with_context(|| format!("installer not found at {}", setup_exe.display()))?
+                .len();
             println!(
                 "==> Installer ready: {} ({:.2} MiB)",
                 setup_exe.display(),
                 sz as f64 / 1_048_576.0
             );
-            if let Ok(hash) = sha256_file(&setup_exe) {
-                let sums = root.join("target").join("installer").join("SHA256SUMS.txt");
-                let line = format!("{hash}  OpenWinCache-{ver}-x64-Setup.exe\n");
-                let _ = std::fs::write(&sums, &line);
-                println!("    SHA-256: {hash}");
-                println!("    Saved checksum to {}", sums.display());
-            }
+            // The in-app updater verifies downloads against this file, so a release must have it.
+            let hash = sha256::sha256_file_hex(&setup_exe).context("failed to hash the installer")?;
+            let sums = root.join("target").join("installer").join("SHA256SUMS.txt");
+            std::fs::write(&sums, format!("{hash}  OpenWinCache-{ver}-x64-Setup.exe\n"))
+                .with_context(|| format!("failed to write {}", sums.display()))?;
+            println!("    SHA-256: {hash}");
+            println!("    Saved checksum to {}", sums.display());
         }
     }
 
@@ -524,19 +530,4 @@ fn find_iscc() -> Option<PathBuf> {
         candidates.push(PathBuf::from(local).join(r"Programs\Inno Setup 6\ISCC.exe"));
     }
     candidates.into_iter().find(|p| p.is_file())
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let out = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash.ToLower()", path.display()),
-        ])
-        .output()
-        .context("failed to compute SHA-256 via PowerShell")?;
-    if !out.status.success() {
-        bail!("Get-FileHash failed");
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
