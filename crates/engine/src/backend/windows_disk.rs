@@ -799,14 +799,15 @@ pub fn set_disk_offline(disk_number: u32, offline: bool) -> io::Result<()> {
     Err(last_err.unwrap_or_else(|| io::Error::other("failed to change disk offline state")))
 }
 
-/// Flushes a mounted volume, captures its NTFS USN journal position, attempts a best-effort
-/// `FSCTL_LOCK_VOLUME`, and cleanly dismounts the volume (`FSCTL_DISMOUNT_VOLUME`) if locked before
-/// releasing the handle so `LogoutIScsiTarget` succeeds cleanly without surprise-removal `$LogFile`
-/// replay.
+/// Flushes a mounted volume, attempts a best-effort `FSCTL_LOCK_VOLUME`, captures its NTFS USN
+/// journal position *while locked* (preventing races between USN capture and iSCSI logout), and
+/// cleanly dismounts the volume (`FSCTL_DISMOUNT_VOLUME`) if locked before releasing the handle
+/// so `LogoutIScsiTarget` succeeds cleanly without surprise-removal `$LogFile` replay.
 ///
-/// The journal is read *before* locking because the query fails with `ERROR_NOT_READY` on a locked
-/// volume. A write that slips in between only makes the captured position too old, so the next start
-/// sees a mismatch and begins with an empty cache instead of trusting stale blocks.
+/// On a locked volume the journal query fails with `ERROR_NOT_READY`, so the next start begins with an
+/// empty cache. Do not "fix" that by reading the journal before locking: when Windows mounts the
+/// original drive, NTFS also writes metadata (such as `$LogFile`) that the journal never records, so a
+/// matching position does not prove that cached metadata blocks are still current.
 ///
 /// Volume operations never touch a `PhysicalDrive` directly.
 pub fn flush_dismount_and_query_usn(
@@ -819,8 +820,8 @@ pub fn flush_dismount_and_query_usn(
     }
     let h = OwnedHandle(open_rw_meta(&format!(r"\\.\{l}"))?);
     unsafe { FlushFileBuffers(h.0) }.map_err(werr)?;
-    let usn = if query_usn { Some(query_usn_journal_handle(h.0)) } else { None };
     let locked = ioctl(h.0, FSCTL_LOCK_VOLUME, None, &mut []).is_ok();
+    let usn = if query_usn { Some(query_usn_journal_handle(h.0)) } else { None };
     if locked {
         let _ = ioctl(h.0, FSCTL_DISMOUNT_VOLUME, None, &mut []);
     }
