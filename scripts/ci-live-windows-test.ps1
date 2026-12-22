@@ -159,6 +159,12 @@ function Assert([bool]$Condition, [string]$Message) {
     Write-Host "  ok: $Message"
 }
 
+# Records a failure but lets the remaining steps run; the test still fails at the end.
+function Add-Problem([string]$Message) {
+    $script:Problems += $Message
+    Write-Host "  PROBLEM: $Message"
+}
+
 function Wait-For([string]$What, [int]$TimeoutSec, [scriptblock]$Condition) {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     $lastError = ''
@@ -256,8 +262,7 @@ function Wait-Uncached([string]$When) {
         try { Wait-For "${l}: is back on the original drive" 30 $isBack }
         catch {
             # Record it, give the letter back by hand and go on, so one run checks every step.
-            $script:Problems += "${l}: did not come back on the original drive $When"
-            Write-Host "  PROBLEM: $($script:Problems[-1])"
+            Add-Problem "${l}: did not come back on the original drive $When"
             Show-MountState
             Get-Partition -DiskNumber $script:DiskNumber | Where-Object { $_.Offset -eq $script:Offsets[$l] } |
                 Set-Partition -NewDriveLetter $l
@@ -467,10 +472,23 @@ try {
     Assert ($LASTEXITCODE -eq 0) 'the service process was killed'
     $killed = Get-Date
     Wait-For 'Windows restarted the service' 90 { $p = Get-ServicePid; $p -ne 0 -and $p -ne $oldPid }
+    # Windows must reconnect to the disk it still has mounted, so running programs only see a pause. One
+    # file may have been confirmed just before the kill but counted after it.
+    $before = $writer.Confirmed.Count + 1
+    $deadline = $killed.AddSeconds(120)
+    while (-not $writer.StopReason -and $writer.Confirmed.Count -le $before -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    $pause = [int]((Get-Date) - $killed).TotalSeconds
+    if ($writer.StopReason) { Add-Problem "a program writing files got an error $pause s after the crash ($($writer.StopReason))" }
+    elseif ($writer.Confirmed.Count -le $before) { Add-Problem "a program writing files was still blocked $pause s after the crash" }
+    elseif ($pause -gt 30) { Add-Problem "the drive took $pause s to come back after the crash" }
+    else { Write-Host "  ok: a program writing files continued without an error $pause s after the crash" }
+    Wait-Cached
     if (-not $writer.Finish(90000)) { Write-Host '  note: the writer is still blocked in Windows I/O' }
     Write-Host "  writer: $($writer.Confirmed.Count) files confirmed, $($writer.StopReason)"
-    Wait-Cached
-    Write-Host "  the drive was back $([int]((Get-Date) - $killed).TotalSeconds) s after the crash"
+    Get-Content (Join-Path $env:ProgramData 'OpenWinCache\logs\openwincache-svc.log') |
+        Where-Object { $_ -match 'waited for Windows to reconnect|logging out existing' } | ForEach-Object { Write-Host "  log: $_" }
     foreach ($e in $writer.Confirmed.GetEnumerator()) { $script:Files[$e.Key] = $e.Value }
     Assert-FilesIntact 'after the crash'
 
