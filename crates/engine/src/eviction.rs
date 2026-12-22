@@ -5,7 +5,7 @@ use crate::superblock::{INDEX_ENTRY_BYTES, INDEX_HEADER_BYTES};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 const SHARDS: usize = 64;
 const Q_SMALL: u8 = 0;
@@ -54,6 +54,9 @@ type BlockSet = HashSet<u64, BlockBuildHasher>;
 struct Entry {
     slot: u32,
     content_crc: u32,
+    /// `false` for blocks restored from a persisted index until their slot was checked against
+    /// `content_crc`: the slot may have been reused after that index was written.
+    verified: AtomicBool,
     ticket: u64,
     queue: AtomicU8,
     freq: AtomicU8,
@@ -71,6 +74,15 @@ struct EvictState {
     free: Vec<u32>,
     small_target: usize,
     ghost_cap: usize,
+}
+
+/// A resident block found by [`S3FifoCache::lookup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheHit {
+    pub slot: u32,
+    pub gen: u32,
+    /// CRC32C the full block must match before its data may be used (`None` once verified).
+    pub unverified_crc: Option<u32>,
 }
 
 enum VictimOutcome {
@@ -222,6 +234,11 @@ impl S3FifoCache {
 
     /// Atomic lookup that also records the hit (freq capped at 3). Returns (slot, slot generation).
     pub fn lookup_hit(&self, block: u64) -> Option<(u32, u32)> {
+        self.lookup(block).map(|h| (h.slot, h.gen))
+    }
+
+    /// Like [`Self::lookup_hit`], and also reports whether the slot still has to be verified.
+    pub fn lookup(&self, block: u64) -> Option<CacheHit> {
         let g = self.shards[shard_of(block)].read();
         let e = g.get(&block)?;
         let mut cur = e.freq.load(Ordering::Relaxed);
@@ -231,7 +248,20 @@ impl S3FifoCache {
                 Err(v) => cur = v,
             }
         }
-        Some((e.slot, self.slot_gen[e.slot as usize].load(Ordering::SeqCst)))
+        Some(CacheHit {
+            slot: e.slot,
+            gen: self.slot_gen[e.slot as usize].load(Ordering::SeqCst),
+            unverified_crc: (!e.verified.load(Ordering::Relaxed)).then_some(e.content_crc),
+        })
+    }
+
+    /// Records that the data in `slot` was checked against the CRC stored for `block`.
+    pub fn mark_verified(&self, block: u64, slot: u32) {
+        if let Some(e) = self.shards[shard_of(block)].read().get(&block) {
+            if e.slot == slot {
+                e.verified.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn contains(&self, block: u64) -> bool {
@@ -487,6 +517,7 @@ impl S3FifoCache {
             Entry {
                 slot: res.slot,
                 content_crc,
+                verified: AtomicBool::new(true),
                 ticket,
                 queue: AtomicU8::new(q),
                 freq: AtomicU8::new(0),
@@ -660,6 +691,7 @@ impl S3FifoCache {
                 Entry {
                     slot,
                     content_crc,
+                    verified: AtomicBool::new(false),
                     ticket,
                     queue: AtomicU8::new(q_id),
                     freq: AtomicU8::new(freq),
@@ -763,6 +795,21 @@ impl S3FifoCache {
             }
         }
         count
+    }
+
+    /// Counts resident blocks matching `pred`.
+    pub fn count_where(&self, pred: impl Fn(u64) -> bool) -> usize {
+        self.shards.iter().map(|s| s.read().keys().filter(|&&b| pred(b)).count()).sum()
+    }
+
+    /// Invalidates every resident block matching `pred` and returns how many were dropped.
+    pub fn invalidate_where(&self, pred: impl Fn(u64) -> bool) -> usize {
+        let doomed: Vec<u64> = self
+            .shards
+            .iter()
+            .flat_map(|s| s.read().keys().copied().filter(|&b| pred(b)).collect::<Vec<_>>())
+            .collect();
+        doomed.into_iter().filter(|&b| self.invalidate(b)).count()
     }
 
     /// Drops everything (cold cache).

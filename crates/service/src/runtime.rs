@@ -11,7 +11,7 @@ use openwincache_engine::backend::windows_disk::{
     volume_partition_offset, CacheFileStore, DedicatedPartitionStore, PhysicalDiskBackend,
     DEFAULT_MIN_FREE_BYTES,
 };
-use openwincache_engine::engine::store_has_dirty_journal;
+use openwincache_engine::engine::{flush_pending_writes, store_has_dirty_journal};
 use openwincache_engine::iscsi::{IscsiTargetServer, DEFAULT_TARGET_IQN};
 use openwincache_engine::rules::{poll_usn_journal, UsnState};
 use openwincache_engine::{BlockDevice, CacheEngine, CacheStore, EngineConfig};
@@ -212,7 +212,15 @@ impl ServiceRuntime {
         self.state.lock().last_error = err;
     }
 
-    fn stop_running_locked(&self, force: bool, keep_hdd_offline: bool) -> Result<()> {
+    /// `flush_budget` limits how long pending write-back data is written to the HDD; the rest stays in
+    /// the SSD journal for the next start. Only valid together with `keep_hdd_offline`.
+    fn stop_running_locked(
+        &self,
+        force: bool,
+        keep_hdd_offline: bool,
+        flush_budget: Option<Duration>,
+    ) -> Result<()> {
+        debug_assert!(flush_budget.is_none() || keep_hdd_offline);
         let (taken, cached_letters) = {
             let mut st = self.state.lock();
             let letters = st
@@ -282,13 +290,20 @@ impl ServiceRuntime {
         if self.is_scm_service {
             scm::register_engine_for_power(None);
         }
-        if let Err(e) = inst.engine.shutdown() {
+        if let Err(e) = inst.engine.shutdown_within(flush_budget) {
             tracing::error!(
                 error = %e,
                 physical_disk = ?inst.physical_disk,
                 "CacheEngine::shutdown failed; leaving physical HDD offline to protect unflushed write-back data"
             );
             bail!("failed to flush pending writes cleanly ({e}); target disk left offline for data safety");
+        }
+        let pending = inst.engine.telemetry().dirty_bytes;
+        if pending > 0 {
+            tracing::info!(
+                pending_mib = pending / (1024 * 1024),
+                "Windows is shutting down; remaining writes are kept in the SSD journal for the next start"
+            );
         }
         if let Some(disk_num) = inst.physical_disk {
             if keep_hdd_offline {
@@ -474,7 +489,7 @@ impl ServiceRuntime {
             if st.running.is_some() { st.config.clone() } else { None }
         };
 
-        self.stop_running_locked(false, false)?;
+        self.stop_running_locked(false, false, None)?;
 
         let err = match self.start_instance(&mut cfg, true) {
             Ok(inst) => {
@@ -728,6 +743,7 @@ impl ServiceRuntime {
         let mut opened_engine: Option<Arc<CacheEngine>> = None;
         let init_res = (|| -> Result<RunningInstance> {
             let hdd: Arc<dyn BlockDevice> = Arc::new(PhysicalDiskBackend::open(disk_num)?);
+            self.flush_stores_being_replaced(cfg, hdd.as_ref())?;
             let ssd: Arc<dyn CacheStore> = match &cfg.cache_backend {
                 CacheBackendKind::CacheFile { path } => Arc::new(CacheFileStore::open(
                     Path::new(path),
@@ -764,6 +780,7 @@ impl ServiceRuntime {
             tracing::info!(
                 reloaded = engine.was_index_reloaded(),
                 reload_reason = ?engine.index_reload_reason(),
+                crash_dropped_blocks = engine.crash_dropped_blocks(),
                 clean_start = engine.was_clean_start(),
                 was_already_offline,
                 used_mib = tel.cache_used_bytes / (1024 * 1024),
@@ -883,6 +900,37 @@ impl ServiceRuntime {
         Err(err)
     }
 
+    /// Writes pending write-back data to the HDD before starting with `cfg` would resize its cache file
+    /// or switch away from the previously configured cache (possible after a crash, or a Windows
+    /// shutdown that left data in the journal, followed by a failed start).
+    fn flush_stores_being_replaced(&self, cfg: &SetupConfig, hdd: &dyn BlockDevice) -> Result<()> {
+        if let CacheBackendKind::CacheFile { path } = &cfg.cache_backend {
+            let wanted = (cfg.cache_size_gb as u64).max(1) * GB;
+            let resized = std::fs::metadata(path).is_ok_and(|m| m.len() >= 1024 * 1024 && m.len() != wanted);
+            if resized {
+                if let Some(store) = open_existing_store(&cfg.cache_backend)? {
+                    flush_pending_writes(store, hdd)?;
+                }
+            }
+        }
+        let previous = self.state.lock().config.as_ref().map(|c| c.cache_backend.clone());
+        if let Some(previous) = previous.filter(|p| *p != cfg.cache_backend) {
+            // The old cache may be gone for good, so an unreadable one must not block a new setup.
+            match open_existing_store(&previous) {
+                Ok(Some(store)) => match flush_pending_writes(store, hdd) {
+                    // Data for another disk: it stays untouched in the old cache.
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        tracing::warn!(error = %e, "previous cache left as is")
+                    }
+                    res => res?,
+                },
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, "previous cache could not be checked for pending writes"),
+            }
+        }
+        Ok(())
+    }
+
     /// Brings `disk_num` back Online unless the cache store may still hold write-back data that
     /// never reached it (letting Windows mount the stale filesystem would corrupt it on replay).
     fn restore_hdd_if_safe(&self, disk_num: u32, cfg: &SetupConfig) -> Result<()> {
@@ -956,7 +1004,7 @@ impl ServiceRuntime {
         };
 
         if was_running {
-            self.stop_running_locked(false, false)?;
+            self.stop_running_locked(false, false, None)?;
         } else if let (Some(cfg), ServiceMode::Production) = (&saved_cfg, self.mode) {
             // A saved setup that never started may have left the HDD offline. Hand it back first
             // (refusing if write-back data could be stranded) so forgetting the config never
@@ -1067,7 +1115,8 @@ impl ServiceRuntime {
             (st.config.clone(), st.running.is_some())
         };
         if was_running {
-            if let Err(e) = self.stop_running_locked(true, keep_offline) {
+            let budget = (is_os_shutdown && keep_offline).then_some(OS_SHUTDOWN_FLUSH_BUDGET);
+            if let Err(e) = self.stop_running_locked(true, keep_offline, budget) {
                 tracing::error!(error = %e, "cache did not stop cleanly");
             }
         } else if let (Some(cfg), false, ServiceMode::Production) = (&saved_cfg, keep_offline, self.mode) {
@@ -1080,41 +1129,49 @@ impl ServiceRuntime {
     }
 }
 
+/// Opens an existing production cache store at its current size. `Ok(None)` if there is none.
+fn open_existing_store(backend: &CacheBackendKind) -> std::io::Result<Option<Arc<dyn CacheStore>>> {
+    Ok(match backend {
+        CacheBackendKind::CacheFile { path } => match std::fs::metadata(path) {
+            // Open at its current size with no free-space reserve: never resizes the file.
+            Ok(meta) if meta.len() >= 1024 * 1024 => {
+                Some(Arc::new(CacheFileStore::open(Path::new(path), meta.len(), 0, false)?))
+            }
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        },
+        CacheBackendKind::DedicatedPartition { disk_number, partition_number } => {
+            Some(Arc::new(DedicatedPartitionStore::open(*disk_number, Some(*partition_number))?))
+        }
+        CacheBackendKind::VirtualMemory | CacheBackendKind::VirtualTempFile => None,
+    })
+}
+
 /// Returns `true` unless the cache store for `cfg` is known to hold no write-back data that is
 /// missing from the HDD. An unreachable store counts as "may hold data" in write-back mode.
 fn cache_may_hold_unflushed_writes(cfg: &SetupConfig) -> bool {
     let unknown = cfg.cache_mode == CacheMode::WriteBack;
-    let store: Arc<dyn CacheStore> = match &cfg.cache_backend {
-        CacheBackendKind::CacheFile { path } => {
-            let path = Path::new(path);
-            match std::fs::metadata(path) {
-                // Open at its current size with no free-space reserve: never resizes the file.
-                Ok(meta) if meta.len() >= 1024 * 1024 => {
-                    match CacheFileStore::open(path, meta.len(), 0, false) {
-                        Ok(store) => Arc::new(store),
-                        Err(_) => return unknown,
-                    }
+    let store = match open_existing_store(&cfg.cache_backend) {
+        Ok(Some(store)) => store,
+        // Missing file on a mounted volume: there is no cache data at all. If the volume itself is
+        // missing, the file may still exist once it comes back.
+        Ok(None) => {
+            return match &cfg.cache_backend {
+                CacheBackendKind::CacheFile { path } => {
+                    unknown && !Path::new(path).ancestors().last().is_some_and(Path::exists)
                 }
-                Ok(_) => return false,
-                // Missing file on a mounted volume: there is no cache data at all. If the volume
-                // itself is missing, the file may still exist once it comes back.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let volume_mounted = path.ancestors().last().is_some_and(Path::exists);
-                    return unknown && !volume_mounted;
-                }
-                Err(_) => return unknown,
+                _ => false,
             }
         }
-        CacheBackendKind::DedicatedPartition { disk_number, partition_number } => {
-            match DedicatedPartitionStore::open(*disk_number, Some(*partition_number)) {
-                Ok(store) => Arc::new(store),
-                Err(_) => return unknown,
-            }
-        }
-        CacheBackendKind::VirtualMemory | CacheBackendKind::VirtualTempFile => return false,
+        Err(_) => return unknown,
     };
     store_has_dirty_journal(store).unwrap_or(unknown)
 }
+
+/// How long a Windows shutdown may be spent writing pending write-back data to the HDD. Must stay well
+/// below `svcctl::PRESHUTDOWN_TIMEOUT` so the cache index is always saved as well.
+const OS_SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_secs(8);
 
 const TOKEN_UNKNOWN_ONLINE: u64 = 0;
 const TOKEN_OFFLINE_REBOOT: u64 = 1;

@@ -105,7 +105,7 @@ Yes. OpenWinCache does not install any custom kernel drivers, so it works with S
 <details>
 <summary><strong>Is Write-Back mode safe if power goes out?</strong></summary>
 
-Pending writes are stored in a checksummed journal on your SSD and flushed automatically on shutdown, sleep, or manual flush. Even so, Write-Through mode is the safest option if you do not use a UPS, and you should always keep backups of important files.
+Pending writes are stored in a checksummed journal on your SSD and flushed automatically on shutdown, sleep, or manual flush. If a lot is still pending when Windows shuts down, the rest stays safely in the journal and is finished on the next start. Even so, Write-Through mode is the safest option if you do not use a UPS, and you should always keep backups of important files.
 </details>
 
 <details>

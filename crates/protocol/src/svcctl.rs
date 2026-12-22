@@ -14,13 +14,18 @@ use windows::Win32::Foundation::{
     ERROR_SERVICE_CANNOT_ACCEPT_CTRL, WIN32_ERROR,
 };
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-    StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS,
-    SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
+    ChangeServiceConfig2W, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
+    SERVICE_CONFIG_PRESHUTDOWN_INFO, SERVICE_CONTROL_STOP, SERVICE_PRESHUTDOWN_INFO,
+    SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
 };
 
 /// Name of the production Windows Service registered by the installer.
 pub const SERVICE_NAME: &str = "OpenWinCache";
+
+/// Longest Windows waits for the service during shutdown (its default is 10 s). An upper bound only:
+/// Windows continues as soon as the service has stopped, normally within a second or two.
+pub const PRESHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
@@ -137,6 +142,21 @@ pub fn stop(name: &str) -> io::Result<()> {
         Err(e) if is_code(&e, ERROR_SERVICE_CANNOT_ACCEPT_CTRL) => Ok(()),
         Err(e) => Err(to_io(e)),
     }
+}
+
+/// Sets how long Windows waits for `name` during shutdown. Requires administrator rights.
+pub fn set_preshutdown_timeout(name: &str, timeout: Duration) -> io::Result<()> {
+    let Some(svc) = open_service(name, SERVICE_CHANGE_CONFIG)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("the {name} service is not installed"),
+        ));
+    };
+    let info = SERVICE_PRESHUTDOWN_INFO { dwPreshutdownTimeout: timeout.as_millis() as u32 };
+    unsafe {
+        ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_PRESHUTDOWN_INFO, Some(&info as *const _ as *const _))
+    }
+    .map_err(to_io)
 }
 
 /// Polls the service state until `done(state)` returns true or `timeout` elapses.

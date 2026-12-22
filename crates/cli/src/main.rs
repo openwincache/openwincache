@@ -41,6 +41,8 @@ enum ServiceAction {
     Status,
     Start,
     Stop,
+    /// Apply service settings `sc.exe` cannot set (used by the installer, needs administrator rights).
+    Configure,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -295,6 +297,14 @@ fn run_service_action(
             if st != ServiceState::Running {
                 std::process::exit(2);
             }
+        }
+        ServiceAction::Configure => {
+            if state == ServiceState::NotInstalled {
+                eprintln!("{SERVICE_NAME} service is not installed");
+                std::process::exit(3);
+            }
+            svcctl::set_preshutdown_timeout(SERVICE_NAME, svcctl::PRESHUTDOWN_TIMEOUT)?;
+            println!("{SERVICE_NAME}: configured");
         }
         ServiceAction::Stop => {
             if state == ServiceState::NotInstalled {

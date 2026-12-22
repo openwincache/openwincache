@@ -7,6 +7,7 @@ pub mod eviction;
 pub mod flusher;
 pub mod iscsi;
 pub mod journal;
+pub mod regions;
 pub mod rules;
 pub mod seq_detect;
 pub mod sketch;

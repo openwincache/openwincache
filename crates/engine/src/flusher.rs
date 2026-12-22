@@ -8,6 +8,7 @@
 use crate::aligned::AlignedBuffer;
 use crate::eviction::S3FifoCache;
 use crate::journal::{BatchItem, WriteBackJournal};
+use crate::regions::RegionTracker;
 use crate::superblock::{Superblock, SuperblockManager};
 use crate::traits::BlockDevice;
 use openwincache_protocol::EnginePolicy;
@@ -133,7 +134,10 @@ pub struct FlusherContext {
     pub journal: Arc<WriteBackJournal>,
     pub read_cache: Arc<S3FifoCache>,
     pub sb_mgr: Arc<SuperblockManager>,
-    pub sb_state: Mutex<Superblock>,
+    pub sb_state: Arc<Mutex<Superblock>>,
+    pub regions: Arc<RegionTracker>,
+    /// Set whenever the resident set diverges from the persisted read-cache index.
+    pub index_dirty: AtomicBool,
     pub policy: RwLock<EnginePolicy>,
     pub block_size: u64,
     pub fg_reads_in_flight: AtomicUsize,
@@ -201,6 +205,10 @@ impl FlusherContext {
         };
         let runs = coalesce_batch_aligned(&batch.items);
         if !runs.is_empty() {
+            // Mark every touched region durably before the HDD changes, and keep the write registered
+            // until the affected cache blocks are invalidated below.
+            let ranges: Vec<(u64, u64)> = runs.iter().map(|(off, buf)| (*off, buf.len() as u64)).collect();
+            let _hdd_write = self.regions.begin_hdd_write(&ranges)?;
             let t0 = Instant::now();
             let mut total_bytes = 0u64;
             // Submit LBA-sorted aligned runs in pipelined sub-batches (up to 4 runs / ~8-16 MiB
@@ -243,7 +251,9 @@ impl FlusherContext {
                 let b1 = (item.hdd_offset + item.data.len() as u64 - 1) / self.block_size;
                 for b in b0..=b1 {
                     (self.version_bump)(b);
-                    self.read_cache.invalidate(b);
+                    if self.read_cache.invalidate(b) {
+                        self.index_dirty.store(true, Ordering::SeqCst);
+                    }
                 }
             }
         }
@@ -298,6 +308,16 @@ impl FlusherContext {
             flushed_any = true;
         }
         Ok(flushed_any)
+    }
+
+    /// Drains the journal like [`Self::flush_all`] but stops once `budget` has elapsed. Whatever is
+    /// left stays safely in the SSD journal and is replayed on the next start.
+    pub fn flush_within(&self, budget: Duration) -> io::Result<()> {
+        // Small batches: a batch of scattered 4 KiB writes can take an HDD several seconds.
+        const BATCH_BYTES: usize = 4 * 1024 * 1024;
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline && self.flush_one_batch(BATCH_BYTES, false)? {}
+        Ok(())
     }
 }
 

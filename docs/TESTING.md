@@ -34,6 +34,7 @@ Or run only the Rust unit/integration test suite with `cargo test --workspace`, 
 | `crates/engine/tests/iscsi_loopback_tests.rs` | Full RFC 3720 Discovery, Login, Inquiry + VPD pages, Mode Sense, Report Luns, Read Capacity, 128 KiB R2T Write + FUA + Sync + UNMAP, and cold-vs-warm latency speedup |
 | `crates/engine/tests/windows_compat_tests.rs` | Windows-style behavior: short SCSI allocation lengths, optimal transfer length and sequential read splitting, queued reads served in parallel, 5 TiB (512-byte sector) and 20 TiB (4K sector) disks in both cache modes including restart |
 | `crates/engine/tests/crash_fuzz_tests.rs` | **220 randomized crash iterations** with overlapping unaligned writes (512 B–80 KiB), fault injection mid-write and mid-flush, volatile HDD power-loss, recovery, and full-disk CRC32C/generation verification (0 errors required) |
+| `crates/engine/tests/power_loss_tests.rs` | Partial read-cache survival after power loss, checksum rejection of reused slots, checkpoints under load, bounded shutdown, resizing or changing mode with pending writes, a real cache file, and 240 randomized power cuts of **both** devices with concurrent I/O, comparing every cached byte with the HDD |
 | `crates/service`, `crates/tray`, `crates/ui` | Config persistence, sandbox runtime lifecycle & rollback, IPC drive/rule validation, tray icon rendering, UAC elevation helpers, in-app updater SemVer/SHA-256/notes parsing, and dashboard `SpeedupSmoother` |
 
 ---

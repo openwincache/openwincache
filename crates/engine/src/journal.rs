@@ -712,7 +712,9 @@ impl WriteBackJournal {
     /// Forgets all overlays and positions (cache reset after the HDD is fully flushed).
     pub fn reset_empty(&self) {
         let mut s = self.state.write();
-        debug_assert!(s.overlays.is_empty());
+        if !s.overlays.is_empty() {
+            return; // A write arrived since the caller drained the journal; it must not be lost.
+        }
         s.head_l = s.tail_l;
         self.has_overlays.store(false, Ordering::Release);
     }

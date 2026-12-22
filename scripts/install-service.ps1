@@ -44,5 +44,6 @@ if ($LASTEXITCODE -eq 0) {
 
 sc.exe description OpenWinCache "User-mode block-level SSD cache for secondary hard drives." | Out-Null
 sc.exe failure OpenWinCache reset= 86400 actions= restart/2000/restart/5000/restart/10000 | Out-Null
+& (Join-Path (Split-Path $svcExe) "openwincache-cli.exe") service configure | Out-Null
 sc.exe start OpenWinCache | Out-Null
 Write-Host "OpenWinCache service installed and started (auto-start with Windows, depends on MSiSCSI)."

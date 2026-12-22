@@ -269,6 +269,8 @@ begin
   RunHidden(ScExe(), 'description "' + SVC_NAME + '" "' + ExpandConstant('{cm:ServiceDescription}') + '"', Code);
   { Restart automatically if the service crashes or is ended from Task Manager. }
   RunHidden(ScExe(), 'failure "' + SVC_NAME + '" reset= 86400 actions= restart/2000/restart/5000/restart/10000', Code);
+  { Give a Windows shutdown enough time to save the cache (only an upper limit, see svcctl.rs). }
+  RunHidden(ExpandConstant('{app}\openwincache-cli.exe'), 'service configure', Code);
   RunHidden(ScExe(), 'sdset "' + SVC_NAME + '" "' + SVC_SDDL + '"', Code);
   { Returns once the service process is up; startup itself continues in the background. }
   RunHidden(ScExe(), 'start "' + SVC_NAME + '"', Code);

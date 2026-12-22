@@ -15,8 +15,8 @@ pub const FLAG_WRITE_BACK: u32 = 2;
 
 /// Read-cache index flags stored in `Superblock::index_flags`.
 pub const IDX_FLAG_VALID: u64 = 1;
-/// Set when no HDD writes have occurred since the active read-cache index was persisted,
-/// allowing safe reload even after an unclean crash (power loss / BSOD) during read-only use.
+/// Set when no HDD writes have occurred since the active read-cache index was persisted. Releases that
+/// predate [`RegionMap`] rely on it to reload after a crash, so it is still maintained for downgrades.
 pub const IDX_FLAG_CRASH_SAFE: u64 = 2;
 /// Sentinel for `index_active_slot` when no persisted read-cache index is present.
 pub const IDX_SLOT_NONE: u64 = u64::MAX;
@@ -25,6 +25,76 @@ pub const IDX_SLOT_NONE: u64 = u64::MAX;
 pub const INDEX_ENTRY_BYTES: u64 = 20;
 /// Size in bytes of the read-cache index header.
 pub const INDEX_HEADER_BYTES: u64 = 64;
+
+// The region map lives in the otherwise unused tail of the superblock, so it needs no layout change and
+// is always written atomically with the index it belongs to. Older releases ignore it and write zeroes
+// there, which decodes as "no map".
+const REGION_MAGIC: &[u8; 8] = b"OWCRGN1\0";
+const REGION_HDR_OFF: usize = 256;
+const REGION_BITS_OFF: usize = REGION_HDR_OFF + 32;
+const REGION_MAX_WORDS: usize = (SB_SIZE - 4 - REGION_BITS_OFF) / 8;
+/// Maximum number of HDD regions the superblock can track.
+pub const REGION_MAP_MAX_BITS: u64 = REGION_MAX_WORDS as u64 * 64;
+
+/// HDD regions modified since the active read-cache index was persisted. After a crash, cached blocks
+/// inside these regions are unsafe; all others still match the HDD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionMap {
+    /// Generation of the read-cache index this map belongs to.
+    pub index_generation: u64,
+    pub region_bytes: u64,
+    /// One bit per region, least significant bit first.
+    pub bits: Vec<u64>,
+}
+
+impl RegionMap {
+    pub fn is_empty(&self) -> bool {
+        self.bits.iter().all(|&w| w == 0)
+    }
+
+    /// Returns `true` if the region containing byte `offset` was modified (or is not covered).
+    pub fn contains(&self, offset: u64) -> bool {
+        let r = offset / self.region_bytes;
+        self.bits.get((r / 64) as usize).map_or(true, |w| w & (1 << (r % 64)) != 0)
+    }
+
+    /// Returns `true` if this map describes index `generation` with the same geometry as `expected`.
+    pub fn matches(&self, expected: &RegionMap) -> bool {
+        self.index_generation == expected.index_generation
+            && self.region_bytes == expected.region_bytes
+            && self.bits.len() == expected.bits.len()
+    }
+
+    fn encode_into(&self, b: &mut [u8; SB_SIZE]) {
+        debug_assert!(self.bits.len() <= REGION_MAX_WORDS);
+        let h = REGION_HDR_OFF;
+        b[h..h + 8].copy_from_slice(REGION_MAGIC);
+        b[h + 8..h + 16].copy_from_slice(&self.index_generation.to_le_bytes());
+        b[h + 16..h + 24].copy_from_slice(&self.region_bytes.to_le_bytes());
+        b[h + 24..h + 32].copy_from_slice(&(self.bits.len() as u64).to_le_bytes());
+        for (i, w) in self.bits.iter().enumerate() {
+            let o = REGION_BITS_OFF + i * 8;
+            b[o..o + 8].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    fn decode(b: &[u8]) -> Option<RegionMap> {
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let words = u64_at(REGION_HDR_OFF + 24);
+        let region_bytes = u64_at(REGION_HDR_OFF + 16);
+        if &b[REGION_HDR_OFF..REGION_HDR_OFF + 8] != REGION_MAGIC
+            || words > REGION_MAX_WORDS as u64
+            || region_bytes == 0
+        {
+            return None;
+        }
+        Some(RegionMap {
+            index_generation: u64_at(REGION_HDR_OFF + 8),
+            region_bytes,
+            bits: (0..words as usize).map(|i| u64_at(REGION_BITS_OFF + i * 8)).collect(),
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Superblock {
@@ -66,6 +136,9 @@ pub struct Superblock {
     pub external_state_token: u64,
     /// Bitmask of `IDX_FLAG_*`.
     pub index_flags: u64,
+    /// HDD regions modified since the active index was persisted (`None` without an index, or when the
+    /// superblock was written by a release that did not track regions).
+    pub region_map: Option<RegionMap>,
 }
 
 fn align_up(v: u64, a: u64) -> u64 {
@@ -81,6 +154,19 @@ impl Superblock {
     /// Byte offset in the `CacheStore` of index half `slot` (`0` or `1`).
     pub fn index_slot_offset(&self, slot: u64) -> u64 {
         self.index_offset + (slot & 1) * self.index_half_size()
+    }
+
+    /// Forgets the persisted read-cache index (the next start is cold unless a new one is written).
+    pub fn clear_index(&mut self) {
+        self.index_flags = 0;
+        self.index_active_slot = IDX_SLOT_NONE;
+        self.index_entries = 0;
+        self.index_crc = 0;
+        self.region_map = None;
+    }
+
+    pub fn clear_crash_safe_flag(&mut self) {
+        self.index_flags &= !IDX_FLAG_CRASH_SAFE;
     }
 
     /// Computes a fresh v2 layout including an A/B read-cache index region.
@@ -130,6 +216,7 @@ impl Superblock {
             hdd_state_hash: 0,
             external_state_token: 0,
             index_flags: 0,
+            region_map: None,
         })
     }
 
@@ -167,6 +254,9 @@ impl Superblock {
         for (i, f) in fields.iter().enumerate() {
             let o = 32 + i * 8;
             b[o..o + 8].copy_from_slice(&f.to_le_bytes());
+        }
+        if let Some(map) = &self.region_map {
+            map.encode_into(&mut b);
         }
         let crc = crc32c::crc32c(&b[..SB_SIZE - 4]);
         b[SB_SIZE - 4..].copy_from_slice(&crc.to_le_bytes());
@@ -213,6 +303,7 @@ impl Superblock {
             hdd_state_hash: if is_v2 { u64_at(176) } else { 0 },
             external_state_token: if is_v2 { u64_at(184) } else { 0 },
             index_flags: if is_v2 { u64_at(192) } else { 0 },
+            region_map: if is_v2 { RegionMap::decode(b) } else { None },
         };
         Some(sb)
     }
