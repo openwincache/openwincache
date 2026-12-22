@@ -619,6 +619,7 @@ impl CacheEngine {
             wake: Arc::new((Mutex::new(()), Condvar::new())),
             space_wait: (Mutex::new(()), Condvar::new()),
             bytes_flushed: AtomicU64::new(0),
+            bg_batches: AtomicU64::new(0),
             hdd_latency_ewma_us: AtomicU64::new(0),
             flusher_rate_bps: AtomicU64::new(0),
             drain_seek_us: AtomicU64::new(crate::flusher::DRAIN_SEEK_US_INIT),
@@ -1549,6 +1550,47 @@ impl CacheEngine {
         Ok(())
     }
 
+    /// Holds the caller while the write-back dirty set is over the byte limit or its estimated
+    /// HDD drain time exceeds `max_dirty_drain_secs`. While the background flusher makes
+    /// progress, only wait for it (a writer-side flush would just queue behind `flush_lock`);
+    /// once it made no progress for `BG_STALL` (stuck or erroring), flush inline until it
+    /// advances again, surfacing HDD errors. The policy is re-read every round, so a policy
+    /// change releases waiting writers.
+    fn dirty_backpressure(&self) -> io::Result<()> {
+        const BG_STALL: Duration = Duration::from_secs(5);
+        let ctx = &self.flusher_ctx;
+        let mut watch = (Instant::now(), ctx.bg_batches.load(Ordering::Relaxed));
+        let mut inline = false;
+        loop {
+            if self.cache_mode() != CacheMode::WriteBack {
+                return Ok(());
+            }
+            let (max_dirty, drain_limit) = {
+                let pol = ctx.policy.read();
+                (pol.max_dirty_bytes, FlusherContext::drain_limit_us(&pol))
+            };
+            if !ctx.dirty_over_limit(max_dirty, drain_limit) {
+                return Ok(());
+            }
+            let bg_active = !ctx.paused.load(Ordering::Relaxed) && !self.shut_down.load(Ordering::Relaxed);
+            let progress = ctx.bg_batches.load(Ordering::Relaxed);
+            if progress != watch.1 {
+                watch = (Instant::now(), progress);
+                inline = false;
+            } else if watch.0.elapsed() >= BG_STALL {
+                inline = true;
+            }
+            if bg_active && !inline {
+                ctx.signal_urgent();
+                ctx.wait_for_space(Duration::from_millis(25));
+                continue;
+            }
+            if !ctx.flush_one_batch(8 * 1024 * 1024, false)? {
+                return Ok(());
+            }
+        }
+    }
+
     pub fn write(&self, offset: u64, data: &[u8], fua: bool) -> io::Result<()> {
         if data.is_empty() {
             return Ok(());
@@ -1614,34 +1656,7 @@ impl CacheEngine {
                         self.flusher_ctx.signal_urgent();
                     }
 
-                    // Backpressure: hold the writer while the dirty set exceeds the byte limit or
-                    // its estimated HDD drain time exceeds `max_dirty_drain_secs`. While the
-                    // background flusher runs, only wait for it (a writer-side flush would just
-                    // queue behind `flush_lock` and add latency); flush inline only if it has made
-                    // no progress for `BG_STALL` (stuck/erroring flusher), surfacing HDD errors.
-                    const BG_STALL: Duration = Duration::from_secs(5);
-                    let mut stall_since: Option<(Instant, u64)> = None;
-                    while self.flusher_ctx.dirty_over_limit(max_dirty, drain_limit) {
-                        let bg_active = !self.flusher_ctx.paused.load(Ordering::Relaxed)
-                            && !self.shut_down.load(Ordering::Relaxed);
-                        let flushed = self.flusher_ctx.bytes_flushed.load(Ordering::Relaxed);
-                        let stalled = match stall_since {
-                            Some((t, f)) if f == flushed => t.elapsed() >= BG_STALL,
-                            _ => {
-                                stall_since = Some((Instant::now(), flushed));
-                                false
-                            }
-                        };
-                        if bg_active && !stalled {
-                            self.flusher_ctx.signal_urgent();
-                            self.flusher_ctx.wait_for_space(Duration::from_millis(25));
-                            continue;
-                        }
-                        if !self.flusher_ctx.flush_one_batch(8 * 1024 * 1024, false)? {
-                            break;
-                        }
-                        stall_since = None;
-                    }
+                    self.dirty_backpressure()?;
 
                     let mut full_waits = 0u32;
                     loop {
@@ -2452,7 +2467,7 @@ impl CacheEngine {
             est_drain_secs: self.flusher_ctx.est_drain_us() as f64 / 1e6,
             dirty_runs: self.journal.dirty_runs(),
             drain_seek_us: self.flusher_ctx.drain_seek_us.load(Ordering::Relaxed),
-            drain_seq_mb_s: self.flusher_ctx.drain_seq_bps.load(Ordering::Relaxed) as f64 / 1e6,
+            drain_seq_mb_s: self.flusher_ctx.drain_seq_bps.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
             ssd_latency_ewma_us: self.telemetry.ssd_latency_ewma_us.load(Ordering::Relaxed),
             hit_rate_pct: hit_rate,
             uptime_secs: self.started_at.elapsed().as_secs(),
