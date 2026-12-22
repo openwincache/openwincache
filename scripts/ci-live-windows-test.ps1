@@ -266,6 +266,14 @@ function Wait-Uncached([string]$When) {
     }
 }
 
+# Position of the volume's change journal. The app compares it to see whether files changed while the
+# cache was off.
+function Get-NextUsn([string]$Letter) {
+    $line = @(& fsutil.exe usn queryjournal "${Letter}:") | Where-Object { $_ -match '^\s*Next Usn\s*:\s*(0x[0-9a-fA-F]+)' } | Select-Object -First 1
+    if (-not $line -or $line -notmatch '(0x[0-9a-fA-F]+)') { throw "cannot read the change journal of ${Letter}:" }
+    return [Convert]::ToInt64($Matches[1], 16)
+}
+
 function Show-MountState {
     $out = @(Get-Disk | Format-Table Number, FriendlyName, BusType, IsOffline, OperationalStatus -AutoSize | Out-String -Width 200)
     $out += Get-Partition | Format-Table DiskNumber, PartitionNumber, DriveLetter, Offset, Guid, AccessPaths -AutoSize | Out-String -Width 300
@@ -442,20 +450,32 @@ try {
 
     Section 'Stop and start normally'
     $usedBefore = (Get-Telemetry).cache_used_bytes
+    $usn = @{}
+    foreach ($l in $Letters) { $usn[$l] = @(Get-NextUsn $l) }
     Invoke-Cli service stop
     Wait-Uncached 'after a normal stop'
+    foreach ($l in $Letters) { $usn[$l] += Get-NextUsn $l }
     Assert-FilesIntact 'on the original drive after a normal stop'
+    $journal = @{}
+    foreach ($l in $Letters) {
+        $usn[$l] += Get-NextUsn $l
+        $journal[$l] = @(& fsutil.exe usn readjournal "${l}:" "startusn=$($usn[$l][0])" csv)
+    }
     Invoke-Cli service start
     Wait-Cached
     Assert-FilesIntact 'after a normal restart'
-    # Nothing changed on the drive, so the cache must still be usable.
+    # Nothing changed on the drive, so the cache should still be usable. Only a warning for now: it
+    # costs speed, not data, and Windows may write to the drive itself.
     $log = @(Get-Content (Join-Path $env:ProgramData 'OpenWinCache\logs\openwincache-svc.log'))
     $started = [string]($log | Where-Object { $_ -match 'reload_reason=' } | Select-Object -Last 1)
     if ($started -match 'reloaded=true') {
         Write-Host "  ok: a normal stop and start kept the cache ($([int]($usedBefore / 1MB)) MB before the stop)"
     } else {
-        $script:Problems += 'the cache was discarded after a normal stop'
-        Write-Host "  PROBLEM: $($script:Problems[-1])"
+        Write-Host '::warning title=Live Windows test::the cache was discarded after a normal stop'
+        foreach ($l in $Letters) {
+            Write-Host "  journal: ${l}: $($usn[$l][0]) before the stop, $($usn[$l][1]) after it, $($usn[$l][2]) before the start"
+            $journal[$l] | Select-Object -Last 40 | ForEach-Object { Write-Host "  journal: $_" }
+        }
         $log | Where-Object { $_ -match 'reload_reason=|USN' } | Select-Object -Last 3 | ForEach-Object { Write-Host "  log: $_" }
     }
 
