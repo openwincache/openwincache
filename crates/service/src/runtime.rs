@@ -14,7 +14,7 @@ use openwincache_engine::backend::windows_disk::{
 use openwincache_engine::engine::{flush_pending_writes, store_has_dirty_journal};
 use openwincache_engine::iscsi::{IscsiTargetServer, DEFAULT_TARGET_IQN};
 use openwincache_engine::rules::{poll_usn_journal, UsnState};
-use openwincache_engine::{BlockDevice, CacheEngine, CacheStore, EngineConfig};
+use openwincache_engine::{BlockDevice, CacheEngine, CacheStore, EngineConfig, IndexReloadReason};
 use openwincache_protocol::{
     extract_drive_letter, normalize_drive_letter, CacheBackendKind, CacheMode, DiskInfo,
     PartitionInfo, ServiceMode, SetupConfig, SetupState, VolumeInfo, DEFAULT_ISCSI_PORT,
@@ -730,9 +730,22 @@ impl ServiceRuntime {
             compute_volumes_usn_token(&target_drives).unwrap_or(TOKEN_UNVERIFIABLE_ONLINE)
         };
 
+        // After a service crash Windows keeps the iSCSI disk mounted and holds all I/O for about a
+        // minute while it tries to reconnect. If the HDD stayed offline all along, let it reconnect:
+        // logging the session out instead blocks until Windows gives up and fails that I/O.
+        let mut old_session = if cfg.attach_msiscsi
+            && !restore_hdd_on_failure
+            && was_already_offline
+            && carried_token.is_none()
+        {
+            msiscsi::existing_session(DEFAULT_TARGET_IQN)
+        } else {
+            None
+        };
+
         // Clear any orphaned MSiSCSI session/target from a previous crash or interrupted teardown
         // BEFORE taking the physical HDD offline so Windows doesn't see duplicate disk signatures.
-        if cfg.attach_msiscsi {
+        if cfg.attach_msiscsi && old_session.is_none() {
             msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
         }
 
@@ -804,6 +817,14 @@ impl ServiceRuntime {
                 scm::register_engine_for_power(Some(engine.clone()));
             }
 
+            if old_session.is_some()
+                && !can_continue_session(engine.was_clean_start(), engine.index_reload_reason())
+            {
+                // Before the target starts, so Windows cannot reconnect in the meantime.
+                old_session = None;
+                msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
+            }
+
             let target = IscsiTargetServer::start(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
                 DEFAULT_TARGET_IQN,
@@ -811,7 +832,30 @@ impl ServiceRuntime {
             )?;
             let actual_addr = target.local_addr();
 
-            let ms_session = if cfg.attach_msiscsi {
+            let continued = old_session.take().filter(|(api, _)| {
+                let t0 = Instant::now();
+                let outcome = msiscsi::wait_for_reconnect(
+                    || engine.iscsi_sessions.load(Ordering::Relaxed) > 0,
+                    || !api.find_sessions_for_target(DEFAULT_TARGET_IQN).is_empty(),
+                    || {
+                        if self.is_scm_service {
+                            scm::bump_start_pending();
+                        }
+                    },
+                    RECONNECT_TIMEOUT,
+                    Duration::from_millis(100),
+                );
+                tracing::info!(
+                    ?outcome,
+                    waited_ms = t0.elapsed().as_millis() as u64,
+                    "waited for Windows to reconnect to its disk after a crash"
+                );
+                outcome == msiscsi::ReconnectOutcome::Connected
+            });
+
+            let ms_session = if continued.is_some() {
+                continued
+            } else if cfg.attach_msiscsi {
                 if self.is_scm_service {
                     scm::bump_start_pending();
                 }
@@ -1172,6 +1216,19 @@ fn cache_may_hold_unflushed_writes(cfg: &SetupConfig) -> bool {
 /// How long a Windows shutdown may be spent writing pending write-back data to the HDD. Must stay well
 /// below `svcctl::PRESHUTDOWN_TIMEOUT` so the cache index is always saved as well.
 const OS_SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_secs(8);
+
+/// How long Windows gets to reconnect to its existing disk after a service crash. It retries every 5
+/// seconds by default, and a refused attempt takes about 2 seconds.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Whether the disk Windows still has mounted after a crash may simply continue on this engine.
+///
+/// Windows then keeps its file system state and relies on every write it was told is done, so this
+/// needs the cache that took those writes (`FreshLayout`: its metadata was unreadable and the journal
+/// is gone). After a clean stop the session is a leftover that proves nothing about the HDD since.
+fn can_continue_session(was_clean_start: bool, reason: IndexReloadReason) -> bool {
+    !was_clean_start && reason != IndexReloadReason::FreshLayout
+}
 
 const TOKEN_UNKNOWN_ONLINE: u64 = 0;
 const TOKEN_OFFLINE_REBOOT: u64 = 1;
@@ -1722,6 +1779,14 @@ mod tests {
         assert!(st.last_error.is_some());
         assert!(rt.boot_retry.lock().is_none());
         rt.shutdown();
+    }
+
+    #[test]
+    fn windows_disk_only_continues_on_the_cache_that_took_its_writes() {
+        assert!(can_continue_session(false, IndexReloadReason::NoPersistedIndex));
+        assert!(can_continue_session(false, IndexReloadReason::Reloaded));
+        assert!(!can_continue_session(false, IndexReloadReason::FreshLayout));
+        assert!(!can_continue_session(true, IndexReloadReason::Reloaded));
     }
 
     #[test]

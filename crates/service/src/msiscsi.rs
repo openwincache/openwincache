@@ -594,10 +594,83 @@ pub fn cleanup_stale_target(target_iqn: &str) {
     }
 }
 
+/// The session Windows still holds for `target_iqn`, if there is exactly one.
+pub fn existing_session(target_iqn: &str) -> Option<(MsIscsiApi, IscsiUniqueSessionId)> {
+    let api = MsIscsiApi::load().ok()?;
+    match api.find_sessions_for_target(target_iqn)[..] {
+        [sid] => Some((api, sid)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconnectOutcome {
+    Connected,
+    /// Windows gave up on the session and removed its disk.
+    SessionGone,
+    TimedOut,
+}
+
+/// Waits until Windows has logged in again (`connected`) to a target that just came back.
+/// `tick` runs once per poll.
+pub fn wait_for_reconnect(
+    connected: impl Fn() -> bool,
+    session_exists: impl Fn() -> bool,
+    mut tick: impl FnMut(),
+    timeout: Duration,
+    poll: Duration,
+) -> ReconnectOutcome {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !session_exists() {
+            return ReconnectOutcome::SessionGone;
+        }
+        if connected() {
+            return ReconnectOutcome::Connected;
+        }
+        if Instant::now() >= deadline {
+            return ReconnectOutcome::TimedOut;
+        }
+        tick();
+        std::thread::sleep(poll);
+    }
+}
+
 impl Drop for MsIscsiApi {
     fn drop(&mut self) {
         unsafe {
             let _ = FreeLibrary(self.dll);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn wait(connected: impl Fn() -> bool, session_exists: impl Fn() -> bool, ticks: &Cell<u32>) -> ReconnectOutcome {
+        wait_for_reconnect(
+            connected,
+            session_exists,
+            || ticks.set(ticks.get() + 1),
+            Duration::from_millis(60),
+            Duration::from_millis(1),
+        )
+    }
+
+    #[test]
+    fn reconnect_wait_reports_what_windows_did() {
+        let ticks = Cell::new(0);
+        assert_eq!(wait(|| ticks.get() >= 3, || true, &ticks), ReconnectOutcome::Connected);
+        assert_eq!(ticks.get(), 3);
+
+        // Stop waiting as soon as Windows drops the session, even if a login was seen before.
+        ticks.set(0);
+        assert_eq!(wait(|| false, || ticks.get() < 2, &ticks), ReconnectOutcome::SessionGone);
+        assert_eq!(ticks.get(), 2);
+        assert_eq!(wait(|| true, || false, &ticks), ReconnectOutcome::SessionGone);
+
+        assert_eq!(wait(|| false, || true, &ticks), ReconnectOutcome::TimedOut);
     }
 }

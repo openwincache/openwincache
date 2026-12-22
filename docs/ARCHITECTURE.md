@@ -108,6 +108,7 @@ App / Game reads D:
   - Yields immediately to foreground reads (`fg_reads_in_flight > 0` / `fg_idle_gap`), scales down when `hdd_latency_ewma_us` exceeds `smr_latency_threshold_us` (SMR drive protection), and coordinates backpressure smoothly via `urgent` + `space_wait` condvar instead of stalling foreground writers to 0 MB/s.
   - **Strict durability order:** (1) write coalesced aligned runs via `hdd.write_batch()` + `hdd.flush()`, (2) bump block versions + invalidate read cache, (3) persist `flushed_seq` + `journal_head` in the alternating superblock, (4) reclaim ring space (`journal.complete`), wake waiting writers, and promote `read_after_write` blocks when `write_to_read_promotion` is enabled.
 - **Crash Recovery:** Scans forward from `journal_head` verifying contiguous `seq_no`, header CRC32C, and payload CRC32C, rebuilding the dirty overlay index cleanly.
+- **Reconnect after a service crash:** Windows keeps the iSCSI disk mounted and holds its I/O for about a minute while it retries the connection. The restarted service recovers the journal, starts the target and waits up to 20 s for Windows to log in again, so open programs only see a pause. This is only done when the HDD stayed offline and the engine recovered the same cache; otherwise, or if Windows does not come back, the old session is logged out and a new one is created.
 
 ---
 
