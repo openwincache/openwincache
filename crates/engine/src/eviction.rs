@@ -14,7 +14,40 @@ const PIN_CREDIT: u8 = 3;
 const FREQ_CAP: u8 = 3;
 
 const INDEX_MAGIC: &[u8; 8] = b"OWCI2\0\0\0";
-const INDEX_FORMAT_VER: u32 = 1;
+/// 2: `content_crc` holds [`slot_checksum`] instead of a plain CRC32C of the block.
+const INDEX_FORMAT_VER: u32 = 2;
+
+/// Checksum of a cached block as stored in the persisted index, keyed by the block number.
+///
+/// Not a CRC on purpose: CRCs are linear, so any data built from self-checksummed units (for
+/// example sectors that end with their own little-endian CRC32C, as some on-disk formats do) yields
+/// the same CRC for every block, and a reused slot holding another block would pass the check.
+/// This is a 4-lane multiply/rotate hash over 64-bit words (non-linear, ~10 GB/s scalar).
+pub fn slot_checksum(block: u64, data: &[u8]) -> u32 {
+    const K: [u64; 4] =
+        [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x85EB_CA77_C2B2_AE63];
+    let seed = block.wrapping_mul(K[0]) ^ (data.len() as u64).wrapping_mul(K[1]);
+    let mut h = [seed ^ K[0], seed ^ K[1], seed ^ K[2], seed ^ K[3]];
+    let mut chunks = data.chunks_exact(32);
+    for c in &mut chunks {
+        for (l, hl) in h.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(c[l * 8..l * 8 + 8].try_into().unwrap());
+            *hl = (*hl ^ w).wrapping_mul(K[l]).rotate_left(31);
+        }
+    }
+    for (i, &byte) in chunks.remainder().iter().enumerate() {
+        let l = i & 3;
+        h[l] = (h[l] ^ byte as u64).wrapping_mul(K[l]).rotate_left(31);
+    }
+    let mut x = h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(34) ^ h[3].rotate_left(51);
+    // Final avalanche (splitmix64).
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x ^ (x >> 32)) as u32
+}
 
 /// Ultra-fast 1-instruction integer hasher for trusted `u64` block numbers (eliminates SipHash overhead).
 #[derive(Default)]
@@ -81,7 +114,7 @@ struct EvictState {
 pub struct CacheHit {
     pub slot: u32,
     pub gen: u32,
-    /// CRC32C the full block must match before its data may be used (`None` once verified).
+    /// [`slot_checksum`] the full block must match before its data may be used (`None` once verified).
     pub unverified_crc: Option<u32>,
 }
 
@@ -495,7 +528,7 @@ impl S3FifoCache {
         self.commit_with_crc(block, res, pinned, 0, still_valid)
     }
 
-    /// Publishes the block along with its 32-bit payload CRC32C for persistent index verification.
+    /// Publishes the block along with its [`slot_checksum`] for persistent index verification.
     pub fn commit_with_crc(
         &self,
         block: u64,
@@ -943,6 +976,32 @@ impl S3FifoCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Block of 512-byte sectors that each end with their own little-endian CRC32C.
+    fn self_checksummed_block(lba0: u64, fill: u8) -> Vec<u8> {
+        let mut v = Vec::with_capacity(65536);
+        for i in 0..128u64 {
+            let mut s = [fill ^ i as u8; 512];
+            s[0..8].copy_from_slice(&(lba0 + i).to_le_bytes());
+            let crc = crc32c::crc32c(&s[0..508]);
+            s[508..512].copy_from_slice(&crc.to_le_bytes());
+            v.extend_from_slice(&s);
+        }
+        v
+    }
+
+    #[test]
+    fn slot_checksum_tells_self_checksummed_blocks_apart() {
+        let a = self_checksummed_block(384, 0x2a);
+        let b = self_checksummed_block(9472, 0xdf);
+        // The linear CRC cannot: this is why the index does not store a CRC32C.
+        assert_eq!(crc32c::crc32c(&a), crc32c::crc32c(&b));
+        assert_ne!(slot_checksum(3, &a), slot_checksum(3, &b));
+        assert_ne!(slot_checksum(3, &a), slot_checksum(74, &a));
+        assert_eq!(slot_checksum(3, &a), slot_checksum(3, &a.clone()));
+        // Odd lengths use the tail path.
+        assert_ne!(slot_checksum(0, &a[..1000]), slot_checksum(0, &a[..1001]));
+    }
 
     fn insert(c: &S3FifoCache, b: u64, hint: u8, pinned: bool) -> bool {
         match c.reserve(b, hint, pinned) {

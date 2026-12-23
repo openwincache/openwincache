@@ -1057,7 +1057,7 @@ impl CacheEngine {
         self.telemetry.record_ssd_latency(t0.elapsed().as_micros() as u64);
         self.telemetry.bytes_written_to_ssd.fetch_add(self.block_size, Ordering::Relaxed);
 
-        let crc = crc32c::crc32c(&buf);
+        let crc = crate::eviction::slot_checksum(block, &buf);
         let committed = self.read_cache.commit_with_crc(block, res, pinned, crc, || {
             self.version_of(block) == ver_before
                 && self.journal.snapshot_overlays(off, valid_len as u64).map_or(false, |v| v.is_empty())
@@ -1397,7 +1397,7 @@ impl CacheEngine {
     /// used for the first time. Returns `false` (and forgets the block) if the slot holds other data.
     fn verify_restored(&self, block: u64, hit: CacheHit, data: &[u8]) -> bool {
         let Some(expected) = hit.unverified_crc else { return true };
-        if crc32c::crc32c(data) == expected {
+        if crate::eviction::slot_checksum(block, data) == expected {
             self.read_cache.mark_verified(block, hit.slot);
             return true;
         }
@@ -2243,7 +2243,7 @@ impl CacheEngine {
                 self.telemetry.bytes_written_to_ssd.fetch_add(bs, Ordering::Relaxed);
 
                 let ver_before = ver_buf[k];
-                let block_crc = crc32c::crc32c(&run_buf[slice_start..slice_end]);
+                let block_crc = crate::eviction::slot_checksum(b, &run_buf[slice_start..slice_end]);
                 let committed = self.read_cache.commit_with_crc(b, res, pinned, block_crc, || {
                     self.version_of(b) == ver_before
                         && self.journal.snapshot_overlays(off, block_valid).map_or(false, |v| v.is_empty())
