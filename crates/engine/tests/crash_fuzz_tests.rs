@@ -119,8 +119,23 @@ fn write_back_crash_fuzz_220_runs_zero_corruption() {
                 }
             }
         }
-        // Abrupt kill (no shutdown())
+        // Abrupt kill (no shutdown()). A background promotion may still hold the engine for a
+        // moment; drop only the last reference, otherwise the old engine (and its flusher) would
+        // keep running next to the next iteration's engine on the same devices.
+        let t0 = std::time::Instant::now();
+        loop {
+            if std::sync::Arc::strong_count(&eng) == 1 {
+                std::thread::sleep(Duration::from_millis(2));
+                if std::sync::Arc::strong_count(&eng) == 1 {
+                    break;
+                }
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "background thread keeps the engine alive");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let w = std::sync::Arc::downgrade(&eng);
         drop(eng);
+        assert!(w.upgrade().is_none(), "engine still referenced after the crash");
         hdd.drop_unflushed_and_reset(iter + 1);
         ssd.faults().revive();
     }
