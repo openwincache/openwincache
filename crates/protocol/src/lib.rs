@@ -24,6 +24,23 @@ pub enum CacheMode {
     WriteBack,
 }
 
+/// When deferred writes held in the RAM cache are flushed (modelled on PrimoCache's write modes).
+/// Every mode also flushes urgently when the write space is (almost) full.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RamFlushMode {
+    /// Flush all deferred data each time the latency interval expires.
+    Native,
+    /// Native, plus: at 90 % of the write space flush the oldest 15 % of it (while idle).
+    #[default]
+    Intelligent,
+    /// Native, plus: flush all deferred data whenever the disk is idle.
+    IdleFlush,
+    /// Native, plus: at 40 % of the write space flush down to 20 % (while idle).
+    Buffer,
+    /// Spread the flushing smoothly over the latency (at most 120 s) instead of bursts.
+    Average,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkloadProfile {
     Balanced,
@@ -204,6 +221,28 @@ fn default_profile() -> WorkloadProfile {
 fn default_iscsi_port() -> u16 {
     DEFAULT_ISCSI_PORT
 }
+/// Default size of the RAM level-1 cache in MiB.
+pub const DEFAULT_RAM_CACHE_MIB: u32 = 4096;
+/// Smallest non-zero RAM level-1 cache size in MiB.
+pub const MIN_RAM_CACHE_MIB: u32 = 64;
+fn default_ram_cache_mib() -> u32 {
+    DEFAULT_RAM_CACHE_MIB
+}
+/// Default share of the RAM cache usable for deferred writes, in percent.
+pub const DEFAULT_RAM_WRITE_PCT: u8 = 25;
+/// Allowed range of the deferred-write share.
+pub const MIN_RAM_WRITE_PCT: u8 = 5;
+pub const MAX_RAM_WRITE_PCT: u8 = 95;
+/// Default flush latency of deferred writes in seconds.
+pub const DEFAULT_RAM_DEFER_LATENCY_SECS: u32 = 10;
+/// Largest allowed flush latency of deferred writes in seconds.
+pub const MAX_RAM_DEFER_LATENCY_SECS: u32 = 3600;
+fn default_ram_write_pct() -> u8 {
+    DEFAULT_RAM_WRITE_PCT
+}
+fn default_ram_defer_latency_secs() -> u32 {
+    DEFAULT_RAM_DEFER_LATENCY_SECS
+}
 fn default_attach_msiscsi() -> bool {
     true
 }
@@ -238,6 +277,28 @@ pub struct SetupConfig {
     pub attach_msiscsi: bool,
     #[serde(default = "default_iscsi_port")]
     pub iscsi_port: u16,
+    /// RAM level-1 cache size in MiB (0 = off). Capped at half the physical memory.
+    #[serde(default = "default_ram_cache_mib")]
+    pub ram_cache_mib: u32,
+    /// Acknowledge writes from the RAM cache and flush them later (needs `ram_cache_mib > 0`).
+    /// Unflushed writes are lost on a crash or power loss; flush requests (FUA/SYNC) are ignored.
+    #[serde(default)]
+    pub ram_defer_write: bool,
+    /// Share of the RAM cache usable for deferred writes, in percent.
+    #[serde(default = "default_ram_write_pct")]
+    pub ram_write_pct: u8,
+    /// Target age of deferred writes before they are flushed, in seconds.
+    #[serde(default = "default_ram_defer_latency_secs")]
+    pub ram_defer_latency_secs: u32,
+    /// When deferred writes are flushed.
+    #[serde(default)]
+    pub ram_flush_mode: RamFlushMode,
+    /// Intelligent/Buffer: run the threshold flushes even while the disk is busy.
+    #[serde(default)]
+    pub ram_flush_ignore_idle: bool,
+    /// Flushed blocks are reused first for new data (keeps more room for reads of other data).
+    #[serde(default)]
+    pub ram_free_on_written: bool,
 }
 
 impl Default for SetupConfig {
@@ -258,6 +319,13 @@ impl Default for SetupConfig {
             rules: Vec::new(),
             attach_msiscsi: default_attach_msiscsi(),
             iscsi_port: default_iscsi_port(),
+            ram_cache_mib: default_ram_cache_mib(),
+            ram_defer_write: false,
+            ram_write_pct: default_ram_write_pct(),
+            ram_defer_latency_secs: default_ram_defer_latency_secs(),
+            ram_flush_mode: RamFlushMode::default(),
+            ram_flush_ignore_idle: false,
+            ram_free_on_written: false,
         }
     }
 }
@@ -358,6 +426,63 @@ pub struct TelemetrySnapshot {
     pub clean_shutdown_state: bool,
     #[serde(default)]
     pub prewarm: PrewarmStatus,
+    /// RAM level-1 cache counters (all zero when the L1 is disabled).
+    #[serde(default)]
+    pub ram: RamCacheStatus,
+}
+
+/// Telemetry of the RAM level-1 cache.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct RamCacheStatus {
+    /// Effective L1 size (may be smaller than configured after a lock fallback).
+    pub capacity_bytes: u64,
+    pub used_bytes: u64,
+    /// True if the L1 memory is locked into physical RAM.
+    pub locked: bool,
+    /// Blocks served from the L1.
+    pub hits: u64,
+    pub hit_bytes: u64,
+    /// Fills from the lower tiers that installed data.
+    pub fills: u64,
+    pub evictions: u64,
+    /// Deferred writes enabled (writes acknowledged from RAM).
+    #[serde(default)]
+    pub defer_write: bool,
+    #[serde(default)]
+    pub defer_latency_secs: u64,
+    /// Part of the L1 usable for deferred data.
+    #[serde(default)]
+    pub write_space_bytes: u64,
+    /// Deferred data not yet flushed (dirty blocks times block size).
+    #[serde(default)]
+    pub dirty_bytes: u64,
+    #[serde(default)]
+    pub deferred_writes: u64,
+    #[serde(default)]
+    pub deferred_bytes: u64,
+    /// Flush batches (one durability barrier each).
+    #[serde(default)]
+    pub flushes: u64,
+    #[serde(default)]
+    pub flushed_bytes: u64,
+    #[serde(default)]
+    pub flush_errors: u64,
+    /// Writes that went to the lower tier because the write space was full.
+    #[serde(default)]
+    pub sync_fallbacks: u64,
+    #[serde(default)]
+    pub backpressure_waits: u64,
+    /// Deferred bytes dropped by UNMAP.
+    #[serde(default)]
+    pub discarded_bytes: u64,
+    /// Active flush mode (None while deferred writes are off).
+    #[serde(default)]
+    pub flush_mode: Option<RamFlushMode>,
+    #[serde(default)]
+    pub free_on_written: bool,
+    /// Flushed blocks marked for preferred reuse (free-on-written).
+    #[serde(default)]
+    pub standby_marks: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -538,6 +663,13 @@ mod tests {
             rules: vec![CacheRuleKind::ExcludeExtension("mkv".into())],
             attach_msiscsi: true,
             iscsi_port: 3260,
+            ram_cache_mib: 2048,
+            ram_defer_write: true,
+            ram_write_pct: 40,
+            ram_defer_latency_secs: 30,
+            ram_flush_mode: RamFlushMode::Buffer,
+            ram_flush_ignore_idle: true,
+            ram_free_on_written: true,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: SetupConfig = serde_json::from_str(&json).unwrap();

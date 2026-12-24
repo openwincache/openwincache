@@ -522,6 +522,32 @@ impl ServiceRuntime {
     }
 
     fn validate_config(&self, cfg: &SetupConfig) -> Result<()> {
+        if cfg.ram_cache_mib != 0 {
+            if cfg.ram_cache_mib < openwincache_protocol::MIN_RAM_CACHE_MIB {
+                bail!("RAM cache must be 0 (off) or at least {} MiB", openwincache_protocol::MIN_RAM_CACHE_MIB);
+            }
+            let max = openwincache_engine::ram_cache::max_ram_cache_bytes();
+            // The default is clamped by the engine on small machines instead of failing old configs.
+            if cfg.ram_cache_mib != openwincache_protocol::DEFAULT_RAM_CACHE_MIB
+                && cfg.ram_cache_mib as u64 * 1024 * 1024 > max
+            {
+                bail!("RAM cache may use at most half of the physical memory ({} MiB)", max / (1024 * 1024));
+            }
+        }
+        // The ranges are checked even with deferred writes off: the values are always forwarded
+        // and an environment override may switch deferred writes on.
+        {
+            use openwincache_protocol::{MAX_RAM_DEFER_LATENCY_SECS, MAX_RAM_WRITE_PCT, MIN_RAM_WRITE_PCT};
+            if cfg.ram_defer_write && cfg.ram_cache_mib == 0 {
+                bail!("deferred writes need the RAM cache (ram_cache_mib > 0)");
+            }
+            if !(MIN_RAM_WRITE_PCT..=MAX_RAM_WRITE_PCT).contains(&cfg.ram_write_pct) {
+                bail!("RAM write share must be {MIN_RAM_WRITE_PCT}..={MAX_RAM_WRITE_PCT} %");
+            }
+            if !(1..=MAX_RAM_DEFER_LATENCY_SECS).contains(&cfg.ram_defer_latency_secs) {
+                bail!("deferred-write latency must be 1..={MAX_RAM_DEFER_LATENCY_SECS} s");
+            }
+        }
         match &cfg.cache_backend {
             CacheBackendKind::CacheFile { path } => {
                 if path.trim().is_empty() {
@@ -610,6 +636,13 @@ impl ServiceRuntime {
                 policy: cfg.policy.clone(),
                 iscsi_endpoint: format!("127.0.0.1:{port}"),
                 fg_idle_gap: Duration::from_millis(15),
+                ram_cache_bytes: cfg.ram_cache_mib as u64 * 1024 * 1024,
+                ram_defer_write: cfg.ram_defer_write,
+                ram_write_pct: cfg.ram_write_pct,
+                ram_defer_latency: Duration::from_secs(cfg.ram_defer_latency_secs as u64),
+                ram_flush_mode: cfg.ram_flush_mode,
+                ram_flush_ignore_idle: cfg.ram_flush_ignore_idle,
+                ram_free_on_written: cfg.ram_free_on_written,
                 ..Default::default()
             },
         )?;
@@ -786,6 +819,14 @@ impl ServiceRuntime {
                     // restart still reloads cleanly on the next boot.
                     running_state_token: Some(TOKEN_OFFLINE_REBOOT),
                     checkpoint_interval: Duration::from_secs(1800),
+                    ram_cache_bytes: cfg.ram_cache_mib as u64 * 1024 * 1024,
+                    ram_cache_lock: true,
+                    ram_defer_write: cfg.ram_defer_write,
+                    ram_write_pct: cfg.ram_write_pct,
+                    ram_defer_latency: Duration::from_secs(cfg.ram_defer_latency_secs as u64),
+                    ram_flush_mode: cfg.ram_flush_mode,
+                    ram_flush_ignore_idle: cfg.ram_flush_ignore_idle,
+                    ram_free_on_written: cfg.ram_free_on_written,
                 },
             )?;
             opened_engine = Some(engine.clone());
@@ -798,6 +839,13 @@ impl ServiceRuntime {
                 was_already_offline,
                 used_mib = tel.cache_used_bytes / (1024 * 1024),
                 cap_mib = tel.cache_capacity_bytes / (1024 * 1024),
+                ram_requested_mib = cfg.ram_cache_mib,
+                ram_mib = tel.ram.capacity_bytes / (1024 * 1024),
+                ram_locked = tel.ram.locked,
+                ram_defer_write = tel.ram.defer_write,
+                ram_write_space_mib = tel.ram.write_space_bytes / (1024 * 1024),
+                ram_flush_mode = ?tel.ram.flush_mode,
+                ram_free_on_written = tel.ram.free_on_written,
                 "OpenWinCache production engine initialized"
             );
             if !pre_mounts.is_empty() {
@@ -919,6 +967,7 @@ impl ServiceRuntime {
         if cfg.attach_msiscsi {
             msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
         }
+        let mut shutdown_failed = false;
         if let Some(engine) = opened_engine.take() {
             // Stamp the token matching where the HDD is headed: if it stays offline, what this
             // attempt observed still describes it (the next attempt carries the same token and
@@ -930,7 +979,14 @@ impl ServiceRuntime {
             });
             if let Err(e) = engine.shutdown() {
                 tracing::error!(error = %e, "failed to shut down cache engine after a failed start");
+                shutdown_failed = true;
             }
+        }
+        if restore_hdd_on_failure && shutdown_failed {
+            // Deferred or write-back data may not have reached the HDD: never hand it to Windows.
+            tracing::warn!(disk_num, "cache engine shutdown failed; keeping target HDD offline");
+            *self.kept_offline_token.lock() = Some((disk_num, external_state_token));
+            return Err(anyhow::anyhow!("{err}; cache engine shutdown failed, target HDD left offline"));
         }
         if restore_hdd_on_failure {
             if let Err(e) = self.restore_hdd_if_safe(disk_num, cfg) {
@@ -1564,6 +1620,7 @@ mod tests {
             cache_mode: CacheMode::WriteThrough,
             profile: WorkloadProfile::GamingAndApps,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         let msg = rt.apply_setup(cfg).unwrap();
@@ -1583,6 +1640,7 @@ mod tests {
             target_drive_letters: vec!["D:".into()],
             cache_size_gb: 16,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         assert!(rt.apply_setup(bad_file).is_err());
@@ -1592,6 +1650,7 @@ mod tests {
             cache_backend: CacheBackendKind::DedicatedPartition { disk_number: 2, partition_number: 1 },
             target_hdd_disk: 2,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         assert!(rt.apply_setup(bad_part).is_err());
@@ -1601,6 +1660,7 @@ mod tests {
             target_hdd_disk: 2,
             cache_size_gb: 128,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         rt.apply_setup(good_part).unwrap();
@@ -1643,6 +1703,7 @@ mod tests {
             cache_mode: CacheMode::WriteBack,
             profile: WorkloadProfile::Balanced,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         rt.apply_setup(initial_cfg).unwrap();
@@ -1658,6 +1719,7 @@ mod tests {
             cache_mode: CacheMode::WriteBack,
             profile: WorkloadProfile::Balanced,
             iscsi_port: busy_port,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         assert!(rt.apply_setup(failing_cfg).is_err());
@@ -1694,6 +1756,7 @@ mod tests {
             target_hdd_disk: 2,
             cache_size_gb: 8,
             iscsi_port: port,
+            ram_cache_mib: 0,
             ..Default::default()
         }
     }

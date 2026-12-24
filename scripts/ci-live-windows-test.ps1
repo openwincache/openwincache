@@ -429,7 +429,9 @@ try {
         $before = Get-Telemetry
         Assert-FilesIntact "on read $pass"
         $after = Get-Telemetry
-        $pct = [int](100 * ($after.bytes_read_from_ssd - $before.bytes_read_from_ssd) / $total)
+        # Cache hits are served from the SSD or, with the RAM level-1 cache, from RAM.
+        $cached = ($after.bytes_read_from_ssd - $before.bytes_read_from_ssd) + ($after.ram.hit_bytes - $before.ram.hit_bytes)
+        $pct = [int](100 * $cached / $total)
         Write-Host "  read ${pass}: $pct% from the cache, $($after.promotions) blocks cached so far, $($after.promotions_dropped) skipped"
         Start-Sleep -Milliseconds 500
     }
