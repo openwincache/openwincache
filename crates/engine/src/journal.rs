@@ -129,6 +129,42 @@ struct JState {
     overlays: BTreeMap<u64, Overlay>,
     by_block: HashMap<u64, Vec<u64>>,
     dirty_bytes: u64,
+    /// Number of maximal runs of consecutive dirty blocks (block-size granularity). Each run costs
+    /// roughly one HDD seek when the journal is drained; kept exact by `block_ref`/`block_unref`.
+    /// Several disjoint small writes inside one block count as one run: the flusher calibrates the
+    /// per-run cost from real flushes measured with the same counting, so that extra intra-block
+    /// head movement ends up in the calibrated seek time instead of the run count.
+    dirty_runs: u64,
+}
+
+impl JState {
+    /// Adds `seq` to the overlay list of block `b`, updating `dirty_runs` when `b` becomes dirty.
+    fn block_ref(&mut self, b: u64, seq: u64) {
+        let v = self.by_block.entry(b).or_default();
+        let was_empty = v.is_empty();
+        v.push(seq);
+        if was_empty {
+            let left = b > 0 && self.by_block.contains_key(&(b - 1));
+            let right = self.by_block.contains_key(&(b + 1));
+            // New isolated run (+1), extends one run (0) or bridges two runs into one (-1).
+            debug_assert!(self.dirty_runs + 1 >= left as u64 + right as u64, "dirty_runs drift");
+            self.dirty_runs = (self.dirty_runs + 1).saturating_sub(left as u64 + right as u64);
+        }
+    }
+
+    /// Removes `seq` from block `b`, updating `dirty_runs` when `b` becomes clean.
+    fn block_unref(&mut self, b: u64, seq: u64) {
+        let Some(v) = self.by_block.get_mut(&b) else { return };
+        v.retain(|&x| x != seq);
+        if v.is_empty() {
+            self.by_block.remove(&b);
+            let left = b > 0 && self.by_block.contains_key(&(b - 1));
+            let right = self.by_block.contains_key(&(b + 1));
+            // Removing an isolated run (-1), shrinking a run (0) or splitting one into two (+1).
+            debug_assert!(self.dirty_runs + left as u64 + right as u64 >= 1, "dirty_runs drift");
+            self.dirty_runs = (self.dirty_runs + left as u64 + right as u64).saturating_sub(1);
+        }
+    }
 }
 
 /// A flush batch: overlays (seq order) with their data.
@@ -180,6 +216,7 @@ impl WriteBackJournal {
                 overlays: BTreeMap::new(),
                 by_block: HashMap::new(),
                 dirty_bytes: 0,
+                dirty_runs: 0,
             }),
             append_lock: Mutex::new(()),
             has_overlays: AtomicBool::new(false),
@@ -199,6 +236,14 @@ impl WriteBackJournal {
 
     pub fn dirty_bytes(&self) -> u64 {
         self.state.read().dirty_bytes
+    }
+    /// `(dirty_bytes, dirty_runs)` under one lock: the inputs of the drain-time estimate.
+    pub fn dirty_extent_stats(&self) -> (u64, u64) {
+        let s = self.state.read();
+        (s.dirty_bytes, s.dirty_runs)
+    }
+    pub fn dirty_runs(&self) -> u64 {
+        self.state.read().dirty_runs
     }
     pub fn dirty_records(&self) -> usize {
         self.state
@@ -299,7 +344,7 @@ impl WriteBackJournal {
         let b0 = hdd_offset / self.block_size;
         let b1 = (hdd_offset + len as u64 - 1) / self.block_size;
         for b in b0..=b1 {
-            st.by_block.entry(b).or_default().push(seq);
+            st.block_ref(b, seq);
         }
         st.dirty_bytes += len as u64;
         self.has_overlays.store(true, Ordering::SeqCst);
@@ -313,8 +358,10 @@ impl WriteBackJournal {
         block_size: u64,
         head_l: u64,
         flushed_seq: u64,
+        hdd_capacity: u64,
     ) -> io::Result<Self> {
         let j = Self::new(store.clone(), base, size, block_size, head_l, flushed_seq);
+        let max_len = j.max_data_len() as u64;
         {
             let mut st = j.state.write();
             let mut p = head_l;
@@ -322,6 +369,10 @@ impl WriteBackJournal {
             let mut first = vec![0u8; REC_ALIGN as usize];
             while p - head_l < size {
                 let phys = p % size;
+                // A (tampered) head close to the ring end must not read past the journal.
+                if phys + REC_ALIGN > size {
+                    break;
+                }
                 store.read_at(base + phys, &mut first)?;
                 let Some((flags, seq, hdd_off, len, rec_bytes, data_crc)) = Self::decode_header(&first) else { break };
                 if seq != expected {
@@ -334,6 +385,7 @@ impl WriteBackJournal {
                 }
                 let rb = rec_bytes as u64;
                 if len == 0
+                    || len as u64 > max_len
                     || rb % REC_ALIGN != 0
                     || (HDR_LEN as u64 + len as u64) > rb
                     || rb != align_rec(HDR_LEN + len as usize) as u64
@@ -341,6 +393,14 @@ impl WriteBackJournal {
                     || (p - head_l) + rb > size
                 {
                     break;
+                }
+                // A CRC-valid record outside the HDD is never written by us: the store was
+                // tampered with or belongs to another disk. Fail closed instead of flushing it.
+                if hdd_off.checked_add(len as u64).map_or(true, |e| e > hdd_capacity) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "journal record beyond the HDD capacity",
+                    ));
                 }
                 let mut rec = vec![0u8; rb as usize];
                 rec[..REC_ALIGN as usize].copy_from_slice(&first);
@@ -364,6 +424,9 @@ impl WriteBackJournal {
     /// Appends one record. Returns its sequence number, or `StorageFull` if the ring has no room.
     pub fn append(&self, hdd_offset: u64, data: &[u8]) -> io::Result<u64> {
         assert!(!data.is_empty() && data.len() <= self.max_data_len());
+        if hdd_offset.checked_add(data.len() as u64).is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "journal record range overflows"));
+        }
         let _g = self.append_lock.lock();
         let rec_bytes = align_rec(HDR_LEN + data.len()) as u64;
         let (tail_l, head_l, next_seq) = {
@@ -513,17 +576,34 @@ impl WriteBackJournal {
 
             for b in old_blocks {
                 if !new_blocks.contains(&b) {
-                    if let Some(v) = s.by_block.get_mut(&b) {
-                        v.retain(|&x| x != seq);
-                        if v.is_empty() {
-                            s.by_block.remove(&b);
-                        }
-                    }
+                    s.block_unref(b, seq);
                 }
             }
         }
 
         discarded_bytes
+    }
+
+    /// True if any overlay (dirty, not yet flushed) still references `block`. Cheap: no SSD read,
+    /// lock-free when the journal is clean. Conservative: UNMAP'd segments may still count.
+    pub fn block_has_overlay(&self, block: u64) -> bool {
+        if !self.has_overlays.load(Ordering::Acquire) {
+            return false;
+        }
+        self.state.read().by_block.get(&block).is_some_and(|v| !v.is_empty())
+    }
+
+    /// Batch form of [`Self::block_has_overlay`] for the blocks `first..first + out.len()`, taken
+    /// under a single lock so all entries describe the same journal state.
+    pub fn blocks_with_overlay(&self, first: u64, out: &mut [bool]) {
+        if !self.has_overlays.load(Ordering::Acquire) {
+            out.fill(false);
+            return;
+        }
+        let s = self.state.read();
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = s.by_block.get(&(first + k as u64)).is_some_and(|v| !v.is_empty());
+        }
     }
 
     /// Overlays intersecting `[start, start+len)` in sequence order, clipped, with data read from the
@@ -536,7 +616,12 @@ impl WriteBackJournal {
         if s.overlays.is_empty() {
             return Ok(Vec::new());
         }
-        let end = start + len;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(end) = start.checked_add(len) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "overlay range overflows"));
+        };
         let b0 = start / self.block_size;
         let b1 = (end - 1) / self.block_size;
         let mut seqs: Vec<u64> = Vec::new();
@@ -565,6 +650,63 @@ impl WriteBackJournal {
             }
         }
         Ok(out)
+    }
+
+    /// HDD extents (4 KiB aligned `(start, end)`, unsorted) of dirty overlays, grouped into the
+    /// batches `peek_batch(max_bytes)` would form; visits at most about `max_segments` overlays
+    /// plus segments in total.
+    /// Metadata only, no SSD reads: input of the drain-time estimate. A large dirty set is sampled
+    /// in `DRAIN_SAMPLE_WINDOWS` windows spread evenly over its sequence range (oldest first), so a
+    /// regime change inside the dirty set (dense data followed by a sparse burst) is represented
+    /// instead of pricing every dirty run like the oldest ones.
+    pub fn sample_drain_extents(&self, max_bytes: usize, max_segments: usize) -> Vec<Vec<(u64, u64)>> {
+        const DRAIN_SAMPLE_WINDOWS: u64 = 4;
+        let s = self.state.read();
+        let mut out: Vec<Vec<(u64, u64)>> = Vec::new();
+        let (Some((&first, _)), Some((&last, _))) = (s.overlays.first_key_value(), s.overlays.last_key_value())
+        else {
+            return out;
+        };
+        let per_window = (max_segments / DRAIN_SAMPLE_WINDOWS as usize).max(1);
+        let mut next_from = first;
+        for w in 0..DRAIN_SAMPLE_WINDOWS {
+            // A small dirty set is consumed by the first window; later windows then start past it.
+            let from = (first + (last - first) / DRAIN_SAMPLE_WINDOWS * w).max(next_from);
+            let mut cur: Vec<(u64, u64)> = Vec::new();
+            let mut total = 0usize;
+            let mut seen = 0usize;
+            for (&seq, ov) in s.overlays.range(from..) {
+                let ov_bytes: usize = ov.segments.iter().map(|seg| seg.len as usize).sum();
+                if !cur.is_empty() && ov_bytes > 0 && total + ov_bytes > max_bytes {
+                    out.push(std::mem::take(&mut cur));
+                    total = 0;
+                }
+                next_from = seq + 1;
+                // Every visited overlay costs budget, also one emptied by UNMAP: the bound limits
+                // the time the read lock is held on the write path, not only the output size.
+                seen += 1;
+                for seg in &ov.segments {
+                    if seen > per_window {
+                        break;
+                    }
+                    let start = seg.hdd_offset / 4096 * 4096;
+                    let end = (seg.hdd_offset + seg.len as u64).div_ceil(4096) * 4096;
+                    cur.push((start, end));
+                    total += seg.len as usize;
+                    seen += 1;
+                }
+                if seen >= per_window {
+                    break;
+                }
+            }
+            if !cur.is_empty() {
+                out.push(cur);
+            }
+            if next_from > last {
+                break;
+            }
+        }
+        out
     }
 
     /// Takes up to `max_bytes` of the oldest overlays (at least one) with their live data.
@@ -692,12 +834,7 @@ impl WriteBackJournal {
                     let b0 = seg.hdd_offset / self.block_size;
                     let b1 = (seg.hdd_offset + seg.len as u64 - 1) / self.block_size;
                     for b in b0..=b1 {
-                        if let Some(v) = s.by_block.get_mut(&b) {
-                            v.retain(|&x| x != seq);
-                            if v.is_empty() {
-                                s.by_block.remove(&b);
-                            }
-                        }
+                        s.block_unref(b, seq);
                     }
                 }
                 s.dirty_bytes = s.dirty_bytes.saturating_sub(live);
@@ -752,6 +889,85 @@ mod tests {
         assert_eq!(j.dirty_bytes(), 700);
     }
 
+    fn runs_bruteforce(j: &WriteBackJournal) -> u64 {
+        let s = j.state.read();
+        let mut blocks: Vec<u64> = s.by_block.iter().filter(|(_, v)| !v.is_empty()).map(|(&b, _)| b).collect();
+        blocks.sort_unstable();
+        let mut runs = 0;
+        for (i, &b) in blocks.iter().enumerate() {
+            if i == 0 || blocks[i - 1] + 1 != b {
+                runs += 1;
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn dirty_runs_tracks_merges_splits_and_reclaim() {
+        let s = store();
+        let j = WriteBackJournal::new(s.clone(), BASE, 512 * 1024, 65536, 0, 0);
+        let blk = 65536u64;
+        j.append(0, &[1u8; 4096]).unwrap();
+        j.append(2 * blk, &[2u8; 4096]).unwrap();
+        assert_eq!(j.dirty_runs(), 2);
+        j.append(blk + 512, &[3u8; 4096]).unwrap(); // bridges blocks 0 and 2
+        assert_eq!(j.dirty_runs(), 1);
+        j.append(blk, &[4u8; 4096]).unwrap(); // same block again
+        assert_eq!(j.dirty_runs(), 1);
+        j.append(10 * blk, &[5u8; 4096]).unwrap();
+        assert_eq!(j.dirty_runs(), 2);
+        assert_eq!(j.dirty_extent_stats(), (5 * 4096, 2));
+        // UNMAP everything in block 1 splits the run again.
+        j.discard_ranges(&[(blk, blk)]);
+        assert_eq!(j.dirty_runs(), 3);
+        assert_eq!(j.dirty_runs(), runs_bruteforce(&j));
+        let b = j.peek_batch(usize::MAX).unwrap().unwrap();
+        let c = j.plan_completion(&b);
+        j.complete(&b, &c);
+        assert_eq!(j.dirty_extent_stats(), (0, 0));
+    }
+
+    #[test]
+    fn dirty_runs_matches_bruteforce_under_random_ops() {
+        let s = store();
+        let j = WriteBackJournal::new(s.clone(), BASE, 768 * 1024, 4096, 0, 0);
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        for step in 0..3000 {
+            match rnd(10) {
+                0..=6 => {
+                    let off = rnd(64) * 4096 + rnd(4) * 512;
+                    let len = (1 + rnd(3)) as usize * 4096;
+                    match j.append(off, &vec![7u8; len]) {
+                        Ok(_) => {}
+                        Err(e) if WriteBackJournal::is_full_error(&e) => {
+                            let b = j.peek_batch(64 * 1024).unwrap().unwrap();
+                            let c = j.plan_completion(&b);
+                            j.complete(&b, &c);
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                7 | 8 => {
+                    let off = rnd(64) * 4096 + rnd(8) * 512;
+                    j.discard_ranges(&[(off, (1 + rnd(16)) * 1024)]);
+                }
+                _ => {
+                    if let Some(b) = j.peek_batch(32 * 1024).unwrap() {
+                        let c = j.plan_completion(&b);
+                        j.complete(&b, &c);
+                    }
+                }
+            }
+            assert_eq!(j.dirty_runs(), runs_bruteforce(&j), "step {step}");
+        }
+    }
+
     #[test]
     fn full_wrap_and_reclaim() {
         let s = store();
@@ -798,13 +1014,28 @@ mod tests {
         for i in 4..6 {
             j.append(i * 10_000, &vec![i as u8; 10_000]).unwrap();
         }
-        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, head, fs).unwrap();
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, head, fs, u64::MAX).unwrap();
         assert_eq!(r.dirty_records(), 4);
         assert_eq!(r.next_seq(), j.next_seq());
         let v = r.snapshot_overlays(5 * 10_000, 10_000).unwrap();
         assert!(v[0].1.iter().all(|&b| b == 5));
         // recovered journal keeps appending contiguously
         r.append(0, &[1u8; 512]).unwrap();
+    }
+
+    #[test]
+    fn recovery_rejects_records_beyond_hdd_capacity_and_empty_snapshot() {
+        let s = store();
+        let j = jr(&s);
+        j.append(1 << 20, &[7u8; 4096]).unwrap();
+        // The record ends at 1 MiB + 4 KiB: a smaller HDD means a foreign/tampered store.
+        let err = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, 0, 0, 1 << 20).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, 0, 0, (1 << 20) + 4096).unwrap();
+        assert_eq!(r.dirty_records(), 1);
+        // Zero-length lookups return nothing instead of wrapping the block range.
+        assert!(r.snapshot_overlays(0, 0).unwrap().is_empty());
+        assert!(r.snapshot_overlays(u64::MAX, 2).is_err());
     }
 
     #[test]
@@ -816,7 +1047,7 @@ mod tests {
         j.append(8192, &[3u8; 4000]).unwrap();
         // corrupt the second record's data (record 2 starts at BASE + 4096)
         s.write_at(BASE + 4096 + 200, &[0xEE; 16]).unwrap();
-        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, 0, 0).unwrap();
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, 0, 0, u64::MAX).unwrap();
         assert_eq!(r.dirty_records(), 1, "records after the first torn record are discarded");
         assert_eq!(r.next_seq(), 2);
     }
@@ -832,7 +1063,7 @@ mod tests {
         let c = j.plan_completion(&b);
         j.complete(&b, &c);
         // Recovering from the post-flush head must see nothing even though old records remain on disk.
-        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, c.head_l, c.flushed_seq).unwrap();
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, c.head_l, c.flushed_seq, u64::MAX).unwrap();
         assert_eq!(r.dirty_records(), 0);
         assert_eq!(r.next_seq(), c.flushed_seq + 1);
     }

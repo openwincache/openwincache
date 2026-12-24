@@ -8,6 +8,17 @@ use std::sync::Arc;
 
 pub const SB_SIZE: usize = 4096;
 pub const SB_MAGIC: &[u8; 8] = b"OWC1SB\0\0";
+/// Marks a cache file that was created (or wiped) but not yet formatted. It never decodes as a
+/// superblock, so the engine formats such a file, while the open guard still recognises it as ours.
+pub const SB_BLANK_MAGIC: &[u8; 8] = b"OWC1NEW\0";
+
+/// The two superblock slots of a freshly created or wiped cache file: slot A carries the blank
+/// marker, slot B is zero.
+pub fn blank_header() -> AlignedBuffer {
+    let mut b = AlignedBuffer::new(2 * SB_SIZE);
+    b[..8].copy_from_slice(SB_BLANK_MAGIC);
+    b
+}
 pub const SB_VERSION_V1: u32 = 1;
 pub const SB_VERSION: u32 = 2;
 pub const FLAG_CLEAN_SHUTDOWN: u32 = 1;
@@ -139,7 +150,22 @@ pub struct Superblock {
     /// HDD regions modified since the active index was persisted (`None` without an index, or when the
     /// superblock was written by a release that did not track regions).
     pub region_map: Option<RegionMap>,
+    /// Calibrated per-run HDD positioning cost of the drain model in µs (0 = not calibrated).
+    /// Stored in previously zero padding (offset 200), so older v2 superblocks read as 0.
+    pub drain_seek_us: u64,
+    /// Calibrated sequential HDD write bandwidth of the drain model in B/s (0 = not calibrated).
+    pub drain_seq_bps: u64,
+    /// Learned per-run HDD cost per seek-distance class in µs (0 = not learned). Stored as u32 at
+    /// offset 216..256, in front of the region map.
+    pub drain_gap_costs: [u64; crate::flusher::DRAIN_GAP_BUCKETS],
 }
+
+/// Byte offset of `drain_gap_costs` (zero padding in superblocks written before it existed).
+/// Directly behind the last scalar field (`encode` checks that the scalar fields end here).
+/// The table has no own length: changing `DRAIN_GAP_BUCKETS` or the class boundaries
+/// (`flusher::gap_bucket`) needs a new superblock version or a new offset.
+const DRAIN_GAP_COSTS_OFFSET: usize = 216;
+const _: () = assert!(DRAIN_GAP_COSTS_OFFSET + 4 * crate::flusher::DRAIN_GAP_BUCKETS <= REGION_HDR_OFF);
 
 fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
@@ -217,6 +243,9 @@ impl Superblock {
             external_state_token: 0,
             index_flags: 0,
             region_map: None,
+            drain_seek_us: 0,
+            drain_seq_bps: 0,
+            drain_gap_costs: [0; crate::flusher::DRAIN_GAP_BUCKETS],
         })
     }
 
@@ -250,10 +279,19 @@ impl Superblock {
             self.hdd_state_hash,       // 176
             self.external_state_token, // 184
             self.index_flags,          // 192
+            // drain model calibration (zero in superblocks written before it existed)
+            self.drain_seek_us,        // 200
+            self.drain_seq_bps,        // 208
         ];
+        const { assert!(32 + 23 * 8 == DRAIN_GAP_COSTS_OFFSET) };
+        let _: &[u64; 23] = &fields; // a new scalar field must move DRAIN_GAP_COSTS_OFFSET
         for (i, f) in fields.iter().enumerate() {
             let o = 32 + i * 8;
             b[o..o + 8].copy_from_slice(&f.to_le_bytes());
+        }
+        for (i, c) in self.drain_gap_costs.iter().enumerate() {
+            let o = DRAIN_GAP_COSTS_OFFSET + i * 4;
+            b[o..o + 4].copy_from_slice(&(*c).min(u32::MAX as u64).to_le_bytes()[..4]);
         }
         if let Some(map) = &self.region_map {
             map.encode_into(&mut b);
@@ -304,10 +342,30 @@ impl Superblock {
             external_state_token: if is_v2 { u64_at(184) } else { 0 },
             index_flags: if is_v2 { u64_at(192) } else { 0 },
             region_map: if is_v2 { RegionMap::decode(b) } else { None },
+            drain_seek_us: if is_v2 { u64_at(200) } else { 0 },
+            drain_seq_bps: if is_v2 { u64_at(208) } else { 0 },
+            drain_gap_costs: std::array::from_fn(|i| {
+                let o = DRAIN_GAP_COSTS_OFFSET + i * 4;
+                if is_v2 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64 } else { 0 }
+            }),
         };
+        // The CRC is unkeyed: reject values no writer of ours produces (the engine compares the
+        // full geometry against the expected layout before trusting it).
+        let bs = sb.block_size;
+        if !(512..=1024 * 1024).contains(&bs)
+            || !bs.is_power_of_two()
+            || sb.generation > MAX_GENERATION
+            || !(sb.index_active_slot <= 1 || sb.index_active_slot == IDX_SLOT_NONE)
+        {
+            return None;
+        }
         Some(sb)
     }
 }
+
+/// Generations above this are rejected on load, so `write` can never wrap the counter
+/// (2^62 writes are unreachable; a crafted u64::MAX copy would otherwise win forever).
+const MAX_GENERATION: u64 = 1 << 62;
 
 pub struct SuperblockManager {
     store: Arc<dyn CacheStore>,
@@ -344,6 +402,9 @@ impl SuperblockManager {
     pub fn write(&self, sb: &mut Superblock) -> io::Result<()> {
         let mut st = self.state.lock();
         let gen = st.0 + 1;
+        if gen > MAX_GENERATION {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "superblock generation exhausted"));
+        }
         let slot = if st.1 == 0 { 1 } else { 0 };
         sb.generation = gen;
         let encoded = sb.encode();
@@ -356,21 +417,50 @@ impl SuperblockManager {
         Ok(())
     }
 
-    /// Wipes both superblocks (used when reformatting).
+    /// Wipes both superblocks (used when reformatting); slot A keeps the blank marker so the
+    /// file is still recognised as an OpenWinCache cache file.
     pub fn invalidate(&self) -> io::Result<()> {
-        let zero = AlignedBuffer::new(SB_SIZE);
-        self.store.write_at(0, &zero)?;
-        self.store.write_at(SB_SIZE as u64, &zero)?;
+        self.store.write_at(0, &blank_header())?;
         self.store.flush()?;
         *self.state.lock() = (0, 1);
         Ok(())
     }
 }
 
+/// Decides whether the first `2 * SB_SIZE` bytes of an existing file may belong to an
+/// OpenWinCache cache store: either slot holds a valid (CRC-checked) superblock, or slot A carries
+/// the blank marker of a cache file created but never formatted. Anything else, including a
+/// zero-filled file, is a foreign file that must not be resized or overwritten as cache storage.
+pub fn header_is_owc_or_blank(header: &[u8]) -> bool {
+    if header.len() < 2 * SB_SIZE {
+        return false;
+    }
+    let slot_a = &header[..SB_SIZE];
+    let slot_b = &header[SB_SIZE..2 * SB_SIZE];
+    &slot_a[..8] == SB_BLANK_MAGIC || Superblock::decode(slot_a).is_some() || Superblock::decode(slot_b).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::virtual_dev::{VirtualCacheConfig, VirtualCacheStore};
+
+    #[test]
+    fn header_check_accepts_owc_or_blank_only() {
+        let mut h = vec![0u8; 2 * SB_SIZE];
+        assert!(!header_is_owc_or_blank(&h), "zero-filled files are foreign");
+        assert!(header_is_owc_or_blank(&blank_header()));
+        assert!(!header_is_owc_or_blank(&blank_header()[..SB_SIZE]));
+        h[SB_SIZE..SB_SIZE + 8].copy_from_slice(SB_MAGIC);
+        assert!(!header_is_owc_or_blank(&h), "magic without a valid CRC is foreign");
+        let sb = Superblock::layout(4 << 20, 65536, 12, 4096).unwrap();
+        h[SB_SIZE..].copy_from_slice(&sb.encode());
+        assert!(header_is_owc_or_blank(&h));
+        assert!(Superblock::decode(&blank_header()[..SB_SIZE]).is_none());
+        let mut foreign = b"127.0.0.1 localhost\r\n".to_vec();
+        foreign.resize(2 * SB_SIZE, 0);
+        assert!(!header_is_owc_or_blank(&foreign));
+    }
 
     fn store() -> Arc<VirtualCacheStore> {
         VirtualCacheStore::new_shared(VirtualCacheConfig { capacity_bytes: 4 << 20, ..Default::default() }).unwrap()
@@ -400,9 +490,52 @@ mod tests {
         sb.hdd_state_hash = 0x1234_5678_9ABC_DEF0;
         sb.external_state_token = 0xCAFE_BABE_0000_0001;
         sb.index_flags = IDX_FLAG_VALID | IDX_FLAG_CRASH_SAFE;
+        sb.drain_seek_us = 2_700;
+        sb.drain_seq_bps = 200_000_000;
+        sb.drain_gap_costs = [0, 0, 800, 0, 1_500, 3_400, 0, 0, 0, 12_000];
         let enc = sb.encode();
+        // The per-class costs sit right after the bandwidth, inside the CRC-covered area.
+        assert_eq!(u32::from_le_bytes(enc[216 + 2 * 4..216 + 3 * 4].try_into().unwrap()), 800);
         let dec = Superblock::decode(&enc).expect("v2 decode");
         assert_eq!(dec, sb);
+    }
+
+    #[test]
+    fn drain_gap_costs_and_region_map_do_not_overlap() {
+        let mut sb = Superblock::layout(16 << 20, 65536, 12, 4096).unwrap();
+        sb.drain_gap_costs = [u64::MAX / 2; crate::flusher::DRAIN_GAP_BUCKETS];
+        let mut map = crate::regions::RegionTracker::empty_map(1 << 40, 7);
+        for w in map.bits.iter_mut() {
+            *w = u64::MAX;
+        }
+        sb.region_map = Some(map.clone());
+        let dec = Superblock::decode(&sb.encode()).expect("v2 decode");
+        assert_eq!(dec.region_map, Some(map));
+        assert_eq!(dec.drain_gap_costs, [u32::MAX as u64; crate::flusher::DRAIN_GAP_BUCKETS]);
+    }
+
+    #[test]
+    fn superblock_without_drain_fields_decodes_as_uncalibrated() {
+        // A v2 superblock written before the drain fields existed has zeros at 200..216.
+        let mut sb = Superblock::layout(16 << 20, 65536, 12, 4096).unwrap();
+        sb.drain_seek_us = 0;
+        sb.drain_seq_bps = 0;
+        let dec = Superblock::decode(&sb.encode()).unwrap();
+        assert_eq!((dec.drain_seek_us, dec.drain_seq_bps), (0, 0));
+        assert_eq!(dec.drain_gap_costs, [0; crate::flusher::DRAIN_GAP_BUCKETS]);
+    }
+
+    #[test]
+    fn crafted_generation_and_block_size_are_rejected() {
+        let mut sb = Superblock::layout(4 << 20, 65536, 12, 4096).unwrap();
+        sb.generation = u64::MAX;
+        assert!(Superblock::decode(&sb.encode()).is_none(), "a wrapping generation never wins");
+        sb.generation = 1;
+        sb.block_size = 0;
+        assert!(Superblock::decode(&sb.encode()).is_none());
+        sb.block_size = 65536;
+        sb.index_active_slot = 7;
+        assert!(Superblock::decode(&sb.encode()).is_none());
     }
 
     #[test]
