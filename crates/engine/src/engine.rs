@@ -378,6 +378,8 @@ pub struct CacheEngine {
     crash_dropped_blocks: usize,
     checksum_rejects: AtomicU64,
     shut_down: AtomicBool,
+    /// Outcome of the first `shutdown()` call (returned to every later caller).
+    shutdown_outcome: Mutex<Option<Result<(), (io::ErrorKind, String)>>>,
     pub iscsi_sessions: AtomicUsize,
 }
 
@@ -582,6 +584,14 @@ impl CacheEngine {
         sb_mgr.write(&mut sb)?;
         let sb_state = Arc::new(Mutex::new(sb.clone()));
         let regions = Arc::new(RegionTracker::new(hdd_cap, sb_state.clone(), sb_mgr.clone()));
+        // Same target disk (a foreign disk gets a fresh layout with zeros): reuse its calibration.
+        let (legacy_seek_init, drain_seq_init) =
+            crate::flusher::restore_drain_model(sb.drain_seek_us, sb.drain_seq_bps);
+        let drain_gap_init = crate::flusher::restore_gap_costs(&sb.drain_gap_costs);
+        // Until the first refresh sees dirty data, use the persisted effective per-run cost of
+        // the last dirty set (also the only value of a superblock from before the per-class
+        // model). The maximum over the learned classes would follow a rarely seen far class.
+        let drain_seek_init = legacy_seek_init;
         let journal = Arc::new(journal);
         let block_versions: Arc<Vec<AtomicU64>> =
             Arc::new((0..VERSION_STRIPES).map(|_| AtomicU64::new(0)).collect());
@@ -595,6 +605,8 @@ impl CacheEngine {
         let mut initial_policy = cfg.policy.clone();
         initial_policy.defer_write_secs =
             initial_policy.defer_write_secs.min(openwincache_protocol::MAX_DEFER_WRITE_SECS);
+        initial_policy.max_dirty_drain_secs =
+            initial_policy.max_dirty_drain_secs.min(openwincache_protocol::MAX_DIRTY_DRAIN_SECS);
         let flusher_ctx = Arc::new(FlusherContext {
             hdd: hdd.clone(),
             journal: journal.clone(),
@@ -615,8 +627,15 @@ impl CacheEngine {
             wake: Arc::new((Mutex::new(()), Condvar::new())),
             space_wait: (Mutex::new(()), Condvar::new()),
             bytes_flushed: AtomicU64::new(0),
+            bg_batches: AtomicU64::new(0),
+            bp_admitted_over_limit: AtomicU64::new(0),
             hdd_latency_ewma_us: AtomicU64::new(0),
             flusher_rate_bps: AtomicU64::new(0),
+            drain_seek_us: AtomicU64::new(drain_seek_init),
+            drain_seq_bps: AtomicU64::new(drain_seq_init),
+            drain_gap_costs: drain_gap_init.map(AtomicU64::new),
+            drain_head: AtomicU64::new(u64::MAX),
+            drain_refresh_ns: AtomicU64::new(0),
             flush_lock: Mutex::new(()),
             version_bump: Box::new(move |b| {
                 bv_for_flush[(b as usize) % VERSION_STRIPES].fetch_add(1, Ordering::SeqCst);
@@ -664,7 +683,9 @@ impl CacheEngine {
             },
             flusher_ctx,
             flusher: Mutex::new(Some(flusher)),
-            pool: AlignedBufferPool::new(64, block_size as usize),
+            // One buffer per queued promotion: a foreground miss hands its data to the promoter
+            // instead of letting the promo worker read the block from the HDD a second time.
+            pool: AlignedBufferPool::new(PROMO_QUEUE_CAP, block_size as usize),
             block_versions,
             promo_tx,
             promo_thread: Mutex::new(None),
@@ -689,6 +710,7 @@ impl CacheEngine {
             crash_dropped_blocks,
             checksum_rejects: AtomicU64::new(0),
             shut_down: AtomicBool::new(false),
+            shutdown_outcome: Mutex::new(None),
             iscsi_sessions: AtomicUsize::new(0),
         });
 
@@ -1315,38 +1337,84 @@ impl CacheEngine {
                     let copy_end = end.min((b + miss_len as u64) * bs);
                     let dst_off = (copy_start - offset) as usize;
                     let total_n = (copy_end - copy_start) as usize;
+                    let hdd_cap = self.hdd.capacity_bytes();
+
+                    // Decide caching before the HDD read so partially covered edge blocks of the
+                    // run can be read whole (one larger sequential read) and promoted without a
+                    // second seek in the promo worker. Overlay state is sampled before the read
+                    // (see `read_miss_block`).
+                    let mut miss_rules = [RuleAction::None; MAX_COALESCE_BLOCKS];
+                    let mut miss_cache = [false; MAX_COALESCE_BLOCKS];
+                    for k in 0..miss_len {
+                        miss_rules[k] = self.rules.action_for((b + k as u64) * bs, bs);
+                        miss_cache[k] = should_cache_read(stream, miss_freqs[k], policy, miss_rules[k]);
+                    }
+                    // Per-block overlay state sampled before the HDD read (one journal lock): a
+                    // dirty block elsewhere in the request must not stop clean blocks from being
+                    // read whole and handed to the promoter.
+                    let mut miss_dirty = [false; MAX_COALESCE_BLOCKS];
+                    self.journal.blocks_with_overlay(b, &mut miss_dirty[..miss_len]);
+                    let last_k = miss_len - 1;
+                    let run_end = ((b + miss_len as u64) * bs).min(hdd_cap);
+                    let extend_head = copy_start > run_start && miss_cache[0] && !miss_dirty[0];
+                    let extend_tail =
+                        copy_end < run_end && miss_cache[last_k] && !miss_dirty[last_k];
+                    let read_start = if extend_head { run_start } else { copy_start };
+                    let read_end = if extend_tail { run_end } else { copy_end };
+                    let read_n = (read_end - read_start) as usize;
 
                     self.telemetry.read_misses.fetch_add(miss_len as u64, Ordering::Relaxed);
                     let io_t = Instant::now();
-                    self.hdd.read_at(copy_start, &mut buf[dst_off..dst_off + total_n])?;
+                    let extended = read_start != copy_start || read_end != copy_end;
+                    if extended {
+                        // tls_buf holds up to MAX_COALESCE_BLOCKS blocks; the run never exceeds that.
+                        let scratch = &mut tls_buf[..read_n];
+                        self.hdd.read_at(read_start, scratch)?;
+                        let so = (copy_start - read_start) as usize;
+                        buf[dst_off..dst_off + total_n].copy_from_slice(&scratch[so..so + total_n]);
+                    } else {
+                        self.hdd.read_at(copy_start, &mut buf[dst_off..dst_off + total_n])?;
+                    }
                     self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
-                    self.telemetry.bytes_read_from_hdd.fetch_add(total_n as u64, Ordering::Relaxed);
+                    self.telemetry.bytes_read_from_hdd.fetch_add(read_n as u64, Ordering::Relaxed);
 
-                    let hdd_cap = self.hdd.capacity_bytes();
                     for k in 0..miss_len {
                         let bk = b + k as u64;
                         let block_start = bk * bs;
-                        let block_rule = self.rules.action_for(block_start, bs);
-                        if should_cache_read(stream, miss_freqs[k], policy, block_rule) {
+                        let block_rule = miss_rules[k];
+                        if miss_cache[k] {
                             let valid_len = hdd_cap.saturating_sub(block_start).min(bs) as usize;
-                            let prefetched = if block_start >= copy_start
-                                && block_start + valid_len as u64 <= copy_end
+                            let pin = block_rule == RuleAction::Pin;
+                            if block_start >= read_start
+                                && block_start + valid_len as u64 <= read_end
                                 && self.version_of(bk) == miss_vers[k]
-                                && overlays.is_empty()
+                                && !miss_dirty[k]
                             {
-                                self.pool.try_acquire().map(|mut pbuf| {
-                                    let b_dst = (block_start - offset) as usize;
-                                    pbuf[..valid_len]
-                                        .copy_from_slice(&buf[b_dst..b_dst + valid_len]);
-                                    if valid_len < bs as usize {
-                                        pbuf[valid_len..].fill(0);
+                                match self.pool.try_acquire() {
+                                    Some(mut pbuf) => {
+                                        let src: &[u8] = if extended {
+                                            let s = (block_start - read_start) as usize;
+                                            &tls_buf[s..s + valid_len]
+                                        } else {
+                                            let s = (block_start - offset) as usize;
+                                            &buf[s..s + valid_len]
+                                        };
+                                        pbuf[..valid_len].copy_from_slice(src);
+                                        if valid_len < bs as usize {
+                                            pbuf[valid_len..].fill(0);
+                                        }
+                                        self.enqueue_promo(bk, miss_freqs[k], pin, Some((miss_vers[k], pbuf)));
                                     }
-                                    (miss_vers[k], pbuf)
-                                })
+                                    // Promoter backlogged: drop instead of re-reading the block from
+                                    // the HDD (that seek would slow down the foreground stream).
+                                    None if !pin => {
+                                        self.telemetry.promotions_dropped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    None => self.enqueue_promo(bk, miss_freqs[k], pin, None),
+                                }
                             } else {
-                                None
-                            };
-                            self.enqueue_promo(bk, miss_freqs[k], block_rule == RuleAction::Pin, prefetched);
+                                self.enqueue_promo(bk, miss_freqs[k], pin, None);
+                            }
                         } else {
                             self.telemetry.sequential_bypasses.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1425,36 +1493,115 @@ impl CacheEngine {
         let dst_off = (copy_start - offset) as usize;
         let n = (copy_end - copy_start) as usize;
         let ver_before = self.version_of(b);
+        let block_rule = self.rules.action_for(block_start, bs);
+        let cache_it = should_cache_read(stream, freq, policy, block_rule);
+        let valid_len = self.hdd.capacity_bytes().saturating_sub(block_start).min(bs) as usize;
+        // Checked BEFORE the HDD read: with no overlay at this point the HDD holds the current
+        // block, and any later write bumps the version (re-checked by `promote_block`). Checking
+        // after the read would race with a flush that completes in between (stale HDD data).
+        let clean_before = !self.journal.block_has_overlay(b);
 
         self.telemetry.read_misses.fetch_add(1, Ordering::Relaxed);
+
+        // Partial-block miss that will be promoted: read the whole block once and hand it to the
+        // promoter, instead of a small read now plus a second 64 KiB seek in the promo worker.
+        // Skipped when the promotion could not be queued anyway (block already in flight or queue
+        // full): then the larger read would be wasted.
+        if cache_it
+            && clean_before
+            && (copy_start != block_start || n != valid_len)
+            && self.promo_pending.load(Ordering::Relaxed) < PROMO_QUEUE_CAP
+            && !self.promo_inflight.lock().contains(&b)
+        {
+            if let Some(mut pbuf) = self.pool.try_acquire() {
+                let io_t = Instant::now();
+                self.hdd.read_at(block_start, &mut pbuf[..valid_len])?;
+                self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
+                self.telemetry.bytes_read_from_hdd.fetch_add(valid_len as u64, Ordering::Relaxed);
+                if valid_len < bs as usize {
+                    pbuf[valid_len..].fill(0);
+                }
+                let in_blk = (copy_start - block_start) as usize;
+                buf[dst_off..dst_off + n].copy_from_slice(&pbuf[in_blk..in_blk + n]);
+                let prefetched = (self.version_of(b) == ver_before).then_some((ver_before, pbuf));
+                self.enqueue_promo(b, freq, block_rule == RuleAction::Pin, prefetched);
+                return Ok(());
+            }
+        }
+        // Pool empty = promoter backlogged: skip the promotion rather than paying a second seek.
+        let drop_promo = cache_it && clean_before && block_rule != RuleAction::Pin;
+
         let io_t = Instant::now();
         self.hdd.read_at(copy_start, &mut buf[dst_off..dst_off + n])?;
         self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
         self.telemetry.bytes_read_from_hdd.fetch_add(n as u64, Ordering::Relaxed);
 
-        let block_rule = self.rules.action_for(block_start, bs);
-        if should_cache_read(stream, freq, policy, block_rule) {
-            let valid_len = self.hdd.capacity_bytes().saturating_sub(block_start).min(bs) as usize;
-            let prefetched = if copy_start == block_start
+        if cache_it {
+            let mut prefetched = None;
+            if copy_start == block_start
                 && n == valid_len
                 && self.version_of(b) == ver_before
-                && !self.journal.has_dirty()
+                && clean_before
             {
-                self.pool.try_acquire().map(|mut pbuf| {
+                prefetched = self.pool.try_acquire().map(|mut pbuf| {
                     pbuf[..valid_len].copy_from_slice(&buf[dst_off..dst_off + valid_len]);
                     if valid_len < bs as usize {
                         pbuf[valid_len..].fill(0);
                     }
                     (ver_before, pbuf)
-                })
-            } else {
-                None
-            };
+                });
+            }
+            if prefetched.is_none() && drop_promo && self.pool.available() == 0 {
+                self.telemetry.promotions_dropped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
             self.enqueue_promo(b, freq, block_rule == RuleAction::Pin, prefetched);
         } else {
             self.telemetry.sequential_bypasses.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Writer-side throttle for the write-back dirty limits (bytes or estimated HDD drain
+    /// time). It throttles, it never stalls: a writer waits for at most one batch of progress
+    /// by the background flusher ("one in, one out") and never longer than `MAX_WAIT`, then
+    /// its write is admitted even if the dirty set is still over the soft limit. Blocking
+    /// until the limit clears is not an option: the background flusher drains oldest-first,
+    /// so after a large sequential burst followed by scattered writes the estimated drain time
+    /// only falls below the limit once nearly everything is flushed, and a stall of that length
+    /// trips the virtual disk driver's request timeout (Windows then drops the disk). The
+    /// journal capacity stays the hard limit. Without an active background flusher the writer
+    /// flushes inline, bounded by the same deadline. The policy is re-read every round.
+    fn dirty_backpressure(&self) -> io::Result<()> {
+        const MAX_WAIT: Duration = Duration::from_secs(1);
+        let ctx = &self.flusher_ctx;
+        let start = Instant::now();
+        let seen = ctx.bg_batches.load(Ordering::Relaxed);
+        loop {
+            if self.cache_mode() != CacheMode::WriteBack {
+                return Ok(());
+            }
+            let (max_dirty, drain_limit) = {
+                let pol = ctx.policy.read();
+                (pol.max_dirty_bytes, FlusherContext::drain_limit_us(&pol))
+            };
+            if !ctx.dirty_over_limit(max_dirty, drain_limit) {
+                return Ok(());
+            }
+            if start.elapsed() >= MAX_WAIT || ctx.bg_batches.load(Ordering::Relaxed) != seen {
+                ctx.bp_admitted_over_limit.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            let bg_active = !ctx.paused.load(Ordering::Relaxed) && !self.shut_down.load(Ordering::Relaxed);
+            if bg_active {
+                ctx.signal_urgent();
+                ctx.wait_for_space(Duration::from_millis(25));
+                continue;
+            }
+            if !ctx.flush_one_batch(8 * 1024 * 1024, false)? {
+                return Ok(());
+            }
+        }
     }
 
     pub fn write(&self, offset: u64, data: &[u8], fua: bool) -> io::Result<()> {
@@ -1501,7 +1648,10 @@ impl CacheEngine {
                 Ok(())
             }
             CacheMode::WriteBack => {
-                let max_dirty = self.flusher_ctx.policy.read().max_dirty_bytes;
+                let (max_dirty, drain_limit) = {
+                    let pol = self.flusher_ctx.policy.read();
+                    (pol.max_dirty_bytes, FlusherContext::drain_limit_us(&pol))
+                };
                 let max_chunk = self.journal.max_data_len();
                 let mut pos = 0usize;
                 while pos < data.len() {
@@ -1514,25 +1664,12 @@ impl CacheEngine {
                     let cur_dirty = self.journal.dirty_bytes();
                     if cur_dirty >= (max_dirty / 4).saturating_mul(3)
                         || self.journal.fill_pct() >= 70.0
+                        || drain_limit.is_some_and(|lim| self.flusher_ctx.est_drain_us() >= lim / 4 * 3)
                     {
                         self.flusher_ctx.signal_urgent();
                     }
 
-                    let mut wait_iters = 0u32;
-                    while self.journal.dirty_bytes() >= max_dirty {
-                        let bg_active = !self.flusher_ctx.paused.load(Ordering::Relaxed)
-                            && !self.shut_down.load(Ordering::Relaxed);
-                        if bg_active && wait_iters < 8 {
-                            self.flusher_ctx.signal_urgent();
-                            self.flusher_ctx.wait_for_space(Duration::from_millis(25));
-                            wait_iters += 1;
-                            continue;
-                        }
-                        if !self.flusher_ctx.flush_one_batch(8 * 1024 * 1024, false)? {
-                            break;
-                        }
-                        wait_iters = 0;
-                    }
+                    self.dirty_backpressure()?;
 
                     let mut full_waits = 0u32;
                     loop {
@@ -1673,6 +1810,8 @@ impl CacheEngine {
         policy.block_size_kb = (self.block_size / 1024) as u32;
         policy.defer_write_secs =
             policy.defer_write_secs.min(openwincache_protocol::MAX_DEFER_WRITE_SECS);
+        policy.max_dirty_drain_secs =
+            policy.max_dirty_drain_secs.min(openwincache_protocol::MAX_DIRTY_DRAIN_SECS);
         self.read_cache.set_probation_pct(policy.probation_ratio_pct);
         self.policy_decay_gb.store(policy.decay_interval_gb, Ordering::Relaxed);
         self.policy_readahead.store(policy.readahead_blocks, Ordering::Relaxed);
@@ -2307,6 +2446,9 @@ impl CacheEngine {
         let total = hits + misses;
         let hit_rate = if total == 0 { 0.0 } else { hits as f64 * 100.0 / total as f64 };
         let pol = self.flusher_ctx.policy.read();
+        // Before the superblock lock: the estimate may sample the journal, and the flusher's
+        // superblock write must not wait for that.
+        let est_drain_secs = self.flusher_ctx.est_drain_us() as f64 / 1e6;
         let sb = self.flusher_ctx.sb_state.lock();
         TelemetrySnapshot {
             service_mode: self.service_mode,
@@ -2338,6 +2480,10 @@ impl CacheEngine {
             flusher_rate_mb_s: self.flusher_ctx.flusher_rate_bps.load(Ordering::Relaxed) as f64
                 / (1024.0 * 1024.0),
             hdd_latency_ewma_us: self.flusher_ctx.hdd_latency_ewma_us.load(Ordering::Relaxed),
+            est_drain_secs,
+            dirty_runs: self.journal.dirty_runs(),
+            drain_seek_us: self.flusher_ctx.drain_seek_us.load(Ordering::Relaxed),
+            drain_seq_mb_s: self.flusher_ctx.drain_seq_bps.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
             ssd_latency_ewma_us: self.telemetry.ssd_latency_ewma_us.load(Ordering::Relaxed),
             hit_rate_pct: hit_rate,
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -2356,9 +2502,19 @@ impl CacheEngine {
     /// `flush_budget`. The rest stays in the SSD journal and is replayed on the next start, so the HDD
     /// must stay offline until then.
     pub fn shutdown_within(&self, flush_budget: Option<Duration>) -> io::Result<()> {
-        if self.shut_down.swap(true, Ordering::SeqCst) {
-            return Ok(());
+        // Serializes callers: a concurrent or later caller waits for the first one and gets its
+        // outcome, so a failed shutdown is never reported as success.
+        let mut outcome = self.shutdown_outcome.lock();
+        if let Some(r) = outcome.as_ref() {
+            return r.clone().map_err(|(kind, msg)| io::Error::new(kind, msg));
         }
+        let r = self.shutdown_inner(flush_budget);
+        *outcome = Some(r.as_ref().map(|_| ()).map_err(|e| (e.kind(), e.to_string())));
+        r
+    }
+
+    fn shutdown_inner(&self, flush_budget: Option<Duration>) -> io::Result<()> {
+        self.shut_down.store(true, Ordering::SeqCst);
         {
             let mut stop = self.ckpt_wake.0.lock();
             *stop = true;

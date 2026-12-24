@@ -34,11 +34,22 @@ pub enum WorkloadProfile {
 
 /// Maximum configurable write-back defer-write delay (5 minutes).
 pub const MAX_DEFER_WRITE_SECS: u32 = 300;
+/// Maximum configurable drain-time limit for dirty write-back data (1 hour). Larger values are
+/// clamped; `0` still means "off".
+pub const MAX_DIRTY_DRAIN_SECS: u32 = 3600;
 /// Default defer-write delay for the `Balanced` profile (and legacy configs missing the field).
 pub const DEFAULT_DEFER_WRITE_SECS: u32 = 10;
 
 fn default_defer_write_secs() -> u32 {
     DEFAULT_DEFER_WRITE_SECS
+}
+
+/// Default upper bound for the estimated time to drain all dirty write-back data to the HDD.
+/// Half of the ~180 s Windows service stop budget, so a clean stop always finishes in time.
+pub const DEFAULT_MAX_DIRTY_DRAIN_SECS: u32 = 90;
+
+fn default_max_dirty_drain_secs() -> u32 {
+    DEFAULT_MAX_DIRTY_DRAIN_SECS
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -60,6 +71,13 @@ pub struct EnginePolicy {
     /// fill, explicit flushes, mode switches, sleep, and clean shutdown always flush immediately.
     #[serde(default = "default_defer_write_secs")]
     pub defer_write_secs: u32,
+    /// Writer backpressure limit on the *estimated drain time* of the dirty set (seeks x seek
+    /// time + bytes / sequential bandwidth, self-calibrated from real flushes). Bounds scattered
+    /// small writes that a byte limit alone lets grow into minutes of HDD seeking. `0` = off,
+    /// clamped to `MAX_DIRTY_DRAIN_SECS`. Note: legacy configs without the field get the 90 s
+    /// default on upgrade, i.e. drain-time backpressure is on by default.
+    #[serde(default = "default_max_dirty_drain_secs")]
+    pub max_dirty_drain_secs: u32,
 }
 
 impl EnginePolicy {
@@ -78,6 +96,7 @@ impl EnginePolicy {
             flusher_max_bw_pct: 80,
             smr_latency_threshold_us: 200_000,
             defer_write_secs: DEFAULT_DEFER_WRITE_SECS,
+            max_dirty_drain_secs: DEFAULT_MAX_DIRTY_DRAIN_SECS,
         };
         match p {
             WorkloadProfile::Balanced | WorkloadProfile::Custom => base,
@@ -358,6 +377,18 @@ pub struct TelemetrySnapshot {
     pub clean_shutdown_state: bool,
     #[serde(default)]
     pub prewarm: PrewarmStatus,
+    /// Estimated seconds to drain all dirty write-back data to the HDD right now.
+    #[serde(default)]
+    pub est_drain_secs: f64,
+    /// Separate runs of dirty blocks (each costs about one HDD seek on drain).
+    #[serde(default)]
+    pub dirty_runs: u64,
+    /// Calibrated per-run HDD positioning cost used by the drain estimate.
+    #[serde(default)]
+    pub drain_seek_us: u64,
+    /// Calibrated sequential HDD write bandwidth used by the drain estimate.
+    #[serde(default)]
+    pub drain_seq_mb_s: f64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -504,6 +535,7 @@ mod tests {
         }"#;
         let pol: EnginePolicy = serde_json::from_str(legacy).unwrap();
         assert_eq!(pol.defer_write_secs, DEFAULT_DEFER_WRITE_SECS);
+        assert_eq!(pol.max_dirty_drain_secs, DEFAULT_MAX_DIRTY_DRAIN_SECS);
         assert_eq!(pol.detect_profile(), WorkloadProfile::Balanced);
     }
 
