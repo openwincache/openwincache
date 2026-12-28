@@ -364,7 +364,11 @@ begin
         RunHidden(CliExe, 'recover --from-config --confirm-physical-disk', Code);
     end;
 
-    { 4. Remove the tray's per-user autostart entry (written by the tray for the signed-in user). }
+    { 4. Remove the OpenWinCache-owned KM-TEST loopback adapter (never touches any other NIC). }
+    if FileExists(CliExe) then
+      RunHidden(CliExe, 'service remove-loopback', Code);
+
+    { 5. Remove the tray's per-user autostart entry (written by the tray for the signed-in user). }
     RegDeleteValue(HKEY_CURRENT_USER, RUN_KEY, 'OpenWinCache');
     RegDeleteValue(HKEY_CURRENT_USER, APPROVED_KEY, 'OpenWinCache');
   end

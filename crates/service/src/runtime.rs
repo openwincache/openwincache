@@ -123,6 +123,22 @@ struct BootRetry {
 const HDD_KEPT_OFFLINE: &str =
     "target disk kept offline: the cache may hold write-back data that has not reached it yet";
 
+/// Error text used when Windows has no active non-loopback network adapter and the built-in
+/// OpenWinCache KM-TEST loopback adapter could not be enabled/installed. Calling `LoginIScsiTargetW`
+/// in this state would block forever inside `msiscsi.sys!iSpProcessLoginToTarget`.
+pub const NO_ACTIVE_NETWORK_FOR_ISCSI: &str = "no active network adapter for Windows iSCSI";
+
+fn is_network_wait_error(err: &anyhow::Error) -> bool {
+    err.to_string()
+        .to_ascii_lowercase()
+        .contains(&NO_ACTIVE_NETWORK_FOR_ISCSI.to_ascii_lowercase())
+}
+
+#[cfg(not(test))]
+const NETWORK_WATCH_POLL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const NETWORK_WATCH_POLL: Duration = Duration::from_millis(20);
+
 pub struct ServiceRuntime {
     mode: ServiceMode,
     is_scm_service: bool,
@@ -139,6 +155,8 @@ pub struct ServiceRuntime {
     /// assuming the disk stayed offline since the last clean shutdown (`TOKEN_OFFLINE_REBOOT`),
     /// or it could reload a read cache that Windows invalidated while the disk was Online.
     kept_offline_token: Mutex<Option<(u32, u64)>>,
+    #[cfg(test)]
+    network_ready_override: Mutex<Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>>,
 }
 
 impl ServiceRuntime {
@@ -163,7 +181,14 @@ impl ServiceRuntime {
             upgrade_keep_offline_until: Mutex::new(None),
             boot_retry: Mutex::new(None),
             kept_offline_token: Mutex::new(None),
+            #[cfg(test)]
+            network_ready_override: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    fn set_network_ready_override(&self, f: impl Fn() -> Result<()> + Send + Sync + 'static) {
+        *self.network_ready_override.lock() = Some(Arc::new(f));
     }
 
     /// Marks that an in-place software upgrade is about to stop and restart this service, so the
@@ -339,6 +364,63 @@ impl ServiceRuntime {
         self.apply_setup_locked(cfg)
     }
 
+    /// Starts `cfg` on a background thread so `run_production` can bind the IPC Named Pipe and
+    /// report `SERVICE_RUNNING` to the Windows SCM immediately without blocking on drives or
+    /// MSiSCSI initialization. Pre-populates `config` and `starting = true` synchronously so early
+    /// UI polls never flash the first-run setup wizard.
+    pub fn start_saved_config_async(self: &Arc<Self>, cfg: SetupConfig, retry_delays: &[Duration]) {
+        {
+            let mut st = self.state.lock();
+            st.config = Some(cfg.clone());
+            st.last_error = None;
+            st.starting = true;
+        }
+        let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_cancel = cancel.clone();
+        let rt = self.clone();
+        let delays = retry_delays.to_vec();
+        let worker_cfg = cfg.clone();
+        match std::thread::Builder::new()
+            .name("owc-boot-retry".into())
+            .spawn(move || rt.run_async_saved_start(&worker_cfg, &delays, &worker_cancel))
+        {
+            Ok(handle) => *self.boot_retry.lock() = Some(BootRetry { cancel, handle }),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to spawn async boot start worker; falling back to inline start");
+                self.start_saved_config(cfg, retry_delays);
+            }
+        }
+    }
+
+    fn run_async_saved_start(&self, cfg: &SetupConfig, delays: &[Duration], cancel: &(Mutex<bool>, Condvar)) {
+        if *cancel.0.lock() {
+            return;
+        }
+        let first_err = {
+            let _op = self.op_lock.lock();
+            if *cancel.0.lock() {
+                return;
+            }
+            match self.try_start_saved_locked(cfg.clone()) {
+                Ok(()) => return,
+                Err(e) => e,
+            }
+        };
+        if delays.is_empty() || !is_retryable_boot_error(&first_err) {
+            let _op = self.op_lock.lock();
+            if !*cancel.0.lock() {
+                self.give_up_saved_start_locked(cfg);
+            }
+            return;
+        }
+        tracing::warn!(
+            error = %first_err,
+            retries = delays.len(),
+            "saved config failed to start; retrying in the background"
+        );
+        self.run_boot_retry(cfg, delays, cancel, is_network_wait_error(&first_err));
+    }
+
     /// Starts the configuration saved in `config.json` at service startup.
     ///
     /// If the first attempt fails (drives, cache volumes and the iSCSI stack are often not ready
@@ -370,9 +452,10 @@ impl ServiceRuntime {
         let rt = self.clone();
         let delays = retry_delays.to_vec();
         let worker_cfg = cfg.clone();
+        let first_is_net = is_network_wait_error(&first_err);
         match std::thread::Builder::new()
             .name("owc-boot-retry".into())
-            .spawn(move || rt.run_boot_retry(&worker_cfg, &delays, &worker_cancel))
+            .spawn(move || rt.run_boot_retry(&worker_cfg, &delays, &worker_cancel, first_is_net))
         {
             Ok(handle) => *self.boot_retry.lock() = Some(BootRetry { cancel, handle }),
             Err(e) => {
@@ -383,7 +466,13 @@ impl ServiceRuntime {
         }
     }
 
-    fn run_boot_retry(&self, cfg: &SetupConfig, delays: &[Duration], cancel: &(Mutex<bool>, Condvar)) {
+    fn run_boot_retry(
+        &self,
+        cfg: &SetupConfig,
+        delays: &[Duration],
+        cancel: &(Mutex<bool>, Condvar),
+        mut last_was_network_wait: bool,
+    ) {
         let cancelled = || *cancel.0.lock();
         for (attempt, delay) in delays.iter().enumerate() {
             {
@@ -407,6 +496,7 @@ impl ServiceRuntime {
                 }
                 Err(e) => {
                     tracing::warn!(attempt = attempt + 2, error = %e, "boot retry failed");
+                    last_was_network_wait = is_network_wait_error(&e);
                     if !is_retryable_boot_error(&e) {
                         self.give_up_saved_start_locked(cfg);
                         return;
@@ -414,10 +504,102 @@ impl ServiceRuntime {
                 }
             }
         }
-        let _op = self.op_lock.lock();
-        if !cancelled() {
+        {
+            let _op = self.op_lock.lock();
+            if cancelled() {
+                return;
+            }
             self.give_up_saved_start_locked(cfg);
         }
+        // Fallback when the built-in KM-TEST loopback adapter couldn't be installed and no NIC was
+        // connected at boot: the HDD has already been released Online (if safe) and the UI has the
+        // clear error, so wait quietly and auto-start the moment any network interface comes up.
+        if last_was_network_wait {
+            self.wait_for_network_and_retry(cfg, cancel);
+        }
+    }
+
+    fn wait_for_network_and_retry(&self, cfg: &SetupConfig, cancel: &(Mutex<bool>, Condvar)) {
+        tracing::info!("waiting for an active network adapter to auto-start saved cache config");
+        loop {
+            {
+                let mut c = cancel.0.lock();
+                if !*c {
+                    cancel.1.wait_for(&mut c, NETWORK_WATCH_POLL);
+                }
+                if *c {
+                    return;
+                }
+            }
+            if !self.is_network_ready_now() {
+                continue;
+            }
+            let _op = self.op_lock.lock();
+            if *cancel.0.lock() {
+                return;
+            }
+            {
+                let st = self.state.lock();
+                if st.running.is_some() || st.config.is_none() {
+                    return;
+                }
+            }
+            match self.try_start_saved_locked(cfg.clone()) {
+                Ok(()) => {
+                    tracing::info!("saved config started automatically once a network adapter became active");
+                    return;
+                }
+                Err(e) if is_network_wait_error(&e) => continue,
+                Err(e) => {
+                    tracing::warn!(error = %e, "auto-start after network became active failed");
+                    self.give_up_saved_start_locked(cfg);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn is_network_ready_now(&self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = self.network_ready_override.lock().clone() {
+            return f().is_ok();
+        }
+        openwincache_protocol::loopback::has_non_loopback_unicast_ip()
+    }
+
+    /// Ensures Windows `msiscsi.sys` won't block indefinitely in `KeWaitForSingleObject(&gNICInterfaceEnabledEvent)`:
+    /// fast-paths if any non-loopback interface already holds a unicast IP, otherwise installs/enables
+    /// OpenWinCache's built-in Microsoft KM-TEST Loopback Adapter (`*MSLOOP`) so caching works offline.
+    fn ensure_iscsi_network_ready(&self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(f) = self.network_ready_override.lock().clone() {
+            return f();
+        }
+        if openwincache_protocol::loopback::has_non_loopback_unicast_ip() {
+            return Ok(());
+        }
+        tracing::warn!(
+            "no active non-loopback network adapter detected; ensuring OpenWinCache KM-TEST \
+             loopback adapter so Windows MSiSCSI can connect offline"
+        );
+        match openwincache_protocol::loopback::ensure_loopback_adapter() {
+            Ok(outcome) => {
+                tracing::info!(?outcome, "OpenWinCache KM-TEST loopback adapter ready");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "could not install or enable OpenWinCache KM-TEST loopback adapter"
+                );
+                if !openwincache_protocol::loopback::has_non_loopback_unicast_ip() {
+                    bail!("{NO_ACTIVE_NETWORK_FOR_ISCSI} ({e})");
+                }
+            }
+        }
+        if openwincache_protocol::loopback::has_non_loopback_unicast_ip() {
+            return Ok(());
+        }
+        bail!("{NO_ACTIVE_NETWORK_FOR_ISCSI}: waiting for an active network interface");
     }
 
     /// One start attempt of the saved configuration. Keeps the HDD offline on failure (the caller
@@ -571,6 +753,10 @@ impl ServiceRuntime {
     }
 
     fn start_sandbox(&self, cfg: &mut SetupConfig) -> Result<RunningInstance> {
+        #[cfg(test)]
+        if let Some(f) = self.network_ready_override.lock().clone() {
+            f()?;
+        }
         let backing = match cfg.cache_backend {
             CacheBackendKind::VirtualTempFile => Backing::TempFile,
             _ if self.sandbox_defaults.temp_file => Backing::TempFile,
@@ -743,9 +929,12 @@ impl ServiceRuntime {
             None
         };
 
-        // Clear any orphaned MSiSCSI session/target from a previous crash or interrupted teardown
-        // BEFORE taking the physical HDD offline so Windows doesn't see duplicate disk signatures.
+        // Ensure at least one non-loopback network adapter has an IP BEFORE taking the physical
+        // HDD offline or calling LoginIScsiTargetW (msiscsi.sys blocks indefinitely on
+        // gNICInterfaceEnabledEvent if no non-loopback NDIS interface has come up since boot).
+        // If `old_session.is_some()`, a session already existed in this boot so the event is set.
         if cfg.attach_msiscsi && old_session.is_none() {
+            self.ensure_iscsi_network_ready()?;
             msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
         }
 
@@ -1808,5 +1997,73 @@ mod tests {
         assert!(is_retryable_boot_error(&anyhow::anyhow!(
             "MSiSCSI LoginIScsiTargetW failed (ISDSC_SERVICE_NOT_RUNNING)"
         )));
+        assert!(is_retryable_boot_error(&anyhow::anyhow!(
+            "{NO_ACTIVE_NETWORK_FOR_ISCSI}: waiting for an active network interface"
+        )));
+    }
+
+    #[test]
+    fn async_saved_config_starts_in_background_without_blocking() {
+        let rt = sandbox_runtime();
+        rt.start_saved_config_async(cfg_on_port(0), &[Duration::from_millis(10); 2]);
+        // Synchronously pre-populated so early IPC polls never flash the first-run wizard.
+        let st = rt.setup_state();
+        assert!(st.configured);
+        assert!(wait_until(|| rt.setup_state().running), "async startup never reached running");
+        let st = rt.setup_state();
+        assert!(!st.starting);
+        assert!(st.last_error.is_none());
+        rt.shutdown();
+    }
+
+    #[test]
+    fn offline_boot_waits_for_network_then_auto_starts() {
+        let net_up = Arc::new(AtomicBool::new(false));
+        let net_c = net_up.clone();
+        let rt = sandbox_runtime();
+        rt.set_network_ready_override(move || {
+            if net_c.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                bail!("{NO_ACTIVE_NETWORK_FOR_ISCSI}: simulated offline boot")
+            }
+        });
+
+        rt.start_saved_config_async(cfg_on_port(0), &[Duration::from_millis(10); 2]);
+        // Exhausts quick boot retries, clears `starting` so UI shows the friendly error (not a
+        // forever spinner), and stays armed waiting for a network interface to come up.
+        assert!(
+            wait_until(|| !rt.setup_state().starting && rt.setup_state().last_error.is_some()),
+            "offline boot never transitioned to waiting state with error"
+        );
+        let st = rt.setup_state();
+        assert!(st.configured && !st.running);
+        assert!(st.last_error.as_deref().unwrap().contains(NO_ACTIVE_NETWORK_FOR_ISCSI));
+
+        // Simulate Wi-Fi / network adapter coming up: service auto-starts without user action.
+        net_up.store(true, Ordering::SeqCst);
+        assert!(
+            wait_until(|| rt.setup_state().running),
+            "cache did not auto-start once network became available"
+        );
+        let st = rt.setup_state();
+        assert!(!st.starting);
+        assert!(st.last_error.is_none());
+        rt.shutdown();
+    }
+
+    #[test]
+    fn network_wait_watcher_cancels_cleanly_on_shutdown() {
+        let rt = sandbox_runtime();
+        rt.set_network_ready_override(|| bail!("{NO_ACTIVE_NETWORK_FOR_ISCSI}: offline"));
+        rt.start_saved_config_async(cfg_on_port(0), &[Duration::from_millis(10)]);
+        assert!(wait_until(|| !rt.setup_state().starting && rt.setup_state().last_error.is_some()));
+
+        let t0 = Instant::now();
+        rt.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "shutdown hung while network watcher was active"
+        );
     }
 }

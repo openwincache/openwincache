@@ -399,6 +399,12 @@ try {
     $svc = Get-CimInstance Win32_Service -Filter "Name='OpenWinCache'"
     Assert ($svc.StartMode -eq 'Auto') 'the service starts with Windows'
     Assert (-not (Get-SetupState).configured) 'a fresh install waits for setup and touches no disk'
+    $loAdapter = Get-NetAdapter -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'OpenWinCache Loopback' -or $_.InterfaceDescription -like '*OpenWinCache Local Loopback*' }
+    Assert ($null -ne $loAdapter -and $loAdapter.Status -eq 'Up') 'the OpenWinCache KM-TEST loopback adapter is installed and Up'
+    $loIp = Get-NetIPAddress -InterfaceIndex $loAdapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -eq '169.254.254.254' }
+    Assert ($null -ne $loIp) 'the OpenWinCache KM-TEST loopback adapter has static IP 169.254.254.254'
 
     Section 'Set up caching (write-back)'
     $info = @((Invoke-Owc '"ListDisks"').Disks | Where-Object { $_.disk_number -eq $script:DiskNumber })
@@ -512,6 +518,9 @@ try {
     $usedBefore = (Get-Telemetry).cache_used_bytes
     Install-App 'setup-upgrade.log'
     Wait-Cached
+    $loAfterUpgrade = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'OpenWinCache Loopback' -or $_.InterfaceDescription -like '*OpenWinCache Local Loopback*' })
+    Assert ($loAfterUpgrade.Count -eq 1 -and $loAfterUpgrade[0].Status -eq 'Up') 'the upgrade reused the existing KM-TEST loopback adapter without duplicating it'
     $usedAfter = (Get-Telemetry).cache_used_bytes
     Assert ($usedAfter -ge $usedBefore / 2) "the upgrade kept the cache ($([int]($usedBefore / 1MB)) MB before, $([int]($usedAfter / 1MB)) MB after)"
     Assert-FilesIntact 'after the upgrade'
@@ -526,6 +535,9 @@ try {
     }
     Wait-Uncached 'after uninstalling'
     Assert (@(Get-IscsiSession -ErrorAction SilentlyContinue).Count -eq 0) 'no iSCSI connection is left behind'
+    $loLeft = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'OpenWinCache Loopback' -or $_.InterfaceDescription -like '*OpenWinCache Local Loopback*' })
+    Assert ($loLeft.Count -eq 0) 'the OpenWinCache KM-TEST loopback adapter was cleanly removed on uninstall'
     Assert-FilesIntact 'after uninstalling'
     Assert-Chkdsk
     $corrupt = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 55; StartTime = $script:StartTime } -ErrorAction SilentlyContinue |

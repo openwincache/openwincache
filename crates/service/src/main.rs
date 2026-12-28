@@ -212,7 +212,10 @@ fn run_production(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
             Ok(Some(cfg)) => {
                 let delays: Vec<Duration> =
                     runtime::BOOT_RETRY_DELAYS_SECS.iter().map(|&s| Duration::from_secs(s)).collect();
-                runtime.start_saved_config(cfg, &delays);
+                // Pre-populate state as `starting` and launch saved-config startup asynchronously
+                // so the Named Pipe and SCM SERVICE_RUNNING come up immediately even if drives or
+                // Windows networking / MSiSCSI take time to initialize at boot.
+                runtime.start_saved_config_async(cfg, &delays);
             }
             Ok(None) => {
                 tracing::info!(

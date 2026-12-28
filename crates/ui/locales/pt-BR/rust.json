@@ -172,6 +172,7 @@
   "Warmed {warmed} across {files} files ({details}).": "Aquecidos {warmed} em {files} arquivos ({details}).",
   "Warmed {warmed} across {files} files into your SSD cache.": "Aquecidos {warmed} em {files} arquivos no seu cache SSD.",
   "What's new in OpenWinCache": "Novidades no OpenWinCache",
+  "Windows iSCSI needs an active network adapter before caching can start. Connect to a network or reinstall OpenWinCache to restore its local loopback adapter, then try again.": "O iSCSI do Windows precisa de um adaptador de rede ativo antes que o cache possa iniciar. Conecte-se a uma rede ou reinstale o OpenWinCache para restaurar seu adaptador de loopback local e tente novamente.",
   "Workload profile switched to {name}.": "Perfil de uso alterado para {name}.",
   "Write-Back": "Write-Back",
   "Write-Through": "Write-Through",
