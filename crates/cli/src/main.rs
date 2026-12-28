@@ -41,8 +41,11 @@ enum ServiceAction {
     Status,
     Start,
     Stop,
-    /// Apply service settings `sc.exe` cannot set (used by the installer, needs administrator rights).
+    /// Apply service settings `sc.exe` cannot set and ensure the local KM-TEST loopback adapter
+    /// (used by the installer, needs administrator rights).
     Configure,
+    /// Remove the OpenWinCache-owned KM-TEST loopback adapter (used by the uninstaller).
+    RemoveLoopback,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -304,7 +307,20 @@ fn run_service_action(
                 std::process::exit(3);
             }
             svcctl::set_preshutdown_timeout(SERVICE_NAME, svcctl::PRESHUTDOWN_TIMEOUT)?;
+            // Install/verify the Microsoft KM-TEST Loopback Adapter so Windows MSiSCSI works
+            // completely offline (without Wi-Fi/Ethernet at boot). Best-effort so an exotic OS
+            // missing `netloop.inf` never blocks installation.
+            match openwincache_protocol::loopback::ensure_loopback_adapter() {
+                Ok(outcome) => println!("{SERVICE_NAME}: loopback adapter ({outcome:?})"),
+                Err(e) => eprintln!("warning: could not configure KM-TEST loopback adapter: {e}"),
+            }
             println!("{SERVICE_NAME}: configured");
+        }
+        ServiceAction::RemoveLoopback => {
+            match openwincache_protocol::loopback::remove_loopback_adapter() {
+                Ok(n) => println!("{SERVICE_NAME}: removed {n} loopback adapter(s)"),
+                Err(e) => eprintln!("warning: could not remove KM-TEST loopback adapter: {e}"),
+            }
         }
         ServiceAction::Stop => {
             if state == ServiceState::NotInstalled {

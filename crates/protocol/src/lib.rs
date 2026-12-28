@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod instance;
+pub mod loopback;
 pub mod pipe;
 pub mod svcctl;
 

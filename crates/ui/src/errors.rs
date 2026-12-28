@@ -353,6 +353,10 @@ fn translate_setup_error(lower: &str) -> String {
         return t("The selected drive or folder couldn't be found. Check that the drive is connected and try again.")
             .into();
     }
+    if lower.contains("no active network adapter") {
+        return t("Windows iSCSI needs an active network adapter before caching can start. Connect to a network or reinstall OpenWinCache to restore its local loopback adapter, then try again.")
+            .into();
+    }
     if lower.contains("iscsi")
         || lower.contains("msiscsi")
         || lower.contains("isdsc_")
@@ -713,6 +717,7 @@ mod tests {
             ("resize_error", "MSiSCSI LogoutIScsiTarget failed (ISDSC_DEVICE_BUSY_ON_SESSION, 0xefff0040): the cached drive is currently in use"),
             ("resize_error", "MSiSCSI LoginIScsiTargetW failed (ISDSC_TARGET_ALREADY_LOGGED_IN, code 0xefff003f)"),
             ("setup_error", "MSiSCSI LoginIScsiTargetW failed (ISDSC_TARGET_ALREADY_LOGGED_IN, code 0xefff003f)"),
+            ("setup_error", "no active network adapter for Windows iSCSI: waiting for an active network interface"),
             ("unknown_code_xyz", "raw internal panic detail os error 99"),
         ];
 

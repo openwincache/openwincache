@@ -24,7 +24,12 @@ for ($i = 0; $i -lt 120; $i++) {
 }
 sc.exe delete OpenWinCache | Out-Null
 
-# 3. Safety net: verify physical disk is back Online (refuses if unflushed Write-Back data remains).
+# 3. Remove the OpenWinCache-owned KM-TEST loopback adapter (if installed).
+if (Test-Path $cliExe) {
+    & $cliExe service remove-loopback 2>$null
+}
+
+# 4. Safety net: verify physical disk is back Online (refuses if unflushed Write-Back data remains).
 if (Test-Path $cliExe) {
     if ($null -ne $PhysicalDisk) {
         & $cliExe recover --disk $PhysicalDisk --confirm-physical-disk
