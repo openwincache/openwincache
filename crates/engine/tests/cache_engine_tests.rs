@@ -766,6 +766,65 @@ fn unaligned_multiblock_cold_miss_reads_edges_whole_in_one_hdd_read() {
     eng.shutdown().unwrap();
 }
 
+/// A disk with one unreadable 4 KiB range: every read that touches it fails, like a bad sector.
+struct BadSectorDisk {
+    inner: Arc<VirtualDisk>,
+    bad: std::ops::Range<u64>,
+}
+
+impl BlockDevice for BadSectorDisk {
+    fn capacity_bytes(&self) -> u64 {
+        self.inner.capacity_bytes()
+    }
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        if offset < self.bad.end && offset + buf.len() as u64 > self.bad.start {
+            return Err(std::io::Error::other("unreadable sector"));
+        }
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        self.inner.write_at(offset, buf)
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+    fn is_virtual(&self) -> bool {
+        true
+    }
+}
+
+/// Reading a whole block for the cache must not turn a bad sector into an error for requests that
+/// only touch its readable neighbours.
+#[test]
+fn bad_sector_in_block_does_not_fail_reads_of_readable_neighbours() {
+    let (inner, ssd) = mk_devs(8, 4, 0, 0, 0);
+    let img = pattern_hdd(&inner, 8);
+    let bad = 3 * 65536 + 32768;
+    let hdd = Arc::new(BadSectorDisk { inner, bad: bad..bad + 4096 });
+    let eng = CacheEngine::new(hdd, ssd, EngineConfig { policy: first_touch_policy(), ..Default::default() }).unwrap();
+
+    // Single-block path: 4 KiB next to the bad sector, twice (nothing wrong may be cached).
+    for _ in 0..2 {
+        let off = 3 * 65536 + 8192;
+        let mut buf = vec![0u8; 4096];
+        eng.read(off as u64, &mut buf).unwrap();
+        assert_eq!(buf, img[off..off + 4096]);
+        wait_for_promos(&eng);
+    }
+    // Multi-block path: the request ends before the bad sector of its last block.
+    let off = 65536 + 32768;
+    let mut buf = vec![0u8; 3 * 65536 - off + 16384];
+    eng.read(off as u64, &mut buf).unwrap();
+    assert_eq!(buf, img[off..off + buf.len()]);
+    wait_for_promos(&eng);
+    // The bad sector itself still reports its error.
+    assert!(eng.read(bad, &mut vec![0u8; 4096]).is_err());
+    eng.shutdown().unwrap();
+}
+
 #[test]
 fn backlogged_promoter_never_rereads_foreground_miss_blocks_from_hdd() {
     let (hdd, _) = mk_devs(64, 64, 0, 0, 0);

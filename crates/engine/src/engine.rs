@@ -1359,24 +1359,32 @@ impl CacheEngine {
                     let extend_head = copy_start > run_start && miss_cache[0] && !miss_dirty[0];
                     let extend_tail =
                         copy_end < run_end && miss_cache[last_k] && !miss_dirty[last_k];
-                    let read_start = if extend_head { run_start } else { copy_start };
-                    let read_end = if extend_tail { run_end } else { copy_end };
-                    let read_n = (read_end - read_start) as usize;
+                    let mut read_start = if extend_head { run_start } else { copy_start };
+                    let mut read_end = if extend_tail { run_end } else { copy_end };
 
                     self.telemetry.read_misses.fetch_add(miss_len as u64, Ordering::Relaxed);
                     let io_t = Instant::now();
-                    let extended = read_start != copy_start || read_end != copy_end;
+                    let mut extended = read_start != copy_start || read_end != copy_end;
+                    let mut extend_failed = false;
                     if extended {
                         // tls_buf holds up to MAX_COALESCE_BLOCKS blocks; the run never exceeds that.
-                        let scratch = &mut tls_buf[..read_n];
-                        self.hdd.read_at(read_start, scratch)?;
-                        let so = (copy_start - read_start) as usize;
-                        buf[dst_off..dst_off + total_n].copy_from_slice(&scratch[so..so + total_n]);
-                    } else {
+                        let scratch = &mut tls_buf[..(read_end - read_start) as usize];
+                        if self.hdd.read_at(read_start, scratch).is_ok() {
+                            let so = (copy_start - read_start) as usize;
+                            buf[dst_off..dst_off + total_n].copy_from_slice(&scratch[so..so + total_n]);
+                        } else {
+                            // A bad sector outside the requested range must not fail this request:
+                            // read exactly what was asked for.
+                            extended = false;
+                            extend_failed = true;
+                            (read_start, read_end) = (copy_start, copy_end);
+                        }
+                    }
+                    if !extended {
                         self.hdd.read_at(copy_start, &mut buf[dst_off..dst_off + total_n])?;
                     }
                     self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
-                    self.telemetry.bytes_read_from_hdd.fetch_add(read_n as u64, Ordering::Relaxed);
+                    self.telemetry.bytes_read_from_hdd.fetch_add(read_end - read_start, Ordering::Relaxed);
 
                     for k in 0..miss_len {
                         let bk = b + k as u64;
@@ -1412,7 +1420,9 @@ impl CacheEngine {
                                     }
                                     None => self.enqueue_promo(bk, miss_freqs[k], pin, None),
                                 }
-                            } else {
+                            } else if !extend_failed {
+                                // (After a failed extended read, the promoter would only hit the
+                                // same bad sector again.)
                                 self.enqueue_promo(bk, miss_freqs[k], pin, None);
                             }
                         } else {
@@ -1507,6 +1517,7 @@ impl CacheEngine {
         // promoter, instead of a small read now plus a second 64 KiB seek in the promo worker.
         // Skipped when the promotion could not be queued anyway (block already in flight or queue
         // full): then the larger read would be wasted.
+        let mut whole_read_failed = false;
         if cache_it
             && clean_before
             && (copy_start != block_start || n != valid_len)
@@ -1515,17 +1526,21 @@ impl CacheEngine {
         {
             if let Some(mut pbuf) = self.pool.try_acquire() {
                 let io_t = Instant::now();
-                self.hdd.read_at(block_start, &mut pbuf[..valid_len])?;
-                self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
-                self.telemetry.bytes_read_from_hdd.fetch_add(valid_len as u64, Ordering::Relaxed);
-                if valid_len < bs as usize {
-                    pbuf[valid_len..].fill(0);
+                if self.hdd.read_at(block_start, &mut pbuf[..valid_len]).is_ok() {
+                    self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
+                    self.telemetry.bytes_read_from_hdd.fetch_add(valid_len as u64, Ordering::Relaxed);
+                    if valid_len < bs as usize {
+                        pbuf[valid_len..].fill(0);
+                    }
+                    let in_blk = (copy_start - block_start) as usize;
+                    buf[dst_off..dst_off + n].copy_from_slice(&pbuf[in_blk..in_blk + n]);
+                    let prefetched = (self.version_of(b) == ver_before).then_some((ver_before, pbuf));
+                    self.enqueue_promo(b, freq, block_rule == RuleAction::Pin, prefetched);
+                    return Ok(());
                 }
-                let in_blk = (copy_start - block_start) as usize;
-                buf[dst_off..dst_off + n].copy_from_slice(&pbuf[in_blk..in_blk + n]);
-                let prefetched = (self.version_of(b) == ver_before).then_some((ver_before, pbuf));
-                self.enqueue_promo(b, freq, block_rule == RuleAction::Pin, prefetched);
-                return Ok(());
+                // A bad sector elsewhere in the block must not fail a request that does not touch
+                // it: read exactly what was asked for below, and do not promote the block.
+                whole_read_failed = true;
             }
         }
         // Pool empty = promoter backlogged: skip the promotion rather than paying a second seek.
@@ -1536,6 +1551,9 @@ impl CacheEngine {
         self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
         self.telemetry.bytes_read_from_hdd.fetch_add(n as u64, Ordering::Relaxed);
 
+        if whole_read_failed {
+            return Ok(());
+        }
         if cache_it {
             let mut prefetched = None;
             if copy_start == block_start
