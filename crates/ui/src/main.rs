@@ -795,15 +795,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             req,
                             IpcRequest::TriggerPrewarm { .. } | IpcRequest::CancelPrewarm
                         );
-                        let is_slow = matches!(
-                            req,
-                            IpcRequest::ApplySetup(_)
-                                | IpcRequest::DeactivateSetup
-                                | IpcRequest::DeactivateWithCleanup { .. }
-                                | IpcRequest::FlushDirty
-                                | IpcRequest::ResetCache
-                                | IpcRequest::ResizeCache { .. }
-                        );
                         let touches_storage = matches!(
                             req,
                             IpcRequest::ApplySetup(_)
@@ -812,14 +803,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 | IpcRequest::ResizeCache { .. }
                         );
                         let pipe_now = pipe_bg.lock().clone();
-                        let timeout = if is_slow {
-                            Duration::from_secs(180)
-                        } else {
-                            Duration::from_secs(10)
-                        };
                         let allowed =
                             errors::cached_drive_letters(&disks_bg.lock(), cfg_bg.lock().as_ref());
-                        let (ok, message) = match pipe::request(&pipe_now, &req, timeout) {
+                        let (ok, message) = match pipe::request(&pipe_now, &req, req.reply_timeout()) {
                             Ok(IpcResponse::Ok(s)) => (true, errors::translate_ipc_ok(&req, &s)),
                             Ok(IpcResponse::Error { code, message }) => {
                                 eprintln!("[openwincache-ui] IPC error [{code}]: {message}");
@@ -1866,16 +1852,16 @@ fn poll_telemetry_once(active_pipe: &Arc<Mutex<String>>) -> PollMsg {
 }
 
 fn poll_storage_once(pipe_name: &str) -> PollMsg {
-    let disks = match pipe::request(pipe_name, &IpcRequest::ListDisks, Duration::from_secs(3)) {
+    let disks = match pipe::request(pipe_name, &IpcRequest::ListDisks, IpcRequest::ListDisks.reply_timeout()) {
         Ok(IpcResponse::Disks(d)) => Some(d),
         _ => None,
     };
-    let volumes = match pipe::request(pipe_name, &IpcRequest::ListVolumes, Duration::from_secs(3)) {
+    let volumes = match pipe::request(pipe_name, &IpcRequest::ListVolumes, IpcRequest::ListVolumes.reply_timeout()) {
         Ok(IpcResponse::Volumes(v)) => Some(v),
         _ => None,
     };
     let partitions =
-        match pipe::request(pipe_name, &IpcRequest::ListPartitions, Duration::from_secs(3)) {
+        match pipe::request(pipe_name, &IpcRequest::ListPartitions, IpcRequest::ListPartitions.reply_timeout()) {
             Ok(IpcResponse::Partitions(p)) => Some(p),
             _ => None,
         };

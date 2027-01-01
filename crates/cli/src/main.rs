@@ -218,11 +218,7 @@ fn pipe_name(cli: &Cli) -> String {
 }
 
 fn send(pipe: &str, req: &IpcRequest) -> Result<IpcResponse> {
-    send_timeout(pipe, req, Duration::from_secs(10))
-}
-
-fn send_timeout(pipe: &str, req: &IpcRequest, timeout: Duration) -> Result<IpcResponse> {
-    let r = pipe::request(pipe, req, timeout)?;
+    let r = pipe::request(pipe, req, req.reply_timeout())?;
     if let IpcResponse::Error { code, message } = &r {
         bail!("service error [{code}]: {message}");
     }
@@ -522,31 +518,29 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Flush => {
-            if let IpcResponse::Ok(m) = send_timeout(&pipe, &IpcRequest::FlushDirty, Duration::from_secs(180))? {
+            if let IpcResponse::Ok(m) = send(&pipe, &IpcRequest::FlushDirty)? {
                 println!("{m}");
             }
         }
         Cmd::Reset => {
-            if let IpcResponse::Ok(m) = send_timeout(&pipe, &IpcRequest::ResetCache, Duration::from_secs(180))? {
+            if let IpcResponse::Ok(m) = send(&pipe, &IpcRequest::ResetCache)? {
                 println!("{m}");
             }
         }
         Cmd::Resize { mb } => {
-            if let IpcResponse::Ok(m) = send_timeout(
+            if let IpcResponse::Ok(m) = send(
                 &pipe,
                 &IpcRequest::ResizeCache {
                     new_size_bytes: mb.checked_mul(1024 * 1024).ok_or_else(|| anyhow::anyhow!("--mb {mb} is too large"))?,
                 },
-                Duration::from_secs(180),
             )? {
                 println!("{m}");
             }
         }
         Cmd::Deactivate { delete_cache } => {
-            if let IpcResponse::Ok(m) = send_timeout(
+            if let IpcResponse::Ok(m) = send(
                 &pipe,
                 &IpcRequest::DeactivateWithCleanup { delete_cache_file: delete_cache },
-                Duration::from_secs(180),
             )? {
                 println!("{m}");
             }

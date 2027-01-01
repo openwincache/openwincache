@@ -440,6 +440,27 @@ impl IpcRequest {
                 | IpcRequest::GetStatus
         )
     }
+
+    /// How long a client waits for the reply. Requests that write pending data to the hard drive
+    /// (leaving write-back mode included) or start/stop the cache legitimately take minutes;
+    /// giving up early would report a failure while the service is still working on it.
+    pub fn reply_timeout(&self) -> std::time::Duration {
+        let secs = match self {
+            IpcRequest::ApplySetup(_)
+            | IpcRequest::DeactivateSetup
+            | IpcRequest::DeactivateWithCleanup { .. }
+            | IpcRequest::SetCacheMode(_)
+            | IpcRequest::FlushDirty
+            | IpcRequest::ResetCache
+            | IpcRequest::ResizeCache { .. } => 1800,
+            // Walks the folder, or every file of the drive for an extension rule.
+            IpcRequest::AddRule(_) => 1800,
+            // May have to wait for a sleeping drive to spin up.
+            IpcRequest::ListDisks | IpcRequest::ListVolumes | IpcRequest::ListPartitions => 30,
+            _ => 10,
+        };
+        std::time::Duration::from_secs(secs)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
