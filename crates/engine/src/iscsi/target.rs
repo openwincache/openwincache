@@ -24,6 +24,26 @@ const SEQ_POLL: Duration = Duration::from_millis(100);
 /// loopback sockets; without a cap each accept spawns a thread and pins a cloned socket.
 const MAX_TOTAL_CONNS: usize = 64;
 
+/// A connection that has not finished its login after this long is closed, so idle sockets cannot
+/// occupy the connection slots and lock the real initiator out.
+#[cfg(not(test))]
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const LOGIN_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// Frees the slot of a connection when its thread ends, also on a panic: a leaked slot would count
+/// against `MAX_TOTAL_CONNS` until the service restarts.
+struct ConnSlot {
+    active: Arc<Mutex<Vec<(u64, TcpStream)>>>,
+    id: u64,
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.active.lock().retain(|(id, _)| *id != self.id);
+    }
+}
+
 /// Upper bound for PDUs queued while a WRITE waits for Data-Out (finding 20).
 const MAX_PENDING: usize = 256;
 
@@ -419,8 +439,8 @@ impl IscsiTargetServer {
                             if let Ok(j) = std::thread::Builder::new()
                                 .name("owc-iscsi-conn".into())
                                 .spawn(move || {
+                                    let _slot = ConnSlot { active: active_rm, id: conn_id };
                                     serve_connection(stream, eng, st, iqn, addr_s, sess, mc, chap_c);
-                                    active_rm.lock().retain(|(id, _)| *id != conn_id);
                                 })
                             {
                                 workers.push(j);
@@ -990,7 +1010,11 @@ fn serve_connection(
     let mut read_buf: Vec<u8> = Vec::new();
     let mut write_buf: Vec<u8> = Vec::new();
 
+    let opened = Instant::now();
     while !stop.load(Ordering::SeqCst) && !sh.failed.load(Ordering::SeqCst) {
+        if !cs.full_feature && opened.elapsed() >= LOGIN_TIMEOUT {
+            break;
+        }
         let wait_start = timing::Stamp::now();
         let (pdu, wait_ns) = if let Some(p) = pending.pop_front() {
             (p, 0)
@@ -1636,4 +1660,33 @@ fn send_scsi_result(
         resp.data.extend_from_slice(&res.sense);
     }
     resp.write_to(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::virtual_dev::{VirtualCacheConfig, VirtualCacheStore, VirtualDisk, VirtualDiskConfig};
+    use crate::iscsi::DEFAULT_TARGET_IQN;
+    use crate::EngineConfig;
+    use std::io::Read;
+
+    /// Idle sockets that never log in may not keep the connection slots occupied.
+    #[test]
+    fn connection_without_login_is_closed() {
+        let hdd = VirtualDisk::new_shared(VirtualDiskConfig { capacity_bytes: 8 << 20, ..Default::default() }).unwrap();
+        let ssd =
+            VirtualCacheStore::new_shared(VirtualCacheConfig { capacity_bytes: 2 << 20, ..Default::default() }).unwrap();
+        let engine = CacheEngine::new(hdd, ssd, EngineConfig::default()).unwrap();
+        let srv = IscsiTargetServer::start("127.0.0.1:0".parse().unwrap(), DEFAULT_TARGET_IQN, engine.clone()).unwrap();
+        let mut s = TcpStream::connect(srv.local_addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let t0 = Instant::now();
+        let closed = match s.read(&mut [0u8; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+        };
+        assert!(closed && t0.elapsed() < Duration::from_secs(5), "idle connection still open after {:?}", t0.elapsed());
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
 }

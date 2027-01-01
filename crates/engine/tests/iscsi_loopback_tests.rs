@@ -602,6 +602,40 @@ mod security_audit {
         (s, r)
     }
 
+    /// Malformed CHAP responses (non-ASCII hex) must neither crash the connection thread nor use up
+    /// the connection slots: the real initiator still gets in afterwards.
+    #[test]
+    fn malformed_chap_logins_do_not_lock_out_the_initiator() {
+        let engine = engine();
+        let secret = b"audit-secret-12".to_vec();
+        let srv = IscsiTargetServer::start_with_chap(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            DEFAULT_TARGET_IQN,
+            engine.clone(),
+            Some(ChapConfig { username: "owc".to_string(), secret: secret.clone() }),
+        )
+        .unwrap();
+        for i in 0..80u32 {
+            let mut s = TcpStream::connect(srv.local_addr()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut l = Pdu::new(OP_LOGIN_REQ);
+            l.set_flags(1); // security stage, no transit
+            l.set_isid(&[0x40, 0, 1, 2, 3, 9]);
+            l.set_itt(i);
+            l.set_u32_at(24, 1);
+            l.data = encode_kv(&[("CHAP_N", "owc"), ("CHAP_R", "0x1\u{e9}1")]);
+            l.write_to(&mut s).unwrap();
+            let r = Pdu::read_from(&mut s).expect("a rejected login still gets a response");
+            assert_eq!((r.bhs[36], r.bhs[37]), (2, 1));
+            assert!(Pdu::read_from(&mut s).is_err(), "connection must be closed");
+        }
+        let mut c = IscsiInitiatorClient::connect_chap(srv.local_addr(), DEFAULT_TARGET_IQN, "owc", &secret).unwrap();
+        c.test_unit_ready().unwrap();
+        c.logout().unwrap();
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+
     #[test]
     fn chap_login_success_and_failure() {
         let engine = engine();

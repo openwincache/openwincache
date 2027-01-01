@@ -31,7 +31,8 @@ pub fn encode_hex(b: &[u8]) -> String {
 /// the initiators we talk to and is rejected.
 pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let h = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
-    if h.is_empty() || h.len() > 2048 {
+    // ASCII only: the two-digit slices below would panic inside a multi-byte character.
+    if h.is_empty() || h.len() > 2048 || !h.is_ascii() {
         return None;
     }
     // An odd number of digits has an implied leading zero.
@@ -71,6 +72,8 @@ mod tests {
         assert!(decode_hex("abc").is_none());
         assert!(decode_hex("0x").is_none());
         assert!(decode_hex("0xzz").is_none());
+        // Even byte length with a character across the two-digit boundary: must not panic.
+        assert!(decode_hex("0x1\u{e9}1").is_none());
     }
 
     #[test]
