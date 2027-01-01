@@ -844,8 +844,28 @@ fn run_crash_fuzz(iterations: usize, hdd_mb: u64, cache_mb: u64) -> Result<()> {
                 }
             }
         }
-        // Abruptly drop engine WITHOUT calling eng.shutdown() (simulates SIGKILL / BSOD)
+        // Abruptly drop engine WITHOUT calling eng.shutdown() (simulates SIGKILL / BSOD). A
+        // background promotion may still hold the engine for a moment; drop only the last
+        // reference, otherwise the old engine (and its flusher) would keep running next to the
+        // next iteration's engine on the same devices.
+        let t0 = Instant::now();
+        loop {
+            if Arc::strong_count(&eng) == 1 {
+                std::thread::sleep(Duration::from_millis(2));
+                if Arc::strong_count(&eng) == 1 {
+                    break;
+                }
+            }
+            if t0.elapsed() > Duration::from_secs(10) {
+                bail!("iter {iter}: a background thread keeps the engine alive");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let weak = Arc::downgrade(&eng);
         drop(eng);
+        if weak.upgrade().is_some() {
+            bail!("iter {iter}: engine still referenced after the simulated crash");
+        }
         hdd.drop_unflushed_and_reset(iter as u64 + 1);
         ssd.faults().revive();
     }
