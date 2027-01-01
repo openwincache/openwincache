@@ -5,8 +5,8 @@ use std::ffi::c_void;
 use std::io;
 use std::time::{Duration, Instant};
 use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW,
     SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS,
@@ -29,6 +29,11 @@ const ISDSC_SERVICE_DID_NOT_RESPOND: u32 = 0xEFFF_0039;
 const ISDSC_SERVICE_NOT_RUNNING: u32 = 0xEFFF_003E;
 const ISDSC_TARGET_ALREADY_LOGGED_IN: u32 = 0xEFFF_003F;
 const ISDSC_DEVICE_BUSY_ON_SESSION: u32 = 0xEFFF_0040;
+
+/// Upper bound for MC/S connections per session (MSiSCSI target limit); extra settings are clamped.
+const MAX_MC_CONNS: u32 = 16;
+/// Cap for the session-list buffer in `find_sessions_for_target` (16 MiB).
+const MAX_SESSION_BUF_BYTES: u32 = 16 * 1024 * 1024;
 
 fn is_busy_status(rc: u32) -> bool {
     matches!(rc, ISDSC_SESSION_BUSY | ISDSC_DEVICE_BUSY_ON_SESSION)
@@ -238,10 +243,16 @@ type FnAddConnection = unsafe extern "system" fn(
 ) -> u32;
 
 /// Connections per session (MC/S): `OWC_ISCSI_MAX_CONNS` override, else the engine default;
-/// `None` = one connection.
+/// `None` = one connection. Clamped to `MAX_MC_CONNS` so the add-connections loop stays bounded.
 fn max_conns_setting() -> Option<u32> {
     let n = openwincache_engine::iscsi::target::max_connections_setting();
-    (n > 1).then_some(n)
+    (n > 1).then_some(n.min(MAX_MC_CONNS))
+}
+
+/// CHAP credentials for the loopback login (MSiSCSI `ISCSI_CHAP_AUTH_TYPE`).
+pub struct ChapCreds {
+    pub username: String,
+    pub password: Vec<u8>,
 }
 
 pub struct MsIscsiApi {
@@ -254,8 +265,11 @@ unsafe impl Sync for MsIscsiApi {}
 impl MsIscsiApi {
     pub fn load() -> io::Result<Self> {
         let name = wide("iscsidsc.dll");
-        let dll = unsafe { LoadLibraryW(PCWSTR(name.as_ptr())) }
-            .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
+        // LOAD_LIBRARY_SEARCH_SYSTEM32: load only from the %System32% directory, never from the app dir, CWD or PATH.
+        let dll = unsafe {
+            LoadLibraryExW(PCWSTR(name.as_ptr()), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+        }
+        .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
         Ok(MsIscsiApi { dll })
     }
 
@@ -268,10 +282,10 @@ impl MsIscsiApi {
     }
 
     /// Lists all active MSiSCSI session IDs currently attached to `target_iqn`.
-    pub fn find_sessions_for_target(&self, target_iqn: &str) -> Vec<IscsiUniqueSessionId> {
+    pub fn find_sessions_for_target(&self, target_iqn: &str) -> io::Result<Vec<IscsiUniqueSessionId>> {
         let get_fn: FnGetSessionList = unsafe {
             let Some(p) = GetProcAddress(self.dll, PCSTR(b"GetIScsiSessionListW\0".as_ptr())) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             std::mem::transmute(p)
         };
@@ -279,13 +293,20 @@ impl MsIscsiApi {
         let mut count = 0u32;
         let rc = unsafe { get_fn(&mut buf_size, &mut count, std::ptr::null_mut()) };
         if rc == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if rc != ERROR_INSUFFICIENT_BUFFER || buf_size == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         for _ in 0..3 {
+            // Never allocate on an unbounded API-reported size (corrupted state could claim ~4 GiB).
+            if buf_size > MAX_SESSION_BUF_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("MSiSCSI session list buffer too large ({buf_size} bytes)"),
+                ));
+            }
             let words = (buf_size as usize).div_ceil(8).max(1);
             let mut aligned_buf = vec![0u64; words];
             let mut cur_size = (words * 8) as u32;
@@ -298,7 +319,7 @@ impl MsIscsiApi {
                 continue;
             }
             if rc != 0 {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             let elem_size = std::mem::size_of::<IscsiSessionInfoW>();
             let max_elems = (words * 8) / elem_size;
@@ -313,14 +334,22 @@ impl MsIscsiApi {
                     matched.push(info.session_id);
                 }
             }
-            return matched;
+            return Ok(matched);
         }
-        Vec::new()
+        Ok(Vec::new())
     }
 
     fn wait_sessions_gone(&self, target_iqn: &str, timeout: Duration) {
         let deadline = Instant::now() + timeout;
-        while !self.find_sessions_for_target(target_iqn).is_empty() {
+        loop {
+            match self.find_sessions_for_target(target_iqn) {
+                Ok(s) if s.is_empty() => break,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "session list query failed while waiting for teardown");
+                    break;
+                }
+            }
             if Instant::now() >= deadline {
                 break;
             }
@@ -331,7 +360,7 @@ impl MsIscsiApi {
     /// Logs out any active/orphaned MSiSCSI sessions targeting `target_iqn`.
     /// Returns `Ok(true)` if at least one session was found and logged out.
     pub fn logout_sessions_for_target(&self, target_iqn: &str, force: bool) -> io::Result<bool> {
-        let sessions = self.find_sessions_for_target(target_iqn);
+        let sessions = self.find_sessions_for_target(target_iqn)?;
         if sessions.is_empty() {
             return Ok(false);
         }
@@ -381,13 +410,14 @@ impl MsIscsiApi {
         target_iqn: &str,
         ip: &str,
         port: u16,
+        chap: Option<&ChapCreds>,
     ) -> io::Result<IscsiUniqueSessionId> {
         let max_conns = max_conns_setting();
-        match self.login_loopback(target_iqn, ip, port, max_conns) {
+        match self.login_loopback(target_iqn, ip, port, max_conns, chap) {
             Err(e) if max_conns.is_some() => {
                 // An initiator that refuses the MC/S login still gets a working single-connection session.
                 tracing::warn!(error = %e, "MC/S login failed, retrying with one connection");
-                self.login_loopback(target_iqn, ip, port, None)
+                self.login_loopback(target_iqn, ip, port, None, chap)
             }
             r => r,
         }
@@ -399,6 +429,7 @@ impl MsIscsiApi {
         ip: &str,
         port: u16,
         max_conns: Option<u32>,
+        chap: Option<&ChapCreds>,
     ) -> io::Result<IscsiUniqueSessionId> {
         let add_fn: FnAddStaticTarget = unsafe {
             let p = GetProcAddress(self.dll, PCSTR(b"AddIScsiStaticTargetW\0".as_ptr()))
@@ -413,21 +444,43 @@ impl MsIscsiApi {
         let iqn = wide(target_iqn);
         let portal = Self::portal(ip, port);
         // MC/S: more than one connection per session when max_conns is set.
+        // CHAP (ISCSI_CHAP_AUTH_TYPE = 1): AUTH_TYPE (0x80) | USERNAME (0x20) | PASSWORD (0x40)
+        // in information_specified; the buffers must stay alive for the duration of the calls.
+        let chap_user = chap.map(|c| c.username.as_bytes().to_vec());
+        let chap_pass = chap.map(|c| c.password.clone());
+        let (info_specified, auth_type, ulen, plen, uptr, pptr) = match (&chap_user, &chap_pass) {
+            (Some(u), Some(p)) => (
+                (if max_conns.is_some() { 0x0000_0004 } else { 0 }) | 0x80 | 0x20 | 0x40,
+                1,
+                u.len() as u32,
+                p.len() as u32,
+                u.as_ptr() as *mut u8,
+                p.as_ptr() as *mut u8,
+            ),
+            _ => (
+                if max_conns.is_some() { 0x0000_0004 } else { 0 },
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+        };
         let opts = IscsiLoginOptions {
             version: 0,
             // ISCSI_LOGIN_OPTIONS_MAXIMUM_CONNECTIONS
-            information_specified: if max_conns.is_some() { 0x0000_0004 } else { 0 },
+            information_specified: info_specified,
             login_flags: 0,
-            auth_type: 0,
+            auth_type,
             header_digest: 0,
             data_digest: 0,
             maximum_connections: max_conns.unwrap_or(1),
             default_time2_wait: 2,
             default_time2_retain: 0,
-            username_length: 0,
-            password_length: 0,
-            username: std::ptr::null_mut(),
-            password: std::ptr::null_mut(),
+            username_length: ulen,
+            password_length: plen,
+            username: uptr,
+            password: pptr,
         };
 
         let mut last_rc = 0u32;
@@ -573,6 +626,11 @@ impl MsIscsiApi {
                         "LogoutIScsiTarget returned non-zero; proceeding to drop target socket immediately"
                     );
                 }
+            } else {
+                // Without the logout entry point no session teardown happened: never remove the
+                // static target as if the session were gone.
+                logged_out_cleanly = false;
+                tracing::warn!("LogoutIScsiTarget not found in iscsidsc.dll; keeping static target");
             }
         }
         // Only wait for session teardown when logout actually succeeded — if forced logout failed
@@ -597,7 +655,7 @@ pub fn cleanup_stale_target(target_iqn: &str) {
 /// The session Windows still holds for `target_iqn`, if there is exactly one.
 pub fn existing_session(target_iqn: &str) -> Option<(MsIscsiApi, IscsiUniqueSessionId)> {
     let api = MsIscsiApi::load().ok()?;
-    match api.find_sessions_for_target(target_iqn)[..] {
+    match api.find_sessions_for_target(target_iqn).ok()?[..] {
         [sid] => Some((api, sid)),
         _ => None,
     }

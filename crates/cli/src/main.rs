@@ -218,11 +218,7 @@ fn pipe_name(cli: &Cli) -> String {
 }
 
 fn send(pipe: &str, req: &IpcRequest) -> Result<IpcResponse> {
-    send_timeout(pipe, req, Duration::from_secs(10))
-}
-
-fn send_timeout(pipe: &str, req: &IpcRequest, timeout: Duration) -> Result<IpcResponse> {
-    let r = pipe::request(pipe, req, timeout)?;
+    let r = pipe::request(pipe, req, req.reply_timeout())?;
     if let IpcResponse::Error { code, message } = &r {
         bail!("service error [{code}]: {message}");
     }
@@ -522,29 +518,29 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Flush => {
-            if let IpcResponse::Ok(m) = send_timeout(&pipe, &IpcRequest::FlushDirty, Duration::from_secs(180))? {
+            if let IpcResponse::Ok(m) = send(&pipe, &IpcRequest::FlushDirty)? {
                 println!("{m}");
             }
         }
         Cmd::Reset => {
-            if let IpcResponse::Ok(m) = send_timeout(&pipe, &IpcRequest::ResetCache, Duration::from_secs(180))? {
+            if let IpcResponse::Ok(m) = send(&pipe, &IpcRequest::ResetCache)? {
                 println!("{m}");
             }
         }
         Cmd::Resize { mb } => {
-            if let IpcResponse::Ok(m) = send_timeout(
+            if let IpcResponse::Ok(m) = send(
                 &pipe,
-                &IpcRequest::ResizeCache { new_size_bytes: mb * 1024 * 1024 },
-                Duration::from_secs(180),
+                &IpcRequest::ResizeCache {
+                    new_size_bytes: mb.checked_mul(1024 * 1024).ok_or_else(|| anyhow::anyhow!("--mb {mb} is too large"))?,
+                },
             )? {
                 println!("{m}");
             }
         }
         Cmd::Deactivate { delete_cache } => {
-            if let IpcResponse::Ok(m) = send_timeout(
+            if let IpcResponse::Ok(m) = send(
                 &pipe,
                 &IpcRequest::DeactivateWithCleanup { delete_cache_file: delete_cache },
-                Duration::from_secs(180),
             )? {
                 println!("{m}");
             }
@@ -599,18 +595,28 @@ fn main() -> Result<()> {
                     if let CacheBackendKind::CacheFile { ref path } = cfg.cache_backend {
                         let p = PathBuf::from(path);
                         if p.exists() {
-                            if let Ok(meta) = std::fs::metadata(&p) {
-                                if meta.len() >= 1024 * 1024 {
-                                    if let Ok(store) = CacheFileStore::open(&p, meta.len(), 0, false) {
-                                        if store_has_dirty_journal(Arc::new(store)).unwrap_or(false) {
-                                            bail!(
-                                                "cache file {} still contains unflushed Write-Back data! \
-                                                 Start the OpenWinCache service to flush it cleanly first, \
-                                                 or re-run with --force only if you accept potential data loss.",
-                                                p.display()
-                                            );
-                                        }
-                                    }
+                            // Fail closed: a cache file that cannot be opened (service still running,
+                            // file locked) or whose journal cannot be parsed may hold dirty data.
+                            // Below 1 MiB no cache layout fits, so there is no journal to lose.
+                            let meta = std::fs::metadata(&p)?;
+                            if meta.len() >= 1024 * 1024 {
+                                let dirty = CacheFileStore::open(&p, meta.len(), 0, false)
+                                    .map_err(anyhow::Error::from)
+                                    .and_then(|store| store_has_dirty_journal(Arc::new(store)).map_err(Into::into));
+                                match dirty {
+                                    Ok(false) => {}
+                                    Ok(true) => bail!(
+                                        "cache file {} still contains unflushed Write-Back data! \
+                                         Start the OpenWinCache service to flush it cleanly first, \
+                                         or re-run with --force only if you accept potential data loss.",
+                                        p.display()
+                                    ),
+                                    Err(e) => bail!(
+                                        "cannot check cache file {} for unflushed Write-Back data ({e:#}); \
+                                         stop the OpenWinCache service first, or re-run with --force only if \
+                                         you accept potential data loss.",
+                                        p.display()
+                                    ),
                                 }
                             }
                         }
@@ -753,9 +759,12 @@ fn verify_sector(lba: u64, data: &[u8]) -> Option<u64> {
 }
 
 fn run_crash_fuzz(iterations: usize, hdd_mb: u64, cache_mb: u64) -> Result<()> {
-    let hdd_bytes = hdd_mb * 1024 * 1024;
-    let cache_bytes = cache_mb * 1024 * 1024;
-    let sectors = (hdd_bytes / 512) as usize;
+    let hdd_bytes = hdd_mb.checked_mul(1024 * 1024).ok_or_else(|| anyhow::anyhow!("--hdd-mb too large"))?;
+    let cache_bytes = cache_mb.checked_mul(1024 * 1024).ok_or_else(|| anyhow::anyhow!("--cache-mb too large"))?;
+    let sectors = usize::try_from(hdd_bytes / 512)?;
+    if sectors <= 256 {
+        bail!("--hdd-mb must be at least 1");
+    }
     let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
         capacity_bytes: hdd_bytes,
         sector_size: 512,
@@ -963,7 +972,10 @@ fn run_inline_sandbox(
                 stop_c.store(true, Ordering::SeqCst);
                 IpcResponse::Ok("shutting down".into())
             }
-            _ => IpcResponse::Ok("ok".into()),
+            other => IpcResponse::Error {
+                code: "unsupported".into(),
+                message: format!("not supported by the sandbox: {other:?}"),
+            },
         }),
     )?;
     println!("Sandbox running: iSCSI={addr}, Pipe={SANDBOX_PIPE_NAME}. Press Ctrl+C to stop and clean up.");

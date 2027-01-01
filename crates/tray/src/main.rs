@@ -165,6 +165,19 @@ fn sibling_exe(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
+/// The command-line helper is elevated through UAC, so it is only taken from the directory of the
+/// installed service (admin-only by construction), never from wherever this tray happens to run.
+fn trusted_cli_exe() -> Result<PathBuf, String> {
+    match openwincache_protocol::svcctl::trusted_install_exe("openwincache-cli.exe") {
+        Ok(Some(exe)) => Ok(exe),
+        Ok(None) => Err(t("OpenWinCache service is not installed").to_string()),
+        Err(e) => Err(tf(
+            "The OpenWinCache helper {path} is missing. Please reinstall OpenWinCache.",
+            &[("path", &e.to_string())],
+        )),
+    }
+}
+
 fn post(msg: u32, wparam: usize) {
     let raw = HWND_RAW.load(Ordering::SeqCst);
     if raw != 0 {
@@ -456,7 +469,26 @@ fn open_ui(hwnd: HWND) {
         instance::signal(instance::UI_SHOW_EVENT);
         return;
     }
-    let exe = sibling_exe("openwincache-ui.exe");
+    // An elevated tray would start the UI elevated too: then only the installed copy is trusted.
+    let exe = if openwincache_protocol::pipe::is_current_process_elevated() {
+        match openwincache_protocol::svcctl::trusted_install_exe("openwincache-ui.exe") {
+            Ok(Some(p)) => p,
+            Ok(None) => sibling_exe("openwincache-ui.exe"),
+            Err(e) => {
+                message_box(
+                    hwnd,
+                    &tf(
+                        "The OpenWinCache helper {path} is missing. Please reinstall OpenWinCache.",
+                        &[("path", &e.to_string())],
+                    ),
+                    MB_OK | MB_ICONERROR,
+                );
+                return;
+            }
+        }
+    } else {
+        sibling_exe("openwincache-ui.exe")
+    };
     if let Err(e) = std::process::Command::new(&exe).spawn() {
         message_box(
             hwnd,
@@ -472,7 +504,7 @@ fn open_ui(hwnd: HWND) {
 /// Runs `openwincache-cli.exe <args>` through UAC and waits for it. Used only when the service's
 /// security descriptor doesn't let this (unelevated) user start/stop it directly.
 fn run_elevated_cli(args: &str, timeout: Duration) -> Result<(), String> {
-    let exe = sibling_exe("openwincache-cli.exe");
+    let exe = trusted_cli_exe()?;
     let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let params = wide(args);
     let verb = wide("runas");
@@ -548,12 +580,18 @@ fn start_service() -> Result<(), String> {
 fn spawn_action(action: usize, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
     BUSY.store(true, Ordering::SeqCst);
     update_icon(false);
-    let _ = std::thread::Builder::new().name("owc-tray-action".into()).spawn(move || {
-        let res = f();
-        *SHARED.action_error.lock().unwrap() = res.err();
+    let spawned = std::thread::Builder::new().name("owc-tray-action".into()).spawn(move || {
+        // A panic in the action must still clear BUSY, or the tray ignores every click.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .unwrap_or_else(|_| Err(t("The action failed unexpectedly.").to_string()));
+        *SHARED.action_error.lock().unwrap_or_else(|e| e.into_inner()) = res.err();
         nudge_poller();
         post(WM_ACTION_DONE, action);
     });
+    if let Err(e) = spawned {
+        *SHARED.action_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+        post(WM_ACTION_DONE, action);
+    }
 }
 
 fn exit_openwincache(hwnd: HWND) {
@@ -811,7 +849,8 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // args_os: std::env::args() panics on a command line that is not valid UTF-16.
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(String::as_str) {
         Some("--set-autostart") => {
             let on = !matches!(args.get(1).map(String::as_str), Some("off" | "0" | "false"));

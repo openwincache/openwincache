@@ -247,6 +247,7 @@ T.update({
     "Scanning \"{folder}\"": "Verificando \"{folder}\"",
     "Setup prompt was cancelled. Select Install now whenever you're ready.":
         "A solicitação de instalação foi cancelada. Selecione Instalar agora quando estiver pronto.",
+    "Setup could not be started (internal error).": "Não foi possível iniciar a instalação (erro interno).",
     "Smart-capped": "Limite inteligente",
     "Starting OpenWinCache…": "Iniciando o OpenWinCache…",
     "Starting the virtual sandbox…": "Iniciando o sandbox virtual…",
@@ -286,9 +287,17 @@ T.update({
     "This release does not include a Windows Setup installer asset. Open GitHub to download manually.":
         "Esta versão não inclui um instalador do Windows. Abra o GitHub para baixar manualmente.",
     "Invalid installer filename in release.": "Nome de arquivo do instalador inválido na versão.",
+    "The update check failed unexpectedly.": "A verificação de atualizações falhou inesperadamente.",
+    "The update download failed unexpectedly.": "O download da atualização falhou inesperadamente.",
+    "Select the hard drive to accelerate first.": "Selecione primeiro o disco rígido a ser acelerado.",
+    "Select the cache partition first.": "Selecione primeiro a partição de cache.",
+    "The update download does not come from the OpenWinCache releases on GitHub. Open GitHub to download manually.":
+        "O download da atualização não vem das versões do OpenWinCache no GitHub. Abra o GitHub para baixar manualmente.",
     "Could not create updates directory: {error}":
         "Não foi possível criar a pasta de atualizações: {error}",
     "Downloaded installer was empty.": "O instalador baixado está vazio.",
+    "Could not verify the installer: the release checksum file (SHA256SUMS.txt) is missing or unreadable. Open GitHub to download manually.":
+        "Não foi possível verificar o instalador: o arquivo de somas de verificação da versão (SHA256SUMS.txt) está ausente ou ilegível. Abra o GitHub para baixar manualmente.",
     "Installer checksum verification failed (SHA-256 mismatch). The file was deleted for safety. Try downloading again.":
         "A verificação de soma de verificação do instalador falhou (SHA-256 não corresponde). O arquivo foi excluído por segurança. Tente baixar novamente.",
     "Could not finalize downloaded installer: {error}":

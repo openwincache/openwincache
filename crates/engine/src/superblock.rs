@@ -8,6 +8,17 @@ use std::sync::Arc;
 
 pub const SB_SIZE: usize = 4096;
 pub const SB_MAGIC: &[u8; 8] = b"OWC1SB\0\0";
+/// Marks a cache file that was created (or wiped) but not yet formatted. It never decodes as a
+/// superblock, so the engine formats such a file, while the open guard still recognises it as ours.
+pub const SB_BLANK_MAGIC: &[u8; 8] = b"OWC1NEW\0";
+
+/// The two superblock slots of a freshly created or wiped cache file: slot A carries the blank
+/// marker, slot B is zero.
+pub fn blank_header() -> AlignedBuffer {
+    let mut b = AlignedBuffer::new(2 * SB_SIZE);
+    b[..8].copy_from_slice(SB_BLANK_MAGIC);
+    b
+}
 pub const SB_VERSION_V1: u32 = 1;
 pub const SB_VERSION: u32 = 2;
 pub const FLAG_CLEAN_SHUTDOWN: u32 = 1;
@@ -338,9 +349,23 @@ impl Superblock {
                 if is_v2 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64 } else { 0 }
             }),
         };
+        // The CRC is unkeyed: reject values no writer of ours produces (the engine compares the
+        // full geometry against the expected layout before trusting it).
+        let bs = sb.block_size;
+        if !(512..=1024 * 1024).contains(&bs)
+            || !bs.is_power_of_two()
+            || sb.generation > MAX_GENERATION
+            || !(sb.index_active_slot <= 1 || sb.index_active_slot == IDX_SLOT_NONE)
+        {
+            return None;
+        }
         Some(sb)
     }
 }
+
+/// Generations above this are rejected on load, so `write` can never wrap the counter
+/// (2^62 writes are unreachable; a crafted u64::MAX copy would otherwise win forever).
+const MAX_GENERATION: u64 = 1 << 62;
 
 pub struct SuperblockManager {
     store: Arc<dyn CacheStore>,
@@ -377,6 +402,9 @@ impl SuperblockManager {
     pub fn write(&self, sb: &mut Superblock) -> io::Result<()> {
         let mut st = self.state.lock();
         let gen = st.0 + 1;
+        if gen > MAX_GENERATION {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "superblock generation exhausted"));
+        }
         let slot = if st.1 == 0 { 1 } else { 0 };
         sb.generation = gen;
         let encoded = sb.encode();
@@ -389,21 +417,50 @@ impl SuperblockManager {
         Ok(())
     }
 
-    /// Wipes both superblocks (used when reformatting).
+    /// Wipes both superblocks (used when reformatting); slot A keeps the blank marker so the
+    /// file is still recognised as an OpenWinCache cache file.
     pub fn invalidate(&self) -> io::Result<()> {
-        let zero = AlignedBuffer::new(SB_SIZE);
-        self.store.write_at(0, &zero)?;
-        self.store.write_at(SB_SIZE as u64, &zero)?;
+        self.store.write_at(0, &blank_header())?;
         self.store.flush()?;
         *self.state.lock() = (0, 1);
         Ok(())
     }
 }
 
+/// Decides whether the first `2 * SB_SIZE` bytes of an existing file may belong to an
+/// OpenWinCache cache store: either slot holds a valid (CRC-checked) superblock, or slot A carries
+/// the blank marker of a cache file created but never formatted. Anything else, including a
+/// zero-filled file, is a foreign file that must not be resized or overwritten as cache storage.
+pub fn header_is_owc_or_blank(header: &[u8]) -> bool {
+    if header.len() < 2 * SB_SIZE {
+        return false;
+    }
+    let slot_a = &header[..SB_SIZE];
+    let slot_b = &header[SB_SIZE..2 * SB_SIZE];
+    &slot_a[..8] == SB_BLANK_MAGIC || Superblock::decode(slot_a).is_some() || Superblock::decode(slot_b).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::virtual_dev::{VirtualCacheConfig, VirtualCacheStore};
+
+    #[test]
+    fn header_check_accepts_owc_or_blank_only() {
+        let mut h = vec![0u8; 2 * SB_SIZE];
+        assert!(!header_is_owc_or_blank(&h), "zero-filled files are foreign");
+        assert!(header_is_owc_or_blank(&blank_header()));
+        assert!(!header_is_owc_or_blank(&blank_header()[..SB_SIZE]));
+        h[SB_SIZE..SB_SIZE + 8].copy_from_slice(SB_MAGIC);
+        assert!(!header_is_owc_or_blank(&h), "magic without a valid CRC is foreign");
+        let sb = Superblock::layout(4 << 20, 65536, 12, 4096).unwrap();
+        h[SB_SIZE..].copy_from_slice(&sb.encode());
+        assert!(header_is_owc_or_blank(&h));
+        assert!(Superblock::decode(&blank_header()[..SB_SIZE]).is_none());
+        let mut foreign = b"127.0.0.1 localhost\r\n".to_vec();
+        foreign.resize(2 * SB_SIZE, 0);
+        assert!(!header_is_owc_or_blank(&foreign));
+    }
 
     fn store() -> Arc<VirtualCacheStore> {
         VirtualCacheStore::new_shared(VirtualCacheConfig { capacity_bytes: 4 << 20, ..Default::default() }).unwrap()
@@ -466,6 +523,19 @@ mod tests {
         let dec = Superblock::decode(&sb.encode()).unwrap();
         assert_eq!((dec.drain_seek_us, dec.drain_seq_bps), (0, 0));
         assert_eq!(dec.drain_gap_costs, [0; crate::flusher::DRAIN_GAP_BUCKETS]);
+    }
+
+    #[test]
+    fn crafted_generation_and_block_size_are_rejected() {
+        let mut sb = Superblock::layout(4 << 20, 65536, 12, 4096).unwrap();
+        sb.generation = u64::MAX;
+        assert!(Superblock::decode(&sb.encode()).is_none(), "a wrapping generation never wins");
+        sb.generation = 1;
+        sb.block_size = 0;
+        assert!(Superblock::decode(&sb.encode()).is_none());
+        sb.block_size = 65536;
+        sb.index_active_slot = 7;
+        assert!(Superblock::decode(&sb.encode()).is_none());
     }
 
     #[test]

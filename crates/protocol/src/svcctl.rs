@@ -14,9 +14,9 @@ use windows::Win32::Foundation::{
     ERROR_SERVICE_CANNOT_ACCEPT_CTRL, WIN32_ERROR,
 };
 use windows::Win32::System::Services::{
-    ChangeServiceConfig2W, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-    StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
-    SERVICE_CONFIG_PRESHUTDOWN_INFO, SERVICE_CONTROL_STOP, SERVICE_PRESHUTDOWN_INFO,
+    ChangeServiceConfig2W, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+    QueryServiceStatus, StartServiceW, QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
+    SERVICE_CONFIG_PRESHUTDOWN_INFO, SERVICE_CONTROL_STOP, SERVICE_PRESHUTDOWN_INFO, SERVICE_QUERY_CONFIG,
     SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
 };
 
@@ -190,4 +190,124 @@ pub fn stop_and_wait(name: &str, timeout: Duration) -> io::Result<ServiceState> 
         });
     }
     Ok(st)
+}
+
+/// Directory of the installed OpenWinCache service binary, read from the SCM (HKLM, writable only
+/// by administrators). This is the only directory from which helpers may be launched elevated:
+/// if it were writable by standard users, the LocalSystem service itself would already be
+/// replaceable, so it is the trust anchor of the installation.
+///
+/// `Ok(None)`: the service is not installed (development builds). `Err`: it is installed but its
+/// directory could not be determined; callers must then refuse to elevate (fail closed).
+pub fn installed_service_dir() -> io::Result<Option<std::path::PathBuf>> {
+    let Some(svc) = open_service(SERVICE_NAME, SERVICE_QUERY_CONFIG)? else {
+        return Ok(None);
+    };
+    let unreadable = || io::Error::new(io::ErrorKind::InvalidData, "service ImagePath could not be read");
+    let mut needed = 0u32;
+    unsafe {
+        let _ = QueryServiceConfigW(svc.0, None, 0, &mut needed);
+    }
+    // The config can grow between the size probe and the read: retry with the new size.
+    for _ in 0..3 {
+        if needed == 0 || needed > 64 * 1024 {
+            return Err(unreadable());
+        }
+        // u64 backing keeps the QUERY_SERVICE_CONFIGW header properly aligned.
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+        let mut again = 0u32;
+        if unsafe { QueryServiceConfigW(svc.0, Some(cfg), (buf.len() * 8) as u32, &mut again) }.is_ok() {
+            let image = unsafe { (*cfg).lpBinaryPathName.to_string() }.map_err(|_| unreadable())?;
+            return image_path_dir(&image).map(Some).ok_or_else(unreadable);
+        }
+        needed = again;
+    }
+    Err(unreadable())
+}
+
+/// Extracts the directory of the executable from an SCM `ImagePath` command line
+/// (`"C:\\Program Files\\X\\svc.exe" --flag`, or unquoted `C:\\X\\svc.exe --flag`). Only a
+/// local drive-letter path is accepted: an elevated helper is never taken from a network share.
+pub fn image_path_dir(image: &str) -> Option<std::path::PathBuf> {
+    let image = image.trim();
+    let exe = if let Some(rest) = image.strip_prefix('"') {
+        &rest[..rest.find('"')?]
+    } else {
+        // Like CreateProcess: the executable ends at the first ".exe" that ends a token.
+        let lower = image.to_ascii_lowercase();
+        let end = lower
+            .match_indices(".exe")
+            .map(|(i, _)| i + 4)
+            .find(|&e| e == lower.len() || lower.as_bytes()[e] == b' ')?;
+        &image[..end]
+    };
+    let b = exe.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    std::path::Path::new(exe).parent().map(|d| d.to_path_buf())
+}
+
+/// True when `a` and `b` name the same directory: a cheap textual comparison first, then the
+/// canonical (final, junction- and 8.3-resolved) paths of both.
+pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches('\\').to_lowercase();
+        s
+    };
+    if norm(a) == norm(b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => norm(&ca) == norm(&cb),
+        _ => false,
+    }
+}
+
+/// Resolves `name` inside the installed service directory for a launch that runs (or may run)
+/// elevated. Fails closed when the service is installed but its directory is unknown.
+/// `Ok(None)` only when the service is not installed at all.
+pub fn trusted_install_exe(name: &str) -> io::Result<Option<std::path::PathBuf>> {
+    let Some(dir) = installed_service_dir()? else { return Ok(None) };
+    let exe = dir.join(name);
+    if !exe.is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is missing", exe.display())));
+    }
+    Ok(Some(exe))
+}
+
+#[cfg(test)]
+mod install_dir_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn parses_quoted_and_unquoted_image_paths() {
+        assert_eq!(
+            image_path_dir(r#""C:\Program Files\OpenWinCache\openwincache-svc.exe" --service"#).unwrap(),
+            Path::new(r"C:\Program Files\OpenWinCache")
+        );
+        assert_eq!(
+            image_path_dir(r"C:\OWC\openwincache-svc.EXE --service").unwrap(),
+            Path::new(r"C:\OWC")
+        );
+        assert!(image_path_dir("openwincache-svc.exe").is_none());
+        assert_eq!(
+            image_path_dir(r"C:\My.exe Tools\openwincache-svc.exe --service").unwrap(),
+            Path::new(r"C:\")
+        );
+        assert_eq!(image_path_dir(r"C:\OWC\svc.exe.bak\svc.exe").unwrap(), Path::new(r"C:\OWC\svc.exe.bak"));
+        assert!(image_path_dir(r"\\host\share\openwincache-svc.exe").is_none());
+        assert!(image_path_dir(r#""\\host\share\openwincache-svc.exe""#).is_none());
+        assert!(image_path_dir(r#""C:\unterminated"#).is_none());
+    }
+
+    #[test]
+    fn same_dir_ignores_case_and_trailing_separator() {
+        assert!(same_dir(Path::new(r"C:\Program Files\OpenWinCache\"), Path::new(r"c:\program files\openwincache")));
+        assert!(same_dir(Path::new(r"\\?\C:\OWC"), Path::new(r"C:\OWC")));
+        assert!(!same_dir(Path::new(r"C:\OWC"), Path::new(r"C:\OWC2")));
+    }
 }
