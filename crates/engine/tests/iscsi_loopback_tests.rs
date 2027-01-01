@@ -1111,7 +1111,7 @@ mod mcs {
     #[test]
     fn lost_connection_fails_whole_session() {
         let (srv, engine) = setup(2);
-        let (mut c1, r1) = login(srv.local_addr(), 0, 1, 1);
+        let (c1, r1) = login(srv.local_addr(), 0, 1, 1);
         let tsih = r1.u16_at(14);
         let (c2, _) = login(srv.local_addr(), tsih, 2, 1);
         drop(c2); // no Logout: ErrorRecoveryLevel 0 ends the session
