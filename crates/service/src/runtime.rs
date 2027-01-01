@@ -390,6 +390,7 @@ impl ServiceRuntime {
             st.last_error = None;
             st.starting = true;
         }
+        let generation = self.user_ops.load(Ordering::SeqCst);
         let cancel = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_cancel = cancel.clone();
         let rt = self.clone();
@@ -397,7 +398,7 @@ impl ServiceRuntime {
         let worker_cfg = cfg.clone();
         match std::thread::Builder::new()
             .name("owc-boot-retry".into())
-            .spawn(move || rt.run_async_saved_start(&worker_cfg, &delays, &worker_cancel))
+            .spawn(move || rt.run_async_saved_start(&worker_cfg, &delays, &worker_cancel, generation))
         {
             Ok(handle) => *self.boot_retry.lock() = Some(BootRetry { cancel, handle }),
             Err(e) => {
@@ -407,13 +408,23 @@ impl ServiceRuntime {
         }
     }
 
-    fn run_async_saved_start(&self, cfg: &SetupConfig, delays: &[Duration], cancel: &(Mutex<bool>, Condvar)) {
-        if *cancel.0.lock() {
-            return;
-        }
+    /// True once the background start was cancelled, or a user operation took over since
+    /// `generation` (it owns the state then). Re-check after every `op_lock` acquisition.
+    /// `starting` is cleared by whoever supersedes the worker, never by the worker itself.
+    fn boot_superseded(&self, cancel: &(Mutex<bool>, Condvar), generation: u64) -> bool {
+        *cancel.0.lock() || self.user_ops.load(Ordering::SeqCst) != generation
+    }
+
+    fn run_async_saved_start(
+        &self,
+        cfg: &SetupConfig,
+        delays: &[Duration],
+        cancel: &(Mutex<bool>, Condvar),
+        generation: u64,
+    ) {
         let first_err = {
             let _op = self.op_lock.lock();
-            if *cancel.0.lock() {
+            if self.boot_superseded(cancel, generation) {
                 return;
             }
             match self.try_start_saved_locked(cfg.clone()) {
@@ -423,7 +434,7 @@ impl ServiceRuntime {
         };
         if delays.is_empty() || !is_retryable_boot_error(&first_err) {
             let _op = self.op_lock.lock();
-            if !*cancel.0.lock() {
+            if !self.boot_superseded(cancel, generation) {
                 self.give_up_saved_start_locked(cfg);
             }
             return;
@@ -433,7 +444,7 @@ impl ServiceRuntime {
             retries = delays.len(),
             "saved config failed to start; retrying in the background"
         );
-        self.run_boot_retry(cfg, delays, cancel, is_network_wait_error(&first_err));
+        self.run_boot_retry(cfg, delays, cancel, is_network_wait_error(&first_err), generation);
     }
 
     /// Starts the configuration saved in `config.json` at service startup.
@@ -488,9 +499,6 @@ impl ServiceRuntime {
         mut last_was_network_wait: bool,
         generation: u64,
     ) {
-        // A user operation that raced the registration of this worker owns the state now.
-        // `starting` is cleared by whoever supersedes the worker, never by the worker itself.
-        let superseded = || *cancel.0.lock() || self.user_ops.load(Ordering::SeqCst) != generation;
         for (attempt, delay) in delays.iter().enumerate() {
             {
                 let mut c = cancel.0.lock();
@@ -502,7 +510,7 @@ impl ServiceRuntime {
                 }
             }
             let _op = self.op_lock.lock();
-            if superseded() {
+            if self.boot_superseded(cancel, generation) {
                 return;
             }
             match self.try_start_saved_locked(cfg.clone()) {
@@ -522,8 +530,9 @@ impl ServiceRuntime {
             }
         }
         {
+            // Scoped: the network wait below takes `op_lock` itself.
             let _op = self.op_lock.lock();
-            if superseded() {
+            if self.boot_superseded(cancel, generation) {
                 return;
             }
             self.give_up_saved_start_locked(cfg);
@@ -532,11 +541,11 @@ impl ServiceRuntime {
         // connected at boot: the HDD has already been released Online (if safe) and the UI has the
         // clear error, so wait quietly and auto-start the moment any network interface comes up.
         if last_was_network_wait {
-            self.wait_for_network_and_retry(cfg, cancel);
+            self.wait_for_network_and_retry(cfg, cancel, generation);
         }
     }
 
-    fn wait_for_network_and_retry(&self, cfg: &SetupConfig, cancel: &(Mutex<bool>, Condvar)) {
+    fn wait_for_network_and_retry(&self, cfg: &SetupConfig, cancel: &(Mutex<bool>, Condvar), generation: u64) {
         tracing::info!("waiting for an active network adapter to auto-start saved cache config");
         loop {
             {
@@ -552,7 +561,7 @@ impl ServiceRuntime {
                 continue;
             }
             let _op = self.op_lock.lock();
-            if *cancel.0.lock() {
+            if self.boot_superseded(cancel, generation) {
                 return;
             }
             {
@@ -2221,6 +2230,46 @@ mod tests {
         let st = rt.setup_state();
         assert!(!st.starting);
         assert!(st.last_error.is_none());
+        rt.shutdown();
+    }
+
+    /// The user reconfigures while the boot worker waits for a network: the operation must not
+    /// block on the worker, and the worker must not bring the saved configuration back.
+    #[test]
+    fn user_operation_during_network_wait_wins_over_the_saved_config() {
+        let net_up = Arc::new(AtomicBool::new(false));
+        let net_c = net_up.clone();
+        let rt = sandbox_runtime();
+        rt.set_network_ready_override(move || {
+            if net_c.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                bail!("{NO_ACTIVE_NETWORK_FOR_ISCSI}: simulated offline boot")
+            }
+        });
+        rt.start_saved_config_async(cfg_on_port(0), &[Duration::from_millis(10)]);
+        assert!(wait_until(|| !rt.setup_state().starting && rt.setup_state().last_error.is_some()));
+
+        let t0 = Instant::now();
+        rt.deactivate().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "user operation blocked on the network wait");
+        net_up.store(true, Ordering::SeqCst);
+        std::thread::sleep(10 * NETWORK_WATCH_POLL);
+        let st = rt.setup_state();
+        assert!(!st.running && !st.starting, "the saved config came back after the user removed it");
+        rt.shutdown();
+    }
+
+    /// Same race for a worker that is not registered yet, so that only the generation stops it.
+    #[test]
+    fn stale_boot_worker_never_starts_after_a_user_operation() {
+        let rt = sandbox_runtime();
+        let generation = rt.user_ops.load(Ordering::SeqCst);
+        let _ = rt.deactivate();
+        let cancel = (Mutex::new(false), Condvar::new());
+        rt.run_async_saved_start(&cfg_on_port(0), &[Duration::from_millis(1)], &cancel, generation);
+        rt.run_boot_retry(&cfg_on_port(0), &[Duration::from_millis(1)], &cancel, true, generation);
+        assert!(!rt.setup_state().running);
         rt.shutdown();
     }
 
