@@ -57,24 +57,17 @@ fn ioctl(h: HANDLE, code: u32, out: &mut [u8]) -> io::Result<usize> {
 /// Physical disk numbers hosting the volume that contains `path` (via
 /// `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` on `\\.\X:`). Empty when the path has no drive letter.
 fn volume_disk_numbers(path: &Path) -> io::Result<Vec<u32>> {
-    let Some(letter) = path
-        .components()
-        .next()
-        .and_then(|c| c.as_os_str().to_str())
-        .and_then(|s| s.strip_suffix(':'))
-        .and_then(|s| s.chars().next())
-        .filter(|c| c.is_ascii_alphabetic())
-    else {
+    // Also understands `\\?\D:\...`, which is accepted as a cache file path.
+    let Some(drive) = openwincache_protocol::extract_drive_letter(&path.to_string_lossy()) else {
         return Ok(Vec::new());
     };
-    let vol = format!(r"\\.\{}:", letter.to_ascii_uppercase());
-    let h = open_device(&vol)?;
+    let h = open_device(&format!(r"\\.\{drive}"))?;
     let mut out = [0u8; 4096];
-    let n = ioctl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &mut out)?;
+    let res = ioctl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &mut out);
     unsafe {
         let _ = CloseHandle(h);
     }
-    Ok(parse_volume_extents(&out[..n]).into_iter().map(|e| e.0).collect())
+    Ok(parse_volume_extents(&out[..res?]).into_iter().map(|e| e.0).collect())
 }
 
 /// Takes the target HDD offline for the duration of the cache run. Refuses protected
