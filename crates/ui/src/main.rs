@@ -7,11 +7,16 @@
 //! icon is running, and automatically starts the `OpenWinCache` Windows Service if it is stopped
 //! (e.g. after "Exit" from the tray or after it was ended from Task Manager). `--sandbox` is a
 //! developer-only mode that launches/attaches to a virtual sandbox service instead.
+//!
+//! The UI runs without administrator rights. Settings changes are collected and applied together;
+//! if the service requires an administrator, a one-shot helper is started through UAC (see
+//! `elevation`).
 
 mod elevation;
 mod errors;
 mod folder_picker;
 mod i18n;
+mod pending;
 mod prefs;
 mod updater;
 
@@ -55,8 +60,6 @@ struct Args {
     snapshot_nav: Option<i32>,
     #[arg(long, hide = true)]
     snapshot_height: Option<u32>,
-    #[arg(long, hide = true)]
-    no_auto_elevate: bool,
     /// Don't launch the notification-area icon (used by dev tooling).
     #[arg(long, hide = true)]
     no_tray: bool,
@@ -69,7 +72,11 @@ struct Args {
 }
 
 enum UiCmd {
-    Ipc(IpcRequest),
+    Ipc {
+        reqs: Vec<IpcRequest>,
+        /// Window the Windows permission prompt belongs to.
+        owner_hwnd: isize,
+    },
     LaunchSandbox,
 }
 
@@ -118,17 +125,14 @@ enum PollMsg {
         message: String,
     },
     ActionResult {
-        is_setup: bool,
-        is_policy: bool,
-        silent_on_ok: bool,
-        ok: bool,
-        message: String,
+        reqs: Vec<IpcRequest>,
+        outcome: elevation::Outcome,
     },
     SandboxLaunchDone {
         ok: bool,
         message: String,
     },
-    /// The service is stopped and this (unelevated) user may not start it: relaunch elevated.
+    /// The service is stopped and this (unelevated) user may not start it (old installs).
     NeedsElevation {
         message: String,
     },
@@ -145,6 +149,15 @@ fn set_status(a: &AppWindow, severity: &str, message: impl Into<String>) {
     a.set_status_severity(severity.into());
     a.set_status_message(msg);
     a.set_status_visible(true);
+}
+
+/// Hands changes to the action thread. Call from the UI thread, in response to a click.
+fn send_changes(a: &AppWindow, tx: &mpsc::Sender<UiCmd>, reqs: Vec<IpcRequest>) {
+    if reqs.is_empty() {
+        return;
+    }
+    let owner_hwnd = folder_picker::current_owner_hwnd();
+    a.set_applying(tx.send(UiCmd::Ipc { reqs, owner_hwnd }).is_ok());
 }
 
 fn clear_status(a: &AppWindow) {
@@ -510,9 +523,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         !args.sandbox && initial_pipe == DEFAULT_PIPE_NAME && args.dump_snapshot.is_none();
 
     let _instance_guard = if manage_service {
-        // The elevated relaunch waits for its unelevated parent to exit and release the lock.
-        let wait = if args.no_auto_elevate { Duration::from_secs(15) } else { Duration::ZERO };
-        match instance::acquire_instance(instance::UI_MUTEX, wait) {
+        match instance::acquire_instance(instance::UI_MUTEX, Duration::ZERO) {
             Ok(instance::InstanceLock::Acquired(g)) => Some(g),
             Ok(instance::InstanceLock::AlreadyRunning) => {
                 raise_existing_instance();
@@ -531,18 +542,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let is_elevated = elevation::is_elevated();
-    let allow_auto_elevate = !args.sandbox && !args.no_auto_elevate && args.dump_snapshot.is_none();
-    let mut auto_elevate_done = !allow_auto_elevate || is_elevated;
-    if !auto_elevate_done && elevation::production_service_is_running(&initial_pipe) {
-        auto_elevate_done = true;
-        match elevation::relaunch_as_admin(0) {
-            elevation::ElevateOutcome::Launched => return Ok(()),
-            elevation::ElevateOutcome::Cancelled => {}
-            elevation::ElevateOutcome::Failed(e) => {
-                eprintln!("[openwincache-ui] Pre-launch UAC elevation failed: {e}");
-            }
-        }
-    }
 
     let prefs_path = prefs::default_path();
     let ui_prefs = prefs::load(&prefs_path);
@@ -569,8 +568,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let last_policy = Arc::new(Mutex::new(None::<(WorkloadProfile, EnginePolicy)>));
     let wizard_initialized = Arc::new(Mutex::new(false));
     let picker_open = Arc::new(AtomicBool::new(false));
-    let elevating = Arc::new(AtomicBool::new(false));
-    let auto_elevate_attempted = Arc::new(AtomicBool::new(auto_elevate_done));
     let ui_closing = Arc::new(AtomicBool::new(false));
     let is_connected_bg = Arc::new(AtomicBool::new(false));
     let service_retry = Arc::new(AtomicBool::new(false));
@@ -764,8 +761,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let pipe_bg = active_pipe.clone();
         let sb_bg = managed_sandbox.clone();
-        let disks_bg = cached_disks.clone();
-        let cfg_bg = last_setup_cfg.clone();
         let weak_act = weak.clone();
         let tel_nudge = telemetry_nudge.clone();
         let st_nudge = storage_nudge.clone();
@@ -787,49 +782,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tel_nudge.notify();
                         st_nudge.notify();
                     }
-                    UiCmd::Ipc(req) => {
-                        let is_setup = matches!(req, IpcRequest::ApplySetup(_));
-                        let is_policy =
-                            matches!(req, IpcRequest::SetPolicy(_) | IpcRequest::SetProfile(_));
-                        let silent_on_ok = matches!(
-                            req,
-                            IpcRequest::TriggerPrewarm { .. } | IpcRequest::CancelPrewarm
-                        );
-                        let touches_storage = matches!(
-                            req,
-                            IpcRequest::ApplySetup(_)
-                                | IpcRequest::DeactivateSetup
-                                | IpcRequest::DeactivateWithCleanup { .. }
-                                | IpcRequest::ResizeCache { .. }
-                        );
+                    UiCmd::Ipc { reqs, owner_hwnd } => {
+                        let touches_storage = reqs.iter().any(|r| {
+                            matches!(
+                                r,
+                                IpcRequest::ApplySetup(_)
+                                    | IpcRequest::DeactivateWithCleanup { .. }
+                                    | IpcRequest::ResizeCache { .. }
+                            )
+                        });
                         let pipe_now = pipe_bg.lock().clone();
-                        let allowed =
-                            errors::cached_drive_letters(&disks_bg.lock(), cfg_bg.lock().as_ref());
-                        let (ok, message) = match pipe::request(&pipe_now, &req, req.reply_timeout()) {
-                            Ok(IpcResponse::Ok(s)) => (true, errors::translate_ipc_ok(&req, &s)),
-                            Ok(IpcResponse::Error { code, message }) => {
-                                eprintln!("[openwincache-ui] IPC error [{code}]: {message}");
-                                (false, errors::translate_ipc_error(&code, &message, &allowed))
-                            }
-                            Ok(_) => (true, "Done.".into()),
-                            Err(e) => {
-                                eprintln!("[openwincache-ui] IPC transport error: {e}");
-                                (false, errors::translate_transport_error(&e))
-                            }
+                        let say = |text: &'static str| {
+                            let w = weak_act.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(a) = w.upgrade() {
+                                    set_status(&a, "info", text);
+                                }
+                            });
                         };
+                        let outcome = elevation::apply(
+                            &pipe_now,
+                            &reqs,
+                            owner_hwnd,
+                            || say(t("Waiting for your approval in the Windows prompt…")),
+                            || say(t("Applying changes…")),
+                        );
                         let w = weak_act.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(a) = w.upgrade() {
-                                apply_poll(
-                                    &a,
-                                    PollMsg::ActionResult {
-                                        is_setup,
-                                        is_policy,
-                                        silent_on_ok,
-                                        ok,
-                                        message,
-                                    },
-                                );
+                                apply_poll(&a, PollMsg::ActionResult { reqs, outcome });
                             }
                         });
                         tel_nudge.notify();
@@ -1047,7 +1028,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 a.set_wizard_busy(true);
                 a.set_wizard_error("".into());
-                let _ = tx.send(UiCmd::Ipc(IpcRequest::ApplySetup(cfg)));
+                send_changes(&a, &tx, vec![IpcRequest::ApplySetup(cfg)]);
             }
         });
     }
@@ -1088,10 +1069,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             *wiz_init.lock() = false;
             if let Some(a) = w.upgrade() {
                 set_status(&a, "info", t("Flushing pending writes and stopping caching…"));
+                send_changes(&a, &tx, vec![IpcRequest::DeactivateWithCleanup { delete_cache_file }]);
             }
-            let _ = tx.send(UiCmd::Ipc(IpcRequest::DeactivateWithCleanup {
-                delete_cache_file,
-            }));
         });
     }
     {
@@ -1100,8 +1079,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.on_flush_dirty(move || {
             if let Some(a) = w.upgrade() {
                 set_status(&a, "info", t("Flushing pending writes to the hard drive…"));
+                send_changes(&a, &tx, vec![IpcRequest::FlushDirty]);
             }
-            let _ = tx.send(UiCmd::Ipc(IpcRequest::FlushDirty));
         });
     }
     {
@@ -1110,74 +1089,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.on_reset_cache(move || {
             if let Some(a) = w.upgrade() {
                 set_status(&a, "info", t("Clearing cache…"));
+                send_changes(&a, &tx, vec![IpcRequest::ResetCache]);
             }
-            let _ = tx.send(UiCmd::Ipc(IpcRequest::ResetCache));
         });
     }
+    // Settings below are only collected here; "Apply" sends them all at once, so the user
+    // approves at most one Windows prompt.
     {
-        let tx = cmd_tx.clone();
         let w = app.as_weak();
+        let lp = last_policy.clone();
         app.on_select_profile(move |p| {
+            let Some(a) = w.upgrade() else { return };
             let prof = match p.as_str() {
                 "Gaming" => WorkloadProfile::GamingAndApps,
                 "Media" => WorkloadProfile::MediaAndVideo,
                 _ => WorkloadProfile::Balanced,
             };
-            if let Some(a) = w.upgrade() {
-                a.set_policy_dirty(false);
-            }
-            let _ = tx.send(UiCmd::Ipc(IpcRequest::SetProfile(prof)));
-        });
-    }
-    {
-        let tx = cmd_tx.clone();
-        let weak_pol = app.as_weak();
-        let lp = last_policy.clone();
-        app.on_apply_policy(move || {
-            if let Some(a) = weak_pol.upgrade() {
-                let mut pol = lp
-                    .lock()
-                    .as_ref()
-                    .map(|(_, p)| p.clone())
-                    .unwrap_or_default();
-                pol.sequential_bypass = a.get_seq_bypass();
-                pol.sequential_threshold_kb = a.get_seq_threshold_kb().max(64) as u32;
-                pol.decay_interval_gb = a.get_decay_gb().max(1) as u64;
-                pol.readahead_blocks = a.get_readahead_blocks().max(0) as u32;
-                pol.probation_ratio_pct = a.get_probation_pct().clamp(1, 90) as u8;
-                pol.write_to_read_promotion = a.get_write_to_read();
-                pol.defer_write_secs = a
-                    .get_defer_write_secs()
-                    .clamp(0, openwincache_protocol::MAX_DEFER_WRITE_SECS as i32)
-                    as u32;
-                let _ = tx.send(UiCmd::Ipc(IpcRequest::SetPolicy(pol)));
-            }
-        });
-    }
-    {
-        let weak_disc = app.as_weak();
-        let lp = last_policy.clone();
-        app.on_discard_policy(move || {
-            if let Some(a) = weak_disc.upgrade() {
-                if let Some((profile, pol)) = lp.lock().clone() {
-                    sync_policy_to_ui(&a, profile, &pol);
+            a.set_policy_dirty(false);
+            match lp.lock().as_ref() {
+                Some((active, pol)) if *active == prof => {
+                    a.set_pending_profile("".into());
+                    show_policy(&a, pol);
                 }
-                a.set_policy_dirty(false);
+                _ => {
+                    a.set_pending_profile(format!("{prof:?}").into());
+                    show_policy(&a, &EnginePolicy::for_profile(prof));
+                }
+            }
+        });
+    }
+    {
+        let w = app.as_weak();
+        app.on_policy_edited(move || {
+            if let Some(a) = w.upgrade() {
+                refresh_policy_dirty(&a);
+            }
+        });
+    }
+    {
+        let w = app.as_weak();
+        app.on_set_cache_mode(move |wb| {
+            if let Some(a) = w.upgrade() {
+                a.set_pending_mode(if wb == a.get_is_write_back() { -1 } else { wb as i32 });
             }
         });
     }
     {
         let tx = cmd_tx.clone();
-        app.on_set_cache_mode(move |wb| {
-            let _ = tx.send(UiCmd::Ipc(IpcRequest::SetCacheMode(if wb {
-                CacheMode::WriteBack
-            } else {
-                CacheMode::WriteThrough
-            })));
+        let w = app.as_weak();
+        app.on_apply_pending(move || {
+            if let Some(a) = w.upgrade() {
+                set_status(&a, "info", t("Applying changes…"));
+                send_changes(&a, &tx, pending_requests(&a));
+            }
         });
     }
     {
-        let tx = cmd_tx.clone();
+        let w = app.as_weak();
+        app.on_discard_pending(move || {
+            if let Some(a) = w.upgrade() {
+                discard_pending(&a);
+            }
+        });
+    }
+    {
         let w = app.as_weak();
         let disks = cached_disks.clone();
         let last_cfg = last_setup_cfg.clone();
@@ -1214,15 +1189,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => CacheRuleKind::ExcludeFolder(val),
             };
             if let Some(a) = w.upgrade() {
-                a.set_rule_input_text("".into());
+                let added = RULES.with_borrow_mut(|(pending, current)| pending.stage_add(rk, current));
+                if added {
+                    a.set_rule_input_text("".into());
+                    show_rules(&a);
+                } else {
+                    set_status(&a, "caution", t("That rule already exists."));
+                }
             }
-            let _ = tx.send(UiCmd::Ipc(IpcRequest::AddRule(rk)));
         });
     }
     {
-        let tx = cmd_tx.clone();
+        let w = app.as_weak();
         app.on_remove_rule(move |id| {
-            let _ = tx.send(UiCmd::Ipc(IpcRequest::RemoveRule(id as u64)));
+            if let Some(a) = w.upgrade() {
+                RULES.with_borrow_mut(|(pending, current)| pending.toggle(id, current));
+                show_rules(&a);
+            }
         });
     }
     {
@@ -1243,8 +1226,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if a.get_status_severity() == "critical" {
                             clear_status(&a);
                         }
+                        send_changes(&a, &tx, vec![IpcRequest::TriggerPrewarm { folder: valid }]);
                     }
-                    let _ = tx.send(UiCmd::Ipc(IpcRequest::TriggerPrewarm { folder: valid }));
                 }
                 Err(msg) => {
                     if let Some(a) = w.upgrade() {
@@ -1382,17 +1365,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &[("gb", &gb.max(1).to_string())],
                     ),
                 );
+                let new_size_bytes = gb.max(1) as u64 * GB_BYTES;
+                send_changes(&a, &tx, vec![IpcRequest::ResizeCache { new_size_bytes }]);
             }
-            let _ = tx.send(UiCmd::Ipc(IpcRequest::ResizeCache {
-                new_size_bytes: gb.max(1) as u64 * GB_BYTES,
-            }));
-        });
-    }
-    {
-        let w = app.as_weak();
-        let elev = elevating.clone();
-        app.on_restart_as_admin(move || {
-            spawn_relaunch_as_admin(w.clone(), elev.clone());
         });
     }
     wire_updater_callbacks(
@@ -1412,8 +1387,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_policy,
             wizard_initialized,
             is_elevated,
-            elevating,
-            auto_elevate_attempted,
         });
     });
 
@@ -1500,46 +1473,29 @@ struct UiSharedState {
     last_policy: Arc<Mutex<Option<(WorkloadProfile, EnginePolicy)>>>,
     wizard_initialized: Arc<Mutex<bool>>,
     is_elevated: bool,
-    elevating: Arc<AtomicBool>,
-    auto_elevate_attempted: Arc<AtomicBool>,
 }
 
-fn spawn_relaunch_as_admin(weak: slint::Weak<AppWindow>, elevating: Arc<AtomicBool>) {
-    if elevating.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+/// Asks for administrator rights to start the service (old installs only).
+fn spawn_elevated_service_start(weak: slint::Weak<AppWindow>) {
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if ASKING.swap(true, Ordering::SeqCst) {
         return;
     }
-    if let Some(a) = weak.upgrade() {
-        a.set_elevating(true);
-    }
     let owner_hwnd = folder_picker::current_owner_hwnd();
-    let elev_bg = elevating.clone();
-    let weak_bg = weak.clone();
-    let spawn_res = std::thread::Builder::new().name("owc-elevate".into()).spawn(move || {
-        let outcome = elevation::relaunch_as_admin(owner_hwnd);
-        elev_bg.store(false, Ordering::SeqCst);
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(a) = weak_bg.upgrade() {
-                a.set_elevating(false);
-                match outcome {
-                    elevation::ElevateOutcome::Launched => {
-                        let _ = slint::quit_event_loop();
-                    }
-                    elevation::ElevateOutcome::Cancelled => {}
-                    elevation::ElevateOutcome::Failed(e) => {
-                        eprintln!("[openwincache-ui] UAC elevation failed: {e}");
-                        set_status(&a, "critical", errors::friendly_elevation_error());
-                    }
+    let spawned = std::thread::Builder::new().name("owc-elevate".into()).spawn(move || {
+        let res = elevation::start_service(owner_hwnd);
+        ASKING.store(false, Ordering::SeqCst);
+        if let Err(e) = res {
+            eprintln!("[openwincache-ui] Could not start the service as administrator: {e}");
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(a) = weak.upgrade() {
+                    set_status(&a, "critical", errors::friendly_elevation_error());
                 }
-            }
-        });
-    });
-    if let Err(e) = spawn_res {
-        elevating.store(false, Ordering::SeqCst);
-        eprintln!("[openwincache-ui] Failed to spawn elevation thread: {e}");
-        if let Some(a) = weak.upgrade() {
-            a.set_elevating(false);
-            set_status(&a, "critical", errors::friendly_elevation_error());
+            });
         }
+    });
+    if spawned.is_err() {
+        ASKING.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1616,8 +1572,8 @@ fn spawn_folder_picker<F>(
     }
 }
 
-fn sync_policy_to_ui(a: &AppWindow, profile: WorkloadProfile, pol: &EnginePolicy) {
-    a.set_active_profile(format!("{profile:?}").into());
+/// Shows `pol` in the fine-tuning controls.
+fn show_policy(a: &AppWindow, pol: &EnginePolicy) {
     a.set_seq_bypass(pol.sequential_bypass);
     a.set_seq_threshold_kb(pol.sequential_threshold_kb as i32);
     a.set_readahead_blocks(pol.readahead_blocks as i32);
@@ -1627,7 +1583,232 @@ fn sync_policy_to_ui(a: &AppWindow, profile: WorkloadProfile, pol: &EnginePolicy
     a.set_decay_gb(pol.decay_interval_gb as i32);
 }
 
+/// `base` with the fine-tuning controls applied.
+fn policy_from_ui(a: &AppWindow, base: EnginePolicy) -> EnginePolicy {
+    EnginePolicy {
+        sequential_bypass: a.get_seq_bypass(),
+        sequential_threshold_kb: a.get_seq_threshold_kb().max(64) as u32,
+        decay_interval_gb: a.get_decay_gb().max(1) as u64,
+        readahead_blocks: a.get_readahead_blocks().max(0) as u32,
+        probation_ratio_pct: a.get_probation_pct().clamp(1, 90) as u8,
+        write_to_read_promotion: a.get_write_to_read(),
+        defer_write_secs: a
+            .get_defer_write_secs()
+            .clamp(0, openwincache_protocol::MAX_DEFER_WRITE_SECS as i32) as u32,
+        ..base
+    }
+}
+
+/// The policy the service last reported.
+fn active_policy() -> Option<EnginePolicy> {
+    UI_SHARED.with_borrow(|s| s.as_ref().and_then(|s| s.last_policy.lock().clone())).map(|(_, p)| p)
+}
+
+fn set_active_policy(profile: WorkloadProfile, pol: EnginePolicy) {
+    UI_SHARED.with_borrow(|s| {
+        if let Some(s) = s {
+            *s.last_policy.lock() = Some((profile, pol));
+        }
+    });
+}
+
+/// Compares the fine-tuning controls with the saved settings, so a change the user made and then
+/// undid by hand is no longer pending.
+fn refresh_policy_dirty(a: &AppWindow) {
+    let picked = pending_profile(a);
+    let shown = policy_from_ui(a, EnginePolicy::default());
+    let (still_picked, dirty) = pending::compare_tuning(&shown, picked, active_policy().as_ref());
+    if picked != still_picked {
+        a.set_pending_profile("".into());
+    }
+    a.set_policy_dirty(dirty);
+}
+
+fn pending_profile(a: &AppWindow) -> Option<WorkloadProfile> {
+    let name = a.get_pending_profile();
+    [WorkloadProfile::Balanced, WorkloadProfile::GamingAndApps, WorkloadProfile::MediaAndVideo]
+        .into_iter()
+        .find(|p| name == format!("{p:?}"))
+}
+
+/// Fine-tuning the user has not applied yet.
+fn pending_policy(a: &AppWindow) -> Option<EnginePolicy> {
+    a.get_policy_dirty().then(|| {
+        let base = pending_profile(a).map(EnginePolicy::for_profile).or_else(active_policy);
+        policy_from_ui(a, base.unwrap_or_default())
+    })
+}
+
+fn pending_mode(a: &AppWindow) -> Option<CacheMode> {
+    match a.get_pending_mode() {
+        0 => Some(CacheMode::WriteThrough),
+        1 => Some(CacheMode::WriteBack),
+        _ => None,
+    }
+}
+
+fn pending_requests(a: &AppWindow) -> Vec<IpcRequest> {
+    RULES.with_borrow(|(rules, _)| {
+        pending::requests(pending_profile(a), pending_policy(a), pending_mode(a), rules)
+    })
+}
+
+fn discard_pending(a: &AppWindow) {
+    a.set_policy_dirty(false);
+    a.set_pending_profile("".into());
+    a.set_pending_mode(-1);
+    if let Some(pol) = active_policy() {
+        show_policy(a, &pol);
+    }
+    RULES.with_borrow_mut(|(pending, _)| pending.clear());
+    show_rules(a);
+}
+
+/// Forgets a change the service confirmed, unless the user has changed it again since.
+fn mark_applied(a: &AppWindow, req: &IpcRequest) {
+    match req {
+        IpcRequest::SetProfile(p) if pending_profile(a) == Some(*p) => {
+            if !a.get_policy_dirty() {
+                a.set_pending_profile("".into());
+            }
+            a.set_active_profile(format!("{p:?}").into());
+            set_active_policy(*p, EnginePolicy::for_profile(*p));
+            if a.get_policy_dirty() {
+                refresh_policy_dirty(a);
+            }
+        }
+        IpcRequest::SetPolicy(p) if pending_policy(a).as_ref() == Some(p) => {
+            a.set_policy_dirty(false);
+            a.set_pending_profile("".into());
+            a.set_active_profile(format!("{:?}", p.detect_profile()).into());
+            set_active_policy(p.detect_profile(), p.clone());
+        }
+        IpcRequest::SetCacheMode(m) if pending_mode(a) == Some(*m) => {
+            a.set_pending_mode(-1);
+            a.set_is_write_back(*m == CacheMode::WriteBack);
+        }
+        IpcRequest::AddRule(_) | IpcRequest::RemoveRule(_) => {
+            RULES.with_borrow_mut(|(pending, _)| pending.applied(req));
+        }
+        // The rules and settings the changes were based on are gone.
+        IpcRequest::ApplySetup(_) | IpcRequest::DeactivateWithCleanup { .. } => discard_pending(a),
+        _ => {}
+    }
+}
+
+/// Rebuilds the rules list from the service's rules plus the changes not applied yet.
+fn show_rules(a: &AppWindow) {
+    let (rows, changes) =
+        RULES.with_borrow(|(pending, current)| (pending.rows(current), pending.len()));
+    let rows: Vec<RuleRow> = rows
+        .into_iter()
+        .map(|r| {
+            let (kind, target) = match r.kind {
+                CacheRuleKind::ExcludeExtension(e) => ("Exclude Ext", e),
+                CacheRuleKind::ExcludeFolder(p) => ("Exclude Dir", p),
+                CacheRuleKind::PinFolder(p) => ("Pin Dir", p),
+            };
+            RuleRow {
+                id: r.id,
+                kind: kind.into(),
+                target: target.into(),
+                enabled: r.enabled,
+                pending: match r.state {
+                    pending::RowState::Active => "",
+                    pending::RowState::Added => "add",
+                    pending::RowState::Removed => "remove",
+                }
+                .into(),
+            }
+        })
+        .collect();
+    a.set_rules(ModelRc::from(Rc::new(VecModel::from(rows))));
+    a.set_pending_rules(changes as i32);
+}
+
+/// Shows what happened to `reqs`. Changes that were not applied stay pending.
+fn show_action_result(a: &AppWindow, reqs: &[IpcRequest], outcome: elevation::Outcome) {
+    use elevation::{Outcome, Reply};
+    a.set_applying(false);
+    let (severity, message) = match outcome {
+        Outcome::Declined => (
+            "caution",
+            t("Changes not applied. Administrator permission wasn't given.").to_string(),
+        ),
+        Outcome::Unavailable(e) => {
+            eprintln!("[openwincache-ui] Elevated helper unavailable: {e}");
+            ("critical", errors::friendly_elevation_error())
+        }
+        Outcome::Unknown(e) => {
+            eprintln!("[openwincache-ui] Elevated helper result unknown: {e}");
+            let m = t("Some changes may not have been applied. Check your settings and try again.");
+            ("critical", m.to_string())
+        }
+        Outcome::Replies(replies) => {
+            let allowed = UI_SHARED.with_borrow(|s| {
+                s.as_ref().map_or_else(Vec::new, |s| {
+                    errors::cached_drive_letters(&s.cached_disks.lock(), s.last_setup_cfg.lock().as_ref())
+                })
+            });
+            let mut applied = Vec::new();
+            let mut first_error = None;
+            for (req, reply) in reqs.iter().zip(replies) {
+                let error = match reply {
+                    Reply::Service(IpcResponse::Error { code, message }) => {
+                        eprintln!("[openwincache-ui] IPC error [{code}]: {message}");
+                        errors::translate_ipc_error(&code, &message, &allowed)
+                    }
+                    Reply::Service(r) => {
+                        mark_applied(a, req);
+                        let raw = if let IpcResponse::Ok(s) = r { s } else { String::new() };
+                        applied.push(errors::translate_ipc_ok(req, &raw));
+                        continue;
+                    }
+                    Reply::Transport(kind, e) => {
+                        eprintln!("[openwincache-ui] IPC transport error: {e}");
+                        errors::translate_transport_error(&std::io::Error::new(kind, e))
+                    }
+                };
+                first_error.get_or_insert(error);
+            }
+            show_rules(a);
+            match (first_error, &applied[..]) {
+                (Some(e), _) if reqs.len() == 1 => ("critical", e),
+                (Some(e), _) => {
+                    let (done, total) = (applied.len().to_string(), reqs.len().to_string());
+                    let args = [("done", done.as_str()), ("total", &total), ("error", &e)];
+                    ("critical", tf("{done} of {total} changes applied. {error}", &args))
+                }
+                (None, [one]) => ("success", one.clone()),
+                (None, all) => {
+                    ("success", tf("{count} changes applied.", &[("count", &all.len().to_string())]))
+                }
+            }
+        }
+    };
+    let ok = severity == "success";
+    if matches!(reqs, [IpcRequest::ApplySetup(_)]) {
+        a.set_wizard_busy(false);
+        a.set_wizard_error(if ok { "".into() } else { message.as_str().into() });
+        if ok {
+            a.set_show_wizard(false);
+            a.set_wizard_can_cancel(false);
+        }
+    }
+    if ok && matches!(reqs, [IpcRequest::TriggerPrewarm { .. }]) {
+        // Progress is shown live on the page.
+        if a.get_status_severity() == "info" {
+            clear_status(a);
+        }
+    } else {
+        set_status(a, severity, message);
+    }
+}
+
 thread_local! {
+    /// Rule changes not applied yet, and the rules the service last reported. UI thread only.
+    static RULES: std::cell::RefCell<(pending::PendingRules, Vec<CacheRule>)> =
+        std::cell::RefCell::default();
     static UI_SHARED: std::cell::RefCell<Option<UiSharedState>> = const { std::cell::RefCell::new(None) };
     static SPEEDUP_SMOOTHER: std::cell::RefCell<SpeedupSmoother> = std::cell::RefCell::new(SpeedupSmoother::new());
 }
@@ -2196,11 +2377,8 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
             a.set_connected(false);
             a.set_mode_badge("Disconnected".into());
             set_status(a, "critical", message);
-            let elev = UI_SHARED.with(|cell| {
-                cell.borrow().as_ref().filter(|s| !s.is_elevated).map(|s| s.elevating.clone())
-            });
-            if let Some(elev) = elev {
-                spawn_relaunch_as_admin(a.as_weak(), elev);
+            if UI_SHARED.with_borrow(|s| s.as_ref().is_some_and(|s| !s.is_elevated)) {
+                spawn_elevated_service_start(a.as_weak());
             }
         }
         PollMsg::SandboxLaunchDone { ok, message } => {
@@ -2223,24 +2401,7 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 }
             }
         }
-        PollMsg::ActionResult { is_setup, is_policy, silent_on_ok, ok, message } => {
-            if is_setup {
-                a.set_wizard_busy(false);
-                if ok {
-                    a.set_wizard_error("".into());
-                    a.set_show_wizard(false);
-                    a.set_wizard_can_cancel(false);
-                } else {
-                    a.set_wizard_error(message.clone().into());
-                }
-            }
-            if is_policy && ok {
-                a.set_policy_dirty(false);
-            }
-            if !ok || !silent_on_ok {
-                set_status(a, if ok { "success" } else { "critical" }, message);
-            }
-        }
+        PollMsg::ActionResult { reqs, outcome } => show_action_result(a, &reqs, outcome),
         PollMsg::StorageSnapshot { disks, volumes, partitions } => {
             let (cur_disks, cur_cfg) = UI_SHARED.with(|cell| {
                 if let Some(ref shared) = *cell.borrow() {
@@ -2386,7 +2547,7 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                 .into(),
             );
 
-            let (cur_disks, cur_volumes, trigger_auto_elevate, new_setup_err) = UI_SHARED.with(|cell| {
+            let (cur_disks, cur_volumes, new_setup_err) = UI_SHARED.with(|cell| {
                 if let Some(ref shared) = *cell.borrow() {
                     *shared.last_setup_cfg.lock() = setup.config.clone();
 
@@ -2415,23 +2576,11 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
                     } else {
                         None
                     };
-                    let elev_arc = if setup.service_mode == ServiceMode::Production
-                        && !shared.is_elevated
-                        && !shared.auto_elevate_attempted.swap(true, Ordering::SeqCst)
-                    {
-                        Some(shared.elevating.clone())
-                    } else {
-                        None
-                    };
-                    (d_snap, v_snap, elev_arc, err_changed)
+                    (d_snap, v_snap, err_changed)
                 } else {
-                    (Vec::new(), Vec::new(), None, None)
+                    (Vec::new(), Vec::new(), None)
                 }
             });
-
-            if let Some(elev_arc) = trigger_auto_elevate {
-                spawn_relaunch_as_admin(a.as_weak(), elev_arc);
-            }
 
             let allowed_drives = errors::cached_drive_letters(&cur_disks, setup.config.as_ref());
             a.set_cached_drive_hint(errors::format_drive_list(&allowed_drives).into());
@@ -2518,6 +2667,9 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
 
             if let Some(t) = telemetry {
                 a.set_is_write_back(t.cache_mode == CacheMode::WriteBack);
+                if pending_mode(a) == Some(t.cache_mode) {
+                    a.set_pending_mode(-1);
+                }
                 a.set_cache_mode_label(
                     match t.cache_mode {
                         CacheMode::WriteThrough => crate::i18n::t("Write-Through"),
@@ -2615,33 +2767,24 @@ fn apply_poll(a: &AppWindow, msg: PollMsg) {
             }
 
             if let Some((profile, pol)) = policy {
-                UI_SHARED.with(|cell| {
-                    if let Some(ref shared) = *cell.borrow() {
-                        *shared.last_policy.lock() = Some((profile, pol.clone()));
-                    }
-                });
-                if !a.get_policy_dirty() {
-                    sync_policy_to_ui(a, profile, &pol);
+                set_active_policy(profile, pol.clone());
+                a.set_active_profile(format!("{profile:?}").into());
+                if a.get_policy_dirty() {
+                    refresh_policy_dirty(a);
+                }
+                if pending_profile(a) == Some(profile) && !a.get_policy_dirty() {
+                    a.set_pending_profile("".into());
+                }
+                if !a.get_policy_dirty() && a.get_pending_profile().is_empty() {
+                    show_policy(a, &pol);
                 }
             }
 
-            let rule_rows: Vec<RuleRow> = rules
-                .into_iter()
-                .map(|r| {
-                    let (kind, target) = match r.kind {
-                        CacheRuleKind::ExcludeExtension(e) => ("Exclude Ext", e),
-                        CacheRuleKind::ExcludeFolder(p) => ("Exclude Dir", p),
-                        CacheRuleKind::PinFolder(p) => ("Pin Dir", p),
-                    };
-                    RuleRow {
-                        id: r.id as i32,
-                        kind: SharedString::from(kind),
-                        target: SharedString::from(target),
-                        enabled: r.enabled,
-                    }
-                })
-                .collect();
-            a.set_rules(ModelRc::from(Rc::new(VecModel::from(rule_rows))));
+            RULES.with_borrow_mut(|(pending, current)| {
+                pending.sync(&rules);
+                *current = rules;
+            });
+            show_rules(a);
         }
     }
 }

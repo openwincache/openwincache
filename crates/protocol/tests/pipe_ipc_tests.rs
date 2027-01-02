@@ -70,8 +70,11 @@ fn admin_enforcement_rejects_unelevated_mutations() {
     // Read-only always works.
     let r = request(&name, &IpcRequest::GetStatus, Duration::from_secs(5)).unwrap();
     assert_eq!(r, IpcResponse::Ok("did it".into()));
-    // Mutating: result depends on whether this test process is elevated.
+    // Saving pending writes is open to every local user.
     let r = request(&name, &IpcRequest::FlushDirty, Duration::from_secs(5)).unwrap();
+    assert_eq!(r, IpcResponse::Ok("did it".into()));
+    // Mutating: result depends on whether this test process is elevated.
+    let r = request(&name, &IpcRequest::ResetCache, Duration::from_secs(5)).unwrap();
     match r {
         IpcResponse::Ok(_) => {}
         IpcResponse::Error { code, .. } => assert_eq!(code, "access_denied"),

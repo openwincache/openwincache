@@ -5,7 +5,7 @@
 //! - an "exit" event the tray sets so the UI closes before the service is stopped (otherwise
 //!   the UI would notice the stopped service and start it again).
 //!
-//! The UI is usually elevated while the tray is not, so objects are created with an explicit
+//! The UI may be started as administrator while the tray is not, so objects are created with an explicit
 //! DACL granting the interactive user access plus a *low* mandatory integrity label; otherwise a
 //! medium-integrity tray could not signal objects created by a high-integrity UI (no-write-up).
 
@@ -104,7 +104,7 @@ pub enum InstanceLock {
 }
 
 /// Creates/opens the named mutex `name` and tries to own it, waiting up to `wait` for a previous
-/// owner to exit (used by the elevated UI relaunch, whose unelevated parent is still exiting).
+/// owner to exit.
 pub fn acquire_instance(name: &str, wait: Duration) -> io::Result<InstanceLock> {
     let wname = wide(name);
     // Open an existing mutex with only the rights we need. CreateMutexW would request full

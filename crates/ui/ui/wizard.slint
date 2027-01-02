@@ -1,8 +1,9 @@
 import { Button, LineEdit, ScrollView, Slider, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
+    AdminButton,
     AppLogo, Card, CapacityBar, DiskRow, Divider, HyperlinkButton, Icon, InfoBar, LanguagePicker, LineSlot,
-    OptionCard, PartitionRow, SectionHeader, SettingsCard, StorageFlow, Tag, VolumeRow
+    OptionCard, PageColumn, PageFooter, PartitionRow, SectionHeader, SettingsCard, StorageFlow, Tag, VolumeRow
 } from "types.slint";
 import { Fmt, Page } from "dashboard.slint";
 
@@ -215,7 +216,6 @@ export component SetupWizard inherits Rectangle {
     in property <bool> wizard-busy: false;
     in property <bool> folder-picker-open: false;
     in property <bool> needs-admin: false;
-    in property <bool> elevating: false;
     // Display language picker: 0 = automatic, 1 = English, 2 = pt-BR.
     in-out property <int> language-index: 0;
 
@@ -230,7 +230,6 @@ export component SetupWizard inherits Rectangle {
     callback browse-cache-folder();
     callback apply-setup();
     callback cancel-wizard();
-    callback restart-as-admin();
     callback set-language(int);
 
     property <bool> step1-valid: root.cache-method == 0
@@ -367,12 +366,10 @@ export component SetupWizard inherits Rectangle {
         VerticalLayout {
             horizontal-stretch: 1;
 
-            VerticalLayout {
-                padding-left: Theme.page-padding;
-                padding-right: Theme.page-padding;
+            PageColumn {
                 padding-top: 28px;
                 padding-bottom: 20px;
-                spacing: 4px;
+                gap: 4px;
                 Text {
                     text: @tr("Step ") + (root.wizard-step + 1) + @tr(" of 5");
                     font-size: Theme.type-caption;
@@ -391,30 +388,9 @@ export component SetupWizard inherits Rectangle {
                 }
             }
 
-            if root.needs-admin : HorizontalLayout {
-                padding-left: Theme.page-padding;
-                padding-right: Theme.page-padding;
+            if root.wizard-error != "" : PageColumn {
                 padding-bottom: 12px;
                 InfoBar {
-                    horizontal-stretch: 1;
-                    severity: "caution";
-                    title: @tr("Administrator permissions required");
-                    message: @tr("Setting up caching on a real drive requires administrator permissions. Restart as administrator before continuing.");
-                    Button {
-                        text: root.elevating ? @tr("Restarting…") : @tr("Restart as administrator");
-                        primary: true;
-                        enabled: !root.elevating;
-                        clicked => { root.restart-as-admin(); }
-                    }
-                }
-            }
-
-            if root.wizard-error != "" : HorizontalLayout {
-                padding-left: Theme.page-padding;
-                padding-right: Theme.page-padding;
-                padding-bottom: 12px;
-                InfoBar {
-                    horizontal-stretch: 1;
                     severity: "critical";
                     title: @tr("Couldn't turn on caching");
                     message: root.wizard-error;
@@ -802,47 +778,28 @@ export component SetupWizard inherits Rectangle {
             }
 
             // ── Footer command bar ────────────────────────────────────
-            Rectangle {
-                height: 1px;
-                background: Theme.divider;
-            }
-            Rectangle {
-                background: Theme.footer;
-                HorizontalLayout {
-                    padding-left: Theme.page-padding;
-                    padding-right: Theme.page-padding;
-                    padding-top: Theme.card-pad;
-                    padding-bottom: Theme.card-pad;
-                    spacing: Theme.inline-gap;
-
-                    Rectangle { horizontal-stretch: 1; }
-                    Button {
-                        min-width: 120px;
-                        text: @tr("Back");
-                        enabled: root.wizard-step > 0 && !root.wizard-busy;
-                        clicked => { root.wizard-step -= 1; }
-                    }
-                    if root.wizard-step < 4 : Button {
-                        min-width: 120px;
-                        text: @tr("Next");
-                        primary: true;
-                        enabled: root.can-advance && !root.wizard-busy;
-                        clicked => { root.wizard-step += 1; }
-                    }
-                    if root.wizard-step == 4 && !root.needs-admin : Button {
-                        min-width: 160px;
-                        text: root.wizard-busy ? @tr("Turning on…") : @tr("Turn on caching");
-                        primary: true;
-                        enabled: !root.wizard-busy;
-                        clicked => { root.apply-setup(); }
-                    }
-                    if root.wizard-step == 4 && root.needs-admin : Button {
-                        min-width: 200px;
-                        text: root.elevating ? @tr("Restarting…") : @tr("Restart as administrator");
-                        primary: true;
-                        enabled: !root.elevating;
-                        clicked => { root.restart-as-admin(); }
-                    }
+            PageFooter {
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    min-width: 120px;
+                    text: @tr("Back");
+                    enabled: root.wizard-step > 0 && !root.wizard-busy;
+                    clicked => { root.wizard-step -= 1; }
+                }
+                if root.wizard-step < 4 : Button {
+                    min-width: 120px;
+                    text: @tr("Next");
+                    primary: true;
+                    enabled: root.can-advance && !root.wizard-busy;
+                    clicked => { root.wizard-step += 1; }
+                }
+                if root.wizard-step == 4 : AdminButton {
+                    min-width: 160px;
+                    needs-admin: root.needs-admin;
+                    text: root.wizard-busy ? @tr("Turning on…") : @tr("Turn on caching");
+                    primary: true;
+                    enabled: !root.wizard-busy;
+                    clicked => { root.apply-setup(); }
                 }
             }
         }

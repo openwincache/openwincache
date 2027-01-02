@@ -1,4 +1,4 @@
-import { ComboBox } from "std-widgets.slint";
+import { Button, ComboBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 // Display-language dropdown shared by Settings → Preferences and the setup wizard.
@@ -24,6 +24,8 @@ export struct RuleRow {
     kind: string,
     target: string,
     enabled: bool,
+    // Not applied yet: "add" | "remove". Empty for rules in effect.
+    pending: string,
 }
 
 export struct DiskRow {
@@ -251,6 +253,89 @@ export component SubtleIconButton inherits Rectangle {
         y: (parent.height - self.height) / 2;
         source: root.icon;
         tint: root.enabled ? Theme.text-secondary : Theme.text-disabled;
+    }
+}
+
+// Button for an action that changes settings. Shows the shield when Windows will ask for
+// administrator approval.
+export component AdminButton inherits Button {
+    in property <bool> needs-admin: false;
+    property <image> no-icon;
+    icon: root.needs-admin ? @image-url("icons/shield.svg") : root.no-icon;
+    colorize-icon: true;
+}
+
+// The one column that everything on a page lines up with: same margins and same readable maximum
+// width. Use it for every row next to the navigation pane instead of setting page padding by hand.
+export component PageColumn inherits HorizontalLayout {
+    in property <length> gap: 0px;
+    vertical-stretch: 0;
+    padding-left: Theme.page-padding;
+    padding-right: Theme.page-padding;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        max-width: Theme.page-max-width;
+        alignment: start;
+        spacing: root.gap;
+        @children
+    }
+    Rectangle { horizontal-stretch: 0.0001; }
+}
+
+// Row of actions below the scrolling page. The line and the actions stay inside the page column: the
+// navigation pane has the same color as the page, so a full-width bar would look joined to it.
+export component PageFooter inherits PageColumn {
+    Divider { }
+    HorizontalLayout {
+        padding-top: Theme.card-pad;
+        padding-bottom: Theme.card-pad;
+        spacing: Theme.inline-gap;
+        @children
+    }
+}
+
+// Shown at the bottom of the window while there are changes that have not been applied.
+export component PendingBar inherits PageFooter {
+    in property <int> count;
+    in property <bool> needs-admin: false;
+    in property <bool> applying: false;
+    callback apply();
+    callback discard();
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: Theme.text-gap;
+        Text {
+            text: root.count == 1 ? @tr("1 change not applied yet") : @tr("{} changes not applied yet", root.count);
+            font-weight: 600;
+            color: Theme.text-primary;
+            overflow: elide;
+        }
+        if root.needs-admin : Text {
+            text: @tr("Windows will ask for administrator permission.");
+            font-size: Theme.type-caption;
+            color: Theme.text-secondary;
+            overflow: elide;
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        Button {
+            text: @tr("Discard");
+            enabled: !root.applying;
+            clicked => { root.discard(); }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        AdminButton {
+            text: root.applying ? @tr("Applying…") : @tr("Apply");
+            primary: true;
+            needs-admin: root.needs-admin;
+            enabled: !root.applying;
+            clicked => { root.apply(); }
+        }
     }
 }
 

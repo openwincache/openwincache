@@ -108,7 +108,8 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\openwincache-ui.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\openwincache-ui.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall runascurrentuser skipifsilent
+; As the signed-in user: the UI needs no administrator rights and asks for them per change.
+Filename: "{app}\openwincache-ui.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall runasoriginaluser skipifsilent
 
 [Code]
 const

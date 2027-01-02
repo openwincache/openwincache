@@ -40,6 +40,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
+pub mod result;
+
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 /// `start + d`, saturating far in the future instead of panicking on overflow.
