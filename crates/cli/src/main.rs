@@ -1,5 +1,7 @@
 //! `openwincache-cli`: control, testing, benchmarking, and crash-fuzz CLI for OpenWinCache.
 
+mod apply_elevated;
+
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use openwincache_engine::backend::virtual_dev::{
@@ -81,6 +83,9 @@ enum RuleSub {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Internal: applies changes the desktop UI asked the user to approve through UAC
+    #[command(name = openwincache_protocol::elevated::SUBCOMMAND, hide = true)]
+    ApplyElevated { nonce: String, requests: String },
     Status,
     Watch {
         #[arg(long, default_value_t = 500)]
@@ -343,6 +348,10 @@ fn main() -> Result<()> {
     let pipe = pipe_name(&cli);
 
     match cli.cmd {
+        // Ignores --pipe/--sandbox on purpose: it only ever talks to the installed service.
+        Cmd::ApplyElevated { nonce, requests } => {
+            std::process::exit(apply_elevated::run(&nonce, &requests) as i32)
+        }
         Cmd::Status => {
             if let IpcResponse::Telemetry(t) = send(&pipe, &IpcRequest::GetTelemetry)? {
                 print_telemetry(&t);

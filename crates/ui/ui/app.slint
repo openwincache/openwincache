@@ -1,7 +1,7 @@
 import { Button, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
-    AppLogo, DiskRow, FluentProgressBar, Icon, InfoBar, NavItem, PartitionRow, ReleaseNoteBlock,
+    AppLogo, DiskRow, FluentProgressBar, Icon, InfoBar, NavItem, PageColumn, PartitionRow, PendingBar, ReleaseNoteBlock,
     RuleRow, VolumeRow
 } from "types.slint";
 import { DisconnectedView, SetupWizard } from "wizard.slint";
@@ -34,7 +34,12 @@ export component AppWindow inherits Window {
     in-out property <bool> sandbox-launching: false;
     in-out property <bool> folder-picker-open: false;
     in-out property <bool> is-elevated: true;
-    in-out property <bool> elevating: false;
+    // A change is being sent to the service (or waits for the Windows permission prompt).
+    in-out property <bool> applying: false;
+    // Changes picked but not applied yet, besides `policy-dirty`.
+    in-out property <string> pending-profile: ""; // "" = none
+    in-out property <int> pending-mode: -1; // -1 = none | 0 = write-through | 1 = write-back
+    in-out property <int> pending-rules: 0;
     in-out property <string> rule-input-text: "";
     in-out property <string> prewarm-folder-path: "";
     in-out property <bool> prewarm-active: false;
@@ -155,8 +160,9 @@ export component AppWindow inherits Window {
     callback flush-dirty();
     callback reset-cache();
     callback select-profile(string);
-    callback apply-policy();
-    callback discard-policy();
+    callback policy-edited();
+    callback apply-pending();
+    callback discard-pending();
     callback set-cache-mode(bool);
     callback add-rule(string, string);
     callback remove-rule(int);
@@ -166,7 +172,6 @@ export component AppWindow inherits Window {
     callback browse-prewarm-folder(string);
     callback apply-resize-gb(int);
     callback set-language(int);
-    callback restart-as-admin();
 
     // Update & release-notes callbacks
     callback check-for-updates();
@@ -183,6 +188,10 @@ export component AppWindow inherits Window {
     callback open-repo-url();
 
     property <bool> needs-admin: root.connected && root.mode-badge == "PRODUCTION" && !root.is-elevated;
+    property <bool> selected-write-back: root.pending-mode >= 0 ? root.pending-mode == 1 : root.is-write-back;
+    property <int> pending-count: root.pending-rules
+        + (root.pending-mode >= 0 ? 1 : 0)
+        + (root.policy-dirty || root.pending-profile != "" ? 1 : 0);
     property <bool> update-available: root.update-phase == "available"
         || root.update-phase == "downloading"
         || root.update-phase == "verifying"
@@ -244,7 +253,6 @@ export component AppWindow inherits Window {
         wizard-busy: root.wizard-busy;
         folder-picker-open: root.folder-picker-open;
         needs-admin: root.needs-admin;
-        elevating: root.elevating;
         volumes: root.volumes;
         partitions: root.partitions;
         disks: root.disks;
@@ -256,7 +264,6 @@ export component AppWindow inherits Window {
         browse-cache-folder => { root.browse-cache-folder(); }
         apply-setup => { root.apply-setup(); }
         cancel-wizard => { root.cancel-wizard(); }
-        restart-as-admin => { root.restart-as-admin(); }
         set-language(i) => { root.set-language(i); }
     }
 
@@ -404,12 +411,9 @@ export component AppWindow inherits Window {
             horizontal-stretch: 1;
 
             // Page header
-            HorizontalLayout {
-                padding-left: Theme.page-padding;
-                padding-right: Theme.page-padding;
+            PageColumn {
                 padding-top: 28px;
                 padding-bottom: 20px;
-                spacing: 12px;
                 Text {
                     text: root.active-nav == 0 ? @tr("Home")
                         : root.active-nav == 1 ? @tr("Performance")
@@ -424,12 +428,9 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if root.update-banner-visible && root.update-available && root.active-nav != 4 : HorizontalLayout {
-                padding-left: Theme.page-padding;
-                padding-right: Theme.page-padding;
+            if root.update-banner-visible && root.update-available && root.active-nav != 4 : PageColumn {
                 padding-bottom: 16px;
                 InfoBar {
-                    horizontal-stretch: 1;
                     severity: root.update-phase == "ready" ? "success" : "info";
                     title: root.update-phase == "ready"
                             ? (@tr("Ready to install: OpenWinCache ") + root.available-version)
@@ -478,30 +479,9 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if root.needs-admin : HorizontalLayout {
-                padding-left: Theme.page-padding;
-                padding-right: Theme.page-padding;
+            if root.show-status : PageColumn {
                 padding-bottom: 16px;
                 InfoBar {
-                    horizontal-stretch: 1;
-                    severity: "caution";
-                    title: @tr("Read-only mode");
-                    message: @tr("Administrator permissions are required to change caching settings on this PC.");
-                    Button {
-                        text: root.elevating ? @tr("Restarting…") : @tr("Restart as administrator");
-                        primary: true;
-                        enabled: !root.elevating;
-                        clicked => { root.restart-as-admin(); }
-                    }
-                }
-            }
-
-            if root.show-status : HorizontalLayout {
-                padding-left: Theme.page-padding;
-                padding-right: Theme.page-padding;
-                padding-bottom: 16px;
-                InfoBar {
-                    horizontal-stretch: 1;
                     severity: root.status-severity;
                     message: root.status-message;
                     closable: true;
@@ -511,6 +491,8 @@ export component AppWindow inherits Window {
 
             if root.active-nav == 0 : OverviewPage {
                 vertical-stretch: 1;
+                needs-admin: root.needs-admin;
+                applying: root.applying;
                 ssd-summary: root.ssd-summary;
                 hdd-summary: root.hdd-summary;
                 active-profile: root.active-profile;
@@ -537,9 +519,10 @@ export component AppWindow inherits Window {
 
             if root.active-nav == 1 : PerformancePage {
                 vertical-stretch: 1;
-                is-write-back: root.is-write-back;
-                active-profile <=> root.active-profile;
-                policy-dirty <=> root.policy-dirty;
+                is-write-back: root.selected-write-back;
+                active-profile: root.active-profile;
+                pending-profile: root.pending-profile;
+                policy-dirty: root.policy-dirty;
                 seq-bypass <=> root.seq-bypass;
                 seq-threshold-kb <=> root.seq-threshold-kb;
                 readahead-blocks <=> root.readahead-blocks;
@@ -549,12 +532,13 @@ export component AppWindow inherits Window {
                 decay-gb <=> root.decay-gb;
 
                 select-profile(p) => { root.select-profile(p); }
-                apply-policy => { root.apply-policy(); }
-                discard-policy => { root.discard-policy(); }
+                policy-edited => { root.policy-edited(); }
             }
 
             if root.active-nav == 2 : RulesPage {
                 vertical-stretch: 1;
+                needs-admin: root.needs-admin;
+                applying: root.applying;
                 rules: root.rules;
                 folder-picker-open: root.folder-picker-open;
                 cached-drive-hint: root.cached-drive-hint;
@@ -579,6 +563,8 @@ export component AppWindow inherits Window {
 
             if root.active-nav == 3 : SettingsPage {
                 vertical-stretch: 1;
+                needs-admin: root.needs-admin;
+                applying: root.applying;
                 ssd-summary: root.ssd-summary;
                 hdd-summary: root.hdd-summary;
                 active-topology: root.active-topology;
@@ -587,6 +573,7 @@ export component AppWindow inherits Window {
                 max-resize-gb: root.max-resize-gb;
                 is-partition-backend: root.is-partition-backend;
                 is-write-back: root.is-write-back;
+                selected-write-back: root.selected-write-back;
                 disks: root.disks;
                 resize-gb <=> root.resize-gb;
 
@@ -626,6 +613,14 @@ export component AppWindow inherits Window {
                 open-available-release-url => { root.open-available-release-url(); }
                 open-current-release-notes => { root.open-current-release-notes(); }
                 open-repo-url => { root.open-repo-url(); }
+            }
+
+            if root.pending-count > 0 : PendingBar {
+                count: root.pending-count;
+                needs-admin: root.needs-admin;
+                applying: root.applying;
+                apply => { root.apply-pending(); }
+                discard => { root.discard-pending(); }
             }
         }
     }

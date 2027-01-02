@@ -128,18 +128,6 @@ msgstr "Baixar atualização"
 msgid "Install now"
 msgstr "Instalar agora"
 
-msgid "Read-only mode"
-msgstr "Modo somente leitura"
-
-msgid "Administrator permissions are required to change caching settings on this PC."
-msgstr "Permissões de administrador são necessárias para alterar as configurações de cache neste PC."
-
-msgid "Restarting…"
-msgstr "Reiniciando…"
-
-msgid "Restart as administrator"
-msgstr "Reiniciar como administrador"
-
 msgid "Gaming & apps"
 msgstr "Jogos e aplicativos"
 
@@ -259,12 +247,6 @@ msgstr "Mantém os recursos dos jogos aquecidos e ignora cópias grandes isolada
 
 msgid "Reads ahead for smooth playback and scrubbing of large files."
 msgstr "Faz leitura antecipada para reprodução e navegação suaves em arquivos grandes."
-
-msgid "Unsaved changes"
-msgstr "Alterações não salvas"
-
-msgid "Select Apply to save your fine-tuning, or Discard to undo."
-msgstr "Selecione Aplicar para salvar seus ajustes ou Descartar para desfazer."
 
 msgid "Custom settings active"
 msgstr "Configurações personalizadas ativas"
@@ -602,12 +584,6 @@ msgstr "Etapa "
 msgid " of 5"
 msgstr " de 5"
 
-msgid "Administrator permissions required"
-msgstr "Permissões de administrador necessárias"
-
-msgid "Setting up caching on a real drive requires administrator permissions. Restart as administrator before continuing."
-msgstr "Configurar o cache em uma unidade real exige permissões de administrador. Reinicie como administrador antes de continuar."
-
 msgid "Couldn't turn on caching"
 msgstr "Não foi possível ativar o cache"
 
@@ -904,3 +880,21 @@ msgstr "Escolha o idioma usado pelo OpenWinCache. Automático segue o Windows."
 
 msgid "Automatic (system language)"
 msgstr "Automático (idioma do sistema)"
+
+msgid "1 change not applied yet"
+msgstr "1 alteração ainda não aplicada"
+
+msgid "{} changes not applied yet"
+msgstr "{} alterações ainda não aplicadas"
+
+msgid "Windows will ask for administrator permission."
+msgstr "O Windows pedirá permissão de administrador."
+
+msgid "Applying…"
+msgstr "Aplicando…"
+
+msgid "New"
+msgstr "Nova"
+
+msgid "Will be removed"
+msgstr "Será removida"

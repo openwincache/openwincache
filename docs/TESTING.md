@@ -28,14 +28,14 @@ Or run only the Rust unit/integration test suite with `cargo test --workspace`, 
 
 | Crate / File | What It Verifies |
 |---|---|
-| `crates/protocol/tests/` | Concurrent Named Pipe clients, non-blocking shutdown, duplicate server rejection, token-elevation enforcement, SCM query/stop safety, single-instance mutex/events |
+| `crates/protocol/tests/` | Concurrent Named Pipe clients, non-blocking shutdown, duplicate server rejection, token-elevation enforcement, elevated-helper allowlist, command-line quoting and result pipe, SCM query/stop safety, single-instance mutex/events |
 | `crates/engine` unit tests (`--lib`) | 4 KiB aligned buffer pool, virtual device fault/power-loss models, physical-disk guard denial, unbuffered IOCP `CacheFileStore` roundtrip + pipelined `write_batch`, S3-FIFO eviction & index serialization, decaying frequency sketch, A/B superblock failover, interval/rule precedence, journal wrap/UNMAP/recovery, O(N) batch coalescing |
 | `crates/engine/tests/cache_engine_tests.rs` | Write-through read promotion & write invalidation, persistent index reload & crash fencing, clean shutdown fast-path (zero idle HDD flush/seeks), coalesced multi-block hits & cold misses, Gaming/Media/Balanced profiles, priority-aware pre-warm & cancel, Write-Back 3-tier hits & HDD fingerprint guard |
 | `crates/engine/tests/iscsi_loopback_tests.rs` | Full RFC 3720 Discovery, Login, Inquiry + VPD pages, Mode Sense, Report Luns, Read Capacity, 128 KiB R2T Write + FUA + Sync + UNMAP, and cold-vs-warm latency speedup |
 | `crates/engine/tests/windows_compat_tests.rs` | Windows-style behavior: short SCSI allocation lengths, optimal transfer length and sequential read splitting, queued reads served in parallel, 5 TiB (512-byte sector) and 20 TiB (4K sector) disks in both cache modes including restart |
 | `crates/engine/tests/crash_fuzz_tests.rs` | **220 randomized crash iterations** with overlapping unaligned writes (512 B–80 KiB), fault injection mid-write and mid-flush, volatile HDD power-loss, recovery, and full-disk CRC32C/generation verification (0 errors required) |
 | `crates/engine/tests/power_loss_tests.rs` | Partial read-cache survival after power loss, checksum rejection of reused slots, checkpoints under load, bounded shutdown, resizing or changing mode with pending writes, a real cache file, and 240 randomized power cuts of **both** devices with concurrent I/O, comparing every cached byte with the HDD |
-| `crates/service`, `crates/tray`, `crates/ui` | Config persistence, sandbox runtime lifecycle & rollback, IPC drive/rule validation, tray icon rendering, UAC elevation helpers, in-app updater SemVer/SHA-256/notes parsing, and dashboard `SpeedupSmoother` |
+| `crates/service`, `crates/tray`, `crates/ui` | Config persistence, sandbox runtime lifecycle & rollback, IPC drive/rule validation, tray icon rendering, one-prompt elevation flow and pending changes, in-app updater SemVer/SHA-256/notes parsing, and dashboard `SpeedupSmoother` |
 
 ---
 

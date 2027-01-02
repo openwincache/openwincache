@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod elevated;
 pub mod instance;
 pub mod loopback;
 pub mod pipe;
@@ -404,7 +405,7 @@ pub enum IpcRequest {
     ListPartitions,
     GetSetupState,
     GetStatus,
-    // mutating (admin in production)
+    // mutating (admin in production, except FlushDirty and CancelPrewarm)
     ApplySetup(SetupConfig),
     DeactivateSetup,
     DeactivateWithCleanup { delete_cache_file: bool },
@@ -426,6 +427,9 @@ pub enum IpcRequest {
 }
 
 impl IpcRequest {
+    /// Everything that changes settings, data placement or the service itself needs an elevated
+    /// client. `FlushDirty` and `CancelPrewarm` do not: they change no setting, lose no data, and
+    /// do less than stopping the service, which its DACL already allows interactive users.
     pub fn requires_admin(&self) -> bool {
         !matches!(
             self,
@@ -438,6 +442,8 @@ impl IpcRequest {
                 | IpcRequest::ListPartitions
                 | IpcRequest::GetSetupState
                 | IpcRequest::GetStatus
+                | IpcRequest::FlushDirty
+                | IpcRequest::CancelPrewarm
         )
     }
 
@@ -573,6 +579,14 @@ mod tests {
         assert!(!IpcRequest::GetSetupState.requires_admin());
         assert!(!IpcRequest::ListVolumes.requires_admin());
         assert!(!IpcRequest::ListPartitions.requires_admin());
+        assert!(!IpcRequest::FlushDirty.requires_admin());
+        assert!(!IpcRequest::CancelPrewarm.requires_admin());
+        assert!(IpcRequest::ResetCache.requires_admin());
+        assert!(IpcRequest::SetCacheMode(CacheMode::WriteBack).requires_admin());
+        assert!(IpcRequest::AddRule(CacheRuleKind::ExcludeExtension("x".into())).requires_admin());
+        assert!(IpcRequest::TriggerPrewarm { folder: "D:\\x".into() }.requires_admin());
+        assert!(IpcRequest::ResizeCache { new_size_bytes: 1 }.requires_admin());
+        assert!(IpcRequest::DeactivateWithCleanup { delete_cache_file: true }.requires_admin());
         assert!(IpcRequest::Shutdown.requires_admin());
         assert!(IpcRequest::PrepareForUpgrade.requires_admin());
         assert!(IpcRequest::SetProfile(WorkloadProfile::Balanced).requires_admin());

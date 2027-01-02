@@ -210,6 +210,26 @@ function Invoke-Owc([string]$Json) {
 function Get-Telemetry { return (Invoke-Owc '"GetTelemetry"').Telemetry }
 function Get-SetupState { return (Invoke-Owc '"GetSetupState"').SetupState }
 
+# Runs the one-shot helper like the desktop app does and returns its report (nothing if it refused).
+function Invoke-ElevatedHelper([string]$Json, [int]$ExpectedExit) {
+    $nonce = [guid]::NewGuid().ToString('N')
+    $quoted = '"' + $Json.Replace('"', '\"') + '"'
+    $p = Start-Process -FilePath $Cli -ArgumentList "apply-elevated $nonce $quoted" -PassThru -WindowStyle Hidden
+    $null = $p.Handle   # keeps ExitCode readable after exit
+    $report = $null
+    if ($ExpectedExit -eq 0) {
+        $pipe = New-Object IO.Pipes.NamedPipeClientStream('.', "openwincache-apply-$nonce", [IO.Pipes.PipeDirection]::In)
+        try {
+            $pipe.Connect(10000)
+            $len = [BitConverter]::ToUInt32((Read-Exact $pipe 4), 0)
+            $report = [Text.Encoding]::UTF8.GetString((Read-Exact $pipe $len)) | ConvertFrom-Json
+        } finally { $pipe.Dispose() }
+    }
+    if (-not $p.WaitForExit(60000)) { throw 'FAILED: the administrator helper did not exit' }
+    Assert ($p.ExitCode -eq $ExpectedExit) "the administrator helper exited with code $ExpectedExit (got $($p.ExitCode))"
+    return $report
+}
+
 function Get-ServicePid {
     return [int](Get-CimInstance Win32_Service -Filter "Name='OpenWinCache'").ProcessId
 }
@@ -450,6 +470,21 @@ try {
     $written = (Get-Telemetry).bytes_written_to_hdd - $before.bytes_written_to_hdd
     Assert ($written -ge 16 * 2MB) "flush wrote the data to the hard drive ($([int]($written / 1MB)) MB)"
     Assert-FilesIntact 'after the flush'
+
+    # The UI's shield buttons start this helper through UAC. The runner is already elevated, so the
+    # prompt itself is skipped; command line, allowlist, service and result pipe are the real ones.
+    Section 'Administrator helper'
+    $rules = @((Invoke-Owc '"ListRules"').Rules).Count
+    $requests = '[{"SetProfile":"GamingAndApps"},{"AddRule":{"ExcludeExtension":"owc ci"}}]'
+    $report = Invoke-ElevatedHelper $requests 0
+    Assert (@($report.replies | Where-Object { $_.Ok }).Count -eq 2) 'the helper applied both changes and reported back'
+    Assert ((Get-Telemetry).profile -eq 'GamingAndApps') 'the service uses the new profile'
+    $added = @((Invoke-Owc '"ListRules"').Rules | Where-Object { $_.kind.ExcludeExtension -eq 'owc ci' })
+    Assert ($added.Count -eq 1) 'the service has the new rule'
+    $null = Invoke-ElevatedHelper ('[{"RemoveRule":' + $added[0].id + '},{"SetProfile":"Balanced"}]') 0
+    Assert (@((Invoke-Owc '"ListRules"').Rules).Count -eq $rules) 'the helper removed the rule again'
+    $null = Invoke-ElevatedHelper '["ResetCache","Shutdown"]' 4
+    Assert ((Get-Service OpenWinCache).Status -eq 'Running') 'the helper refuses requests it is not meant for'
 
     Section 'Stop and start normally'
     Invoke-Cli service stop

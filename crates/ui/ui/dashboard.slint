@@ -1,7 +1,8 @@
 import { Button, ComboBox, LineEdit, ScrollView, Slider, Spinner, Switch } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
-    Card, CapacityBar, DiskRow, Divider, FluentProgressBar, Icon, InfoBar, OptionCard, RuleRow,
+    AdminButton,
+    Card, CapacityBar, DiskRow, Divider, FluentProgressBar, Icon, InfoBar, OptionCard, PageColumn, RuleRow,
     SectionHeader, SettingsCard, StatTile, StatusGlyph, StorageFlow, SubtleIconButton, Tag
 } from "types.slint";
 
@@ -97,23 +98,12 @@ export global Fmt {
 export component Page inherits ScrollView {
     content-width: self.visible-width;
 
-    VerticalLayout {
+    PageColumn {
         width: root.visible-width;
-        padding-left: Theme.page-padding;
-        padding-right: Theme.page-padding;
         padding-top: 4px;
         padding-bottom: 32px;
-
-        HorizontalLayout {
-            VerticalLayout {
-                horizontal-stretch: 1;
-                max-width: 1040px;
-                alignment: start;
-                spacing: Theme.card-gap;
-                @children
-            }
-            Rectangle { horizontal-stretch: 0.0001; }
-        }
+        gap: Theme.card-gap;
+        @children
     }
 }
 
@@ -143,6 +133,10 @@ component ToggleTrailing inherits HorizontalLayout {
 //  Home
 // ════════════════════════════════════════════════════════════════════
 export component OverviewPage inherits Page {
+    // Changes need administrator approval (shows the shield on buttons).
+    in property <bool> needs-admin: false;
+    // A change is being applied: no second one until it finished.
+    in property <bool> applying: false;
     in property <string> ssd-summary: @tr("SSD Cache");
     in property <string> hdd-summary: @tr("Target HDD");
     in property <string> active-profile: "Balanced";
@@ -290,6 +284,7 @@ export component OverviewPage inherits Page {
         description: @tr("Immediately flushes everything waiting in the write-back journal.");
         Button {
             text: @tr("Flush now");
+            enabled: !root.applying;
             clicked => { root.flush-dirty(); }
         }
     }
@@ -297,8 +292,10 @@ export component OverviewPage inherits Page {
         icon: @image-url("icons/reset.svg");
         title: @tr("Clear the cache");
         description: @tr("Removes all cached data. The cache refills automatically as you use the drive.");
-        Button {
+        AdminButton {
             text: @tr("Clear cache");
+            needs-admin: root.needs-admin;
+            enabled: !root.applying;
             clicked => { root.reset-cache(); }
         }
     }
@@ -343,8 +340,13 @@ component SliderTrailing inherits HorizontalLayout {
 
 export component PerformancePage inherits Page {
     in property <bool> is-write-back: false;
-    in-out property <string> active-profile: "Balanced";
-    in-out property <bool> policy-dirty: false;
+    // Profile picked but not applied yet ("" = none).
+    in property <string> pending-profile: "";
+    property <string> shown-profile: root.policy-dirty ? "Custom"
+        : root.pending-profile != "" ? root.pending-profile : root.active-profile;
+    in property <string> active-profile: "Balanced";
+    // The controls below differ from the saved settings (or from the picked profile).
+    in property <bool> policy-dirty: false;
     in-out property <bool> seq-bypass: false;
     in-out property <int> seq-threshold-kb: 512;
     in-out property <int> readahead-blocks: 0;
@@ -354,8 +356,7 @@ export component PerformancePage inherits Page {
     in-out property <int> decay-gb: 64;
 
     callback select-profile(string);
-    callback apply-policy();
-    callback discard-policy();
+    callback policy-edited();
 
     Text {
         text: @tr("Pick the profile that matches how you use the accelerated drive. Profiles adjust the settings below for you.");
@@ -370,33 +371,26 @@ export component PerformancePage inherits Page {
         icon: @image-url("icons/profile-balanced.svg");
         title: @tr("Balanced");
         description: @tr("Learns what you use most and keeps it fast. Best for everyday use.");
-        selected: root.active-profile == "Balanced" && !root.policy-dirty;
+        selected: root.shown-profile == "Balanced";
         clicked => { root.select-profile("Balanced"); }
     }
     OptionCard {
         icon: @image-url("icons/profile-gaming.svg");
         title: @tr("Gaming & apps");
         description: @tr("Keeps game assets hot and skips one-off large copies.");
-        selected: root.active-profile == "GamingAndApps" && !root.policy-dirty;
+        selected: root.shown-profile == "GamingAndApps";
         clicked => { root.select-profile("Gaming"); }
     }
     OptionCard {
         icon: @image-url("icons/profile-media.svg");
         title: @tr("Media & video");
         description: @tr("Reads ahead for smooth playback and scrubbing of large files.");
-        selected: root.active-profile == "MediaAndVideo" && !root.policy-dirty;
+        selected: root.shown-profile == "MediaAndVideo";
         clicked => { root.select-profile("Media"); }
     }
 
-    if root.policy-dirty : VerticalLayout {
-        padding-top: 4px;
-        InfoBar {
-            severity: "info";
-            title: @tr("Unsaved changes");
-            message: @tr("Select Apply to save your fine-tuning, or Discard to undo.");
-        }
-    }
-    if !root.policy-dirty && root.active-profile == "Custom" : VerticalLayout {
+    // Does not depend on `policy-dirty`: the controls below must not move while they are used.
+    if root.active-profile == "Custom" && root.pending-profile == "" : VerticalLayout {
         padding-top: 4px;
         InfoBar {
             severity: "info";
@@ -413,7 +407,7 @@ export component PerformancePage inherits Page {
         description: @tr("Bypass the cache for long, continuous reads like big file copies or backups to reduce SSD wear.");
         ToggleTrailing {
             checked <=> root.seq-bypass;
-            toggled => { root.policy-dirty = true; }
+            toggled => { root.policy-edited(); }
         }
     }
     SettingsCard {
@@ -430,7 +424,7 @@ export component PerformancePage inherits Page {
             value-text: Fmt.fmt-kb(root.seq-threshold-kb);
             changed(v) => {
                 root.seq-threshold-kb = Fmt.step-to-kb(Math.round(v));
-                root.policy-dirty = true;
+                root.policy-edited();
             }
         }
     }
@@ -450,7 +444,7 @@ export component PerformancePage inherits Page {
             value-text: Fmt.fmt-readahead(root.readahead-blocks, root.seq-bypass);
             changed(v) => {
                 root.readahead-blocks = Math.round(v);
-                root.policy-dirty = true;
+                root.policy-edited();
             }
         }
     }
@@ -464,7 +458,7 @@ export component PerformancePage inherits Page {
         ToggleTrailing {
             enabled: root.is-write-back;
             checked <=> root.write-to-read;
-            toggled => { root.policy-dirty = true; }
+            toggled => { root.policy-edited(); }
         }
     }
     SettingsCard {
@@ -483,7 +477,7 @@ export component PerformancePage inherits Page {
             value-text: Fmt.fmt-defer(root.defer-write-secs);
             changed(v) => {
                 root.defer-write-secs = Fmt.step-to-defer(Math.round(v));
-                root.policy-dirty = true;
+                root.policy-edited();
             }
         }
     }
@@ -499,7 +493,7 @@ export component PerformancePage inherits Page {
             value-text: root.probation-pct + "%";
             changed(v) => {
                 root.probation-pct = Math.round(v / 5) * 5;
-                root.policy-dirty = true;
+                root.policy-edited();
             }
         }
     }
@@ -515,24 +509,8 @@ export component PerformancePage inherits Page {
             value-text: Fmt.fmt-decay(root.decay-gb);
             changed(v) => {
                 root.decay-gb = Fmt.step-to-decay(Math.round(v));
-                root.policy-dirty = true;
+                root.policy-edited();
             }
-        }
-    }
-
-    HorizontalLayout {
-        padding-top: 16px;
-        spacing: Theme.inline-gap;
-        alignment: end;
-        if root.policy-dirty : Button {
-            text: @tr("Discard");
-            clicked => { root.discard-policy(); }
-        }
-        Button {
-            text: @tr("Apply");
-            primary: true;
-            enabled: root.policy-dirty;
-            clicked => { root.apply-policy(); }
         }
     }
 }
@@ -541,6 +519,10 @@ export component PerformancePage inherits Page {
 //  Rules & pre-warm
 // ════════════════════════════════════════════════════════════════════
 export component RulesPage inherits Page {
+    // Changes need administrator approval (shows the shield on buttons).
+    in property <bool> needs-admin: false;
+    // A change is being applied: no second one until it finished.
+    in property <bool> applying: false;
     in property <[RuleRow]> rules: [];
     in property <bool> folder-picker-open: false;
     in property <string> cached-drive-hint: "";
@@ -673,7 +655,7 @@ export component RulesPage inherits Page {
                     text <=> root.prewarm-folder-path;
                     placeholder-text: root.cached-drive-example;
                     accepted(t) => {
-                        if (t != "" && !root.prewarm-active) {
+                        if (t != "" && !root.prewarm-active && !root.applying) {
                             root.prewarm-folder(t);
                         }
                     }
@@ -685,10 +667,11 @@ export component RulesPage inherits Page {
                     enabled: !root.folder-picker-open && !root.prewarm-active;
                     clicked => { root.browse-prewarm-folder(root.prewarm-folder-path); }
                 }
-                if !root.prewarm-active : Button {
+                if !root.prewarm-active : AdminButton {
                     text: @tr("Pre-warm");
                     primary: true;
-                    enabled: root.prewarm-folder-path != "";
+                    needs-admin: root.needs-admin;
+                    enabled: root.prewarm-folder-path != "" && !root.applying;
                     clicked => { root.prewarm-folder(root.prewarm-folder-path); }
                 }
                 if root.prewarm-active : Button {
@@ -799,12 +782,17 @@ export component RulesPage inherits Page {
         description: r.kind == "Pin Dir" ? @tr("Always cached folder")
             : r.kind == "Exclude Dir" ? @tr("Excluded folder")
             : @tr("Excluded file type");
+        if r.pending != "" : Tag {
+            text: r.pending == "add" ? @tr("New") : @tr("Will be removed");
+            kind: r.pending == "add" ? "success" : "caution";
+        }
         Tag {
             text: r.kind == "Pin Dir" ? @tr("Pinned") : @tr("Excluded");
             kind: r.kind == "Pin Dir" ? "accent" : "neutral";
         }
         SubtleIconButton {
-            icon: @image-url("icons/trash.svg");
+            icon: r.pending == "remove" ? @image-url("icons/reset.svg") : @image-url("icons/trash.svg");
+            enabled: !root.applying;
             clicked => { root.remove-rule(r.id); }
         }
     }
@@ -814,6 +802,10 @@ export component RulesPage inherits Page {
 //  Storage
 // ════════════════════════════════════════════════════════════════════
 export component SettingsPage inherits Page {
+    // Changes need administrator approval (shows the shield on buttons).
+    in property <bool> needs-admin: false;
+    // A change is being applied: no second one until it finished.
+    in property <bool> applying: false;
     in property <string> ssd-summary: "";
     in property <string> hdd-summary: "";
     in property <string> active-topology: "";
@@ -822,6 +814,8 @@ export component SettingsPage inherits Page {
     in property <int> max-resize-gb: 256;
     in property <bool> is-partition-backend: false;
     in property <bool> is-write-back: false;
+    // Includes a mode picked but not applied yet.
+    in property <bool> selected-write-back: false;
     in property <[DiskRow]> disks: [];
     in-out property <int> resize-gb: 64;
     property <bool> confirm-stop: false;
@@ -894,9 +888,11 @@ export component SettingsPage inherits Page {
                 }
                 HorizontalLayout {
                     spacing: Theme.inline-gap;
-                    Button {
+                    AdminButton {
                         text: @tr("Confirm stop caching");
                         primary: true;
+                        needs-admin: root.needs-admin;
+                        enabled: !root.applying;
                         clicked => {
                             root.confirm-stop = false;
                             root.deactivate-setup(root.delete-cache-on-stop);
@@ -920,8 +916,8 @@ export component SettingsPage inherits Page {
         tag: @tr("Fastest");
         tag-kind: "accent";
         description: @tr("Writes land on the SSD first and are copied to the hard drive in the background. Faster writes, with a journal that protects against crashes.");
-        selected: root.is-write-back;
-        clicked => { if (!root.is-write-back) { root.set-cache-mode(true); } }
+        selected: root.selected-write-back;
+        clicked => { root.set-cache-mode(true); }
     }
     OptionCard {
         icon: @image-url("icons/shield-check.svg");
@@ -929,8 +925,8 @@ export component SettingsPage inherits Page {
         tag: @tr("Safest");
         tag-kind: "success";
         description: @tr("Every write goes to the hard drive before it's confirmed. The SSD only speeds up reads, so nothing is ever at risk.");
-        selected: !root.is-write-back;
-        clicked => { if (root.is-write-back) { root.set-cache-mode(false); } }
+        selected: !root.selected-write-back;
+        clicked => { root.set-cache-mode(false); }
     }
     if root.is-write-back : VerticalLayout {
         padding-top: 4px;
@@ -954,9 +950,10 @@ export component SettingsPage inherits Page {
             enabled: root.max-resize-gb >= 2;
             changed(v) => { root.resize-gb = Math.clamp(Math.round(v), 1, Math.max(1, root.max-resize-gb)); }
         }
-        Button {
+        AdminButton {
             text: @tr("Resize");
-            enabled: root.resize-gb != root.active-cache-gb && root.resize-gb >= 1 && root.resize-gb <= root.max-resize-gb;
+            needs-admin: root.needs-admin;
+            enabled: !root.applying && root.resize-gb != root.active-cache-gb && root.resize-gb >= 1 && root.resize-gb <= root.max-resize-gb;
             clicked => { root.apply-resize-gb(root.resize-gb); }
         }
     }

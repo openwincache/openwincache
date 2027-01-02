@@ -625,7 +625,7 @@ pub fn friendly_folder_picker_error() -> String {
 }
 
 pub fn friendly_elevation_error() -> String {
-    t("Couldn't restart OpenWinCache as an administrator. Right-click OpenWinCache and choose Run as administrator.")
+    t("Couldn't ask Windows for administrator permission, so nothing was changed. If this keeps happening, reinstall OpenWinCache.")
         .into()
 }
 
